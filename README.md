@@ -27,7 +27,7 @@ resume, it must not be able to withhold its own identity by walking away.
 
 ## The proposed exchange
 
-1. **Get vetted.** A trusted operator—the **Party**—verifies participants and
+1. **Get vetted.** A trusted operator—**The Party**—verifies participants and
    certifies relevant attributes. It may see identities during verification but
    must not retain them on disk.
 2. **Explore anonymously.** An applicant reviews a position's role,
