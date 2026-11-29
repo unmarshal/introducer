@@ -1,0 +1,14 @@
+{
+  "role": "Backend engineer",
+  "responsibilities": [
+    "Build and maintain Rust services",
+    "Operate a small production application"
+  ],
+  "industry": "software",
+  "working_arrangement": "remote",
+  "compensation": {
+    "currency": "USD",
+    "minimum": 100000,
+    "maximum": 140000
+  }
+}

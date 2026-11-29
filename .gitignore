@@ -1,0 +1,8 @@
+.direnv/
+result
+result-*
+runs/
+states/
+*.class
+.DS_Store
+target/
