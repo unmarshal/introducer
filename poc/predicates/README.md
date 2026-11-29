@@ -50,7 +50,7 @@ only a tiny functional fixture, not a useful anonymity guarantee.
 3. Party signs `signature-domain || root` with Ed25519.
 4. Holder uses Arkworks Groth16 over BLS12-381 to prove root membership and the
    allowed-category predicate together.
-5. Verifier checks the Party signature outside the circuit, then verifies the
+5. Verifier checks The Party signature outside the circuit, then verifies the
    Groth16 proof against **that exact root and its own requested allowed set**.
 
 The signature and circuit are bound through the root public input. This avoids

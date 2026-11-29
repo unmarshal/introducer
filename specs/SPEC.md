@@ -4,7 +4,7 @@ Revised specification — 2026-11-29.
 
 ## Purpose
 
-Vetted applicants and vetted companies sympathetic to the Party can find each
+Vetted applicants and vetted companies sympathetic to The Party can find each
 other without creating a recoverable directory of participants.
 
 **No bulk identity discovery:** learning an identity requires a separately
@@ -121,7 +121,7 @@ but has not been selected or validated.
 The Party transiently verifies eligibility and identity, issues a credential bound
 to a client-held secret or hiding commitment, then discards identifying data.
 
-For a company, the Party also issues a random expiring challenge, verifies its
+For a company, The Party also issues a random expiring challenge, verifies its
 publication at an agreed HTTPS location, and binds the verified domain into the
 credential. Domain control does not itself establish legal ownership, employer
 legitimacy, or recruiter authorization; those are separate vetting claims.
@@ -195,7 +195,7 @@ charges or erase learned identities.
 Agreed: reciprocal retrieval must survive coordinator crashes, provided recipients
 retain their private keys and prepositioned identity packages. Loss of client
 keys or packages is outside this guarantee. Client-controlled encrypted backups
-are compatible with it; the Party is not a client-key recovery authority.
+are compatible with it; The Party is not a client-key recovery authority.
 
 Agreed storage failure scope: process crashes and reboots, conditional on intact
 durable storage. Before either identity is released, the commitment, both budget
@@ -351,7 +351,7 @@ attributes to the submitted encrypted resume and application alias. It does not
 bind a vetted real identity. A temporary local SQLite gate verifies signed
 applicant acceptance for both exact encrypted packages and the anonymous
 position/query. It atomically authorizes both releases: the resume to the company
-first, then the Party-attested company identity to the applicant, including after
+first, then The Party-attested company identity to the applicant, including after
 coordinator reopening and company disconnection. The trusted Party constructs the
 company identity package from a synthetic fixture. Correctness of the privately
 constructed applicant resume-key package remains assumed. See
