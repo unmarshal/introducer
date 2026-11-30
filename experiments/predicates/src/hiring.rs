@@ -104,7 +104,7 @@ fn leaf(record: &Record, salt: &[u8; 32]) -> [u8; 32] {
         .into()
 }
 
-/// Synthetic issuance, standing in for Party verification of the input attributes.
+/// Synthetic issuance, standing in for issuer verification of the input attributes.
 pub fn issue_batch(
     records: [Record; 2],
     issuer: &SigningKey,

@@ -14,11 +14,11 @@ Without entering a shell: `nix develop -c just demo`.
 
 | File | Audience before acceptance |
 |---|---|
-| `attributes.json` | Applicant and simulated Party verifier |
+| `attributes.json` | Applicant and simulated issuer |
 | `policy.json` | Public company query |
 | `resume.txt` | Applicant; company receives only ciphertext |
 | `position.json` | Applicant reviews this anonymous job description |
-| `company.json` | Simulated Party verifier; applicant receives only ciphertext |
+| `company.json` | Simulated issuer; applicant receives only ciphertext |
 
 Change these files and rerun. Alternatively:
 
@@ -45,28 +45,28 @@ an anonymity guarantee.
 
 ## Walkthrough
 
-1. Generate Party signing keys, fresh applicant/company signing aliases and separate
+1. Generate issuer signing keys, fresh applicant/company signing aliases and separate
    recipient encryption keypairs.
-2. The simulated Party loads synthetic attributes and company identity instead of
+2. The simulated issuer loads synthetic attributes and company identity instead of
    conducting real vetting or HTTPS domain verification.
 3. Applicant encrypts the resume under a fresh ChaCha20-Poly1305 key. The key is
-   HPKE-wrapped to the company. The trusted Party constructs the equivalent
+   HPKE-wrapped to the company. The trusted issuer constructs the equivalent
    encrypted identity package for the applicant and attests its binding.
 4. Each recipient gets the counterparty's ciphertext, nonce and wrapped-key
-   commitment. The Party holds both wrapped keys. Neither recipient can decrypt
+   commitment. The coordinator holds both wrapped keys. Neither recipient can decrypt
    yet, even with its own private key.
 5. Company signs authorization for reciprocal disclosure of these exact packages
    and this exact opportunity. Applicant submission is signed but is not acceptance.
 6. Applicant reviews the anonymous position and proves the public hiring query.
-   Company verifies the applicant signature, Party credential root and ZK proof.
+   Company verifies the applicant signature, issuer credential root and ZK proof.
 7. Applicant signs acceptance bound to both packages and the canonical position/query
-   digest. The Party commits one consent record authorizing **both** immutable
+   digest. The coordinator commits one consent record authorizing **both** immutable
    prepared packages in a local SQLite transaction.
-8. Party makes the applicant resume key available first. Company decrypts it.
+8. Coordinator makes the applicant resume key available first. Company decrypts it.
 9. Demo drops the company's private keys and reopens the coordinator store,
    simulating company disconnection and coordinator restart between releases.
 10. Applicant retrieves the already-authorized reciprocal key and decrypts the
-    Party-attested company name and domain. No further company message is needed.
+    Issuer-attested company name and domain. No further company message is needed.
 
 `just demo-no-consent` still produces and verifies a valid predicate proof but
 declines acceptance, leaving both keys withheld. `just demo-no-match` submits no
@@ -77,7 +77,7 @@ proof or consent and releases neither identity.
 Each package binding covers its sender alias, recipient encryption key, nonce,
 ciphertext and wrapped-key commitment. The exchange ID binds both package bindings
 and the complete opportunity digest. Company authorization and applicant acceptance
-use distinct signature domains. The Party separately attests the company package.
+use distinct signature domains. The issuer separately attests the company package.
 
 The opportunity digest includes the structured position and predicate query.
 JSON whitespace and object-key order are canonicalized by typed serialization;
@@ -103,14 +103,14 @@ it does not wait for company cooperation.
 
 - All roles run in one process. Fixtures and the typed position are demonstrations,
   not real vetting, identity validation, or anonymous transport.
-- The Party constructs and signs the company package while it transiently knows
+- The issuer constructs and signs the company package while it transiently knows
   the identity. It is trusted to do that correctly. No new ZK identity circuit is
   introduced.
 - The applicant's privately constructed resume-key package has a signed commitment,
   but its correctness is **not proven**. A malicious applicant could deposit a
   consistently committed unusable package. Full fair exchange against such a
   participant remains unestablished.
-- A Party-store compromise plus a recipient private key bypasses the release gate.
+- A coordinator-store compromise plus a recipient private key bypasses the release gate.
   The gate assumes the trusted coordinator keeps unreleased packages private.
 - There are no expiry/revocation checks, disclosure budgets, posting deadlines,
   or integrated TLA+ refinement checks in this gate.
@@ -127,7 +127,7 @@ wrong recipients, swapped key packages, and signature rejection. Reciprocal-gate
 tests check:
 
 - Both keys are withheld before acceptance.
-- Invalid company authorization or Party attestation prevents preparation.
+- Invalid company authorization or issuer attestation prevents preparation.
 - Changed opportunities and misbound applicant consent are rejected.
 - Company identity cannot be released first.
 - Both obligations survive reopening before and between releases.

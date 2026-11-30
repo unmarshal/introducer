@@ -1,5 +1,5 @@
-//! Resume envelope encryption. The board gets EncryptedResume; the Party keeps
-//! WrappedKey until consent. Neither the board nor Party receives the plaintext key.
+//! Resume envelope encryption. The board gets EncryptedResume; the coordinator keeps
+//! WrappedKey until consent. Neither the board nor coordinator receives the plaintext key.
 use chacha20poly1305::{
     aead::{Aead, Payload},
     ChaCha20Poly1305 as ResumeCipher, KeyInit,
@@ -43,7 +43,7 @@ pub enum ResumeError {
 impl fmt::Display for ResumeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::KeyWithheld => write!(f, "Party has not released the wrapped resume key"),
+            Self::KeyWithheld => write!(f, "coordinator has not released the wrapped resume key"),
             Self::PackageMismatch => write!(f, "wrapped key does not match this application"),
             Self::Authentication => write!(f, "resume authentication failed"),
             Self::InvalidPackage => write!(f, "invalid wrapped key"),

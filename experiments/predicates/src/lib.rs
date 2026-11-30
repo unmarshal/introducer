@@ -1,6 +1,6 @@
 //! Minimal predicate experiment, not a production credential protocol.
 //!
-//! The Party signs a shared two-leaf SHA-256 root. Groth16 proves a private
+//! The issuer signs a shared two-leaf SHA-256 root. Groth16 proves a private
 //! salted record belongs to that root and its category is in a public set.
 //! Root authentication happens outside the circuit, bound through public inputs.
 

@@ -35,6 +35,7 @@
               rustfmt
               clippy
               just
+              nodejs_22
             ];
           };
         }

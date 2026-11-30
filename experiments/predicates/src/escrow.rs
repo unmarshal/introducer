@@ -1,5 +1,5 @@
 //! Pair-scoped, applicant-first release of two prepositioned encrypted packages.
-//! The Party commits both obligations in one local transaction. It never needs
+//! The coordinator commits both obligations in one local transaction. It never needs
 //! either recipient's private key or either plaintext.
 use crate::resume::{self, EncryptedResume, ResumePublicKey, WrappedKey};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -9,7 +9,7 @@ use std::{error::Error, io, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub struct PartyEscrow {
+pub struct CoordinatorEscrow {
     connection: Connection,
     issuer: VerifyingKey,
 }
@@ -37,7 +37,7 @@ impl Deposit<'_> {
 pub struct Authorizations {
     pub applicant_submission: Signature,
     pub company_release: Signature,
-    pub party_identity_attestation: Signature,
+    pub issuer_identity_attestation: Signature,
 }
 
 pub fn exchange_id(resume: &[u8; 32], identity: &[u8; 32], offer: &[u8; 32]) -> [u8; 32] {
@@ -74,7 +74,7 @@ pub fn identity_attestation_message(binding: &[u8; 32]) -> Vec<u8> {
     [b"introducer-company-package-v1".as_slice(), binding].concat()
 }
 
-impl PartyEscrow {
+impl CoordinatorEscrow {
     pub fn open(path: &Path, issuer: VerifyingKey) -> Result<Self> {
         let connection = Connection::open(path)?;
         connection.execute_batch(
@@ -119,7 +119,7 @@ impl PartyEscrow {
         )?;
         self.issuer.verify_strict(
             &identity_attestation_message(&identity_binding),
-            &signatures.party_identity_attestation,
+            &signatures.issuer_identity_attestation,
         )?;
         let transaction = self.connection.transaction()?;
         transaction.execute(
@@ -134,7 +134,7 @@ impl PartyEscrow {
                 applicant.package.to_bytes(),
                 company.package.to_bytes(),
                 signatures.company_release.to_bytes().as_slice(),
-                signatures.party_identity_attestation.to_bytes().as_slice()
+                signatures.issuer_identity_attestation.to_bytes().as_slice()
             ],
         )?;
         transaction.commit()?;
@@ -239,10 +239,10 @@ mod tests {
         let mut signatures = Authorizations {
             applicant_submission: applicant.sign(&rb),
             company_release: company.sign(&company_authorization_message(&exchange, &offer)),
-            party_identity_attestation: issuer.sign(&identity_attestation_message(&ib)),
+            issuer_identity_attestation: issuer.sign(&identity_attestation_message(&ib)),
         };
-        let mut party = PartyEscrow::open(&path, issuer.verifying_key()).unwrap();
-        let prepare = |gate: &mut PartyEscrow, offer: &[u8; 32], auth: &Authorizations| {
+        let mut coordinator = CoordinatorEscrow::open(&path, issuer.verifying_key()).unwrap();
+        let prepare = |gate: &mut CoordinatorEscrow, offer: &[u8; 32], auth: &Authorizations| {
             gate.prepare(
                 Deposit {
                     sender: &ap,
@@ -260,53 +260,56 @@ mod tests {
                 auth,
             )
         };
-        assert!(prepare(&mut party, &[8; 32], &signatures).is_err());
-        signatures.party_identity_attestation = company.sign(&identity_attestation_message(&ib));
-        assert!(prepare(&mut party, &offer, &signatures).is_err());
-        signatures.party_identity_attestation = issuer.sign(&identity_attestation_message(&ib));
+        assert!(prepare(&mut coordinator, &[8; 32], &signatures).is_err());
+        signatures.issuer_identity_attestation = company.sign(&identity_attestation_message(&ib));
+        assert!(prepare(&mut coordinator, &offer, &signatures).is_err());
+        signatures.issuer_identity_attestation = issuer.sign(&identity_attestation_message(&ib));
         signatures.company_release =
             applicant.sign(&company_authorization_message(&exchange, &offer));
-        assert!(prepare(&mut party, &offer, &signatures).is_err());
+        assert!(prepare(&mut coordinator, &offer, &signatures).is_err());
         signatures.company_release =
             company.sign(&company_authorization_message(&exchange, &offer));
-        assert_eq!(prepare(&mut party, &offer, &signatures).unwrap(), exchange);
-        assert!(party.release_applicant(&exchange).unwrap().is_none());
-        assert!(party.release_company(&exchange).unwrap().is_none());
+        assert_eq!(
+            prepare(&mut coordinator, &offer, &signatures).unwrap(),
+            exchange
+        );
+        assert!(coordinator.release_applicant(&exchange).unwrap().is_none());
+        assert!(coordinator.release_company(&exchange).unwrap().is_none());
         for invalid in [
             company.sign(&acceptance_message(&exchange, &offer)),
             applicant.sign(&acceptance_message(&exchange, &[8; 32])),
             applicant.sign(&acceptance_message(&[9; 32], &offer)),
         ] {
-            assert!(party.commit(&exchange, &invalid).is_err());
+            assert!(coordinator.commit(&exchange, &invalid).is_err());
         }
-        drop(party);
-        let mut party = PartyEscrow::open(&path, issuer.verifying_key()).unwrap();
-        assert!(party.release_applicant(&exchange).unwrap().is_none());
+        drop(coordinator);
+        let mut coordinator = CoordinatorEscrow::open(&path, issuer.verifying_key()).unwrap();
+        assert!(coordinator.release_applicant(&exchange).unwrap().is_none());
         let consent = applicant.sign(&acceptance_message(&exchange, &offer));
-        party.commit(&exchange, &consent).unwrap();
-        assert!(party.release_company(&exchange).unwrap().is_none());
-        drop(party); // Recover commitment before the first release.
-        let mut party = PartyEscrow::open(&path, issuer.verifying_key()).unwrap();
-        let released = party.release_applicant(&exchange).unwrap().unwrap();
+        coordinator.commit(&exchange, &consent).unwrap();
+        assert!(coordinator.release_company(&exchange).unwrap().is_none());
+        drop(coordinator); // Recover commitment before the first release.
+        let mut coordinator = CoordinatorEscrow::open(&path, issuer.verifying_key()).unwrap();
+        let released = coordinator.release_applicant(&exchange).unwrap().unwrap();
         assert_eq!(
             resume::decrypt(&comp_secret, &ap, &resume, Some(&released)).unwrap(),
             b"resume"
         );
-        drop(party); // Recover between releases, with no new company message.
-        let mut party = PartyEscrow::open(&path, issuer.verifying_key()).unwrap();
-        let reciprocal = party.release_company(&exchange).unwrap().unwrap();
+        drop(coordinator); // Recover between releases, with no new company message.
+        let mut coordinator = CoordinatorEscrow::open(&path, issuer.verifying_key()).unwrap();
+        let reciprocal = coordinator.release_company(&exchange).unwrap().unwrap();
         assert_eq!(
             resume::decrypt(&app_secret, &cp, &identity, Some(&reciprocal)).unwrap(),
             b"company"
         );
         assert!(resume::decrypt(&comp_secret, &cp, &identity, Some(&reciprocal)).is_err());
-        party.commit(&exchange, &consent).unwrap();
-        let retried_resume = party.release_applicant(&exchange).unwrap().unwrap();
-        let retried_identity = party.release_company(&exchange).unwrap().unwrap();
+        coordinator.commit(&exchange, &consent).unwrap();
+        let retried_resume = coordinator.release_applicant(&exchange).unwrap().unwrap();
+        let retried_identity = coordinator.release_company(&exchange).unwrap().unwrap();
         assert_eq!(retried_resume.to_bytes(), released.to_bytes());
         assert_eq!(retried_identity.to_bytes(), reciprocal.to_bytes());
-        assert!(prepare(&mut party, &offer, &signatures).is_err());
-        assert!(party.release_company(&exchange).unwrap().is_some());
-        assert!(party.release_company(&[0; 32]).unwrap().is_none());
+        assert!(prepare(&mut coordinator, &offer, &signatures).is_err());
+        assert!(coordinator.release_company(&exchange).unwrap().is_some());
+        assert!(coordinator.release_company(&[0; 32]).unwrap().is_none());
     }
 }

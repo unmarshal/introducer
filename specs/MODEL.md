@@ -1,163 +1,131 @@
-# Executable model
+# Current executable protocol models
 
-`Hiring.tla` implements the coordination layer of `SPEC.md`, using its proposed
-defaults. `Recovery.tla` extends it with single-machine crash/restart behavior.
-Run all checks from the repository root with `./run.sh`.
-The pinned Nix development shell provides
-TLC, Java, and Python. Results are saved in `runs/`.
+Run `just models` or `./run.sh`. The runner snapshots source, configurations,
+environment and Git state under `runs/` and writes each TLC log plus `summary.txt`.
+`./run.sh legacy` runs the historical hiring/recovery suite described in
+[`HIRING_MODELS.md`](HIRING_MODELS.md).
 
-## State and abstraction
+## Verified run
 
-- Actor constants are opaque accounting principals, not plaintext identities.
-- Handshake IDs are tuples `(applicant, company, attempt)` visible to the model,
-  not wire encodings. Their tuple structure is not a proposed public alias format.
-- A handshake ID is single-use. Multiple attempts exercise alias-independent caps.
-- `consent[h]` records authorizations; company consent occurs at interest.
-- `prepared` abstracts successfully verified, recipient-bound identity packages
-  available despite sender withdrawal. Invalid proofs cannot enter this set.
-- Membership in `committed` is the atomic creation of BOTH disclosure entitlements.
-- `released[h]` contains recipients who can retrieve the opposite identity.
-- `learned[h]` contains recipients who have actually retrieved it.
-- Retrieval is optional and has no fairness assumption.
-- `spent` is a per-principal budget counter. Commit charges both principals.
-- Contacts are abstract pair-scoped single-use capabilities, not phone numbers.
-- Expiry is automatic via `now < expires[x]`; renewal cannot undo revocation.
-- Close is an abort before commitment and cleanup after commitment. It does not
-  delete consent, charges, entitlements, release availability, or knowledge.
+`runs/20261130T021323Z-pikOmb/summary.txt`: **24/24 checks passed**:
+10 positive safety/liveness configurations, 9 expected reachability counterexamples
+and 5 guard-removal mutation checks. ShellCheck also passed for `run.sh`.
 
-## Bounded time and accounting
+Completed safety-state counts (zero states left on each queue):
 
-This first model covers **one accounting epoch** with a bounded number of attempts.
-The clock reaches `MaxTime`, after which enrollment and new handshakes stop.
-All handshake deadlines are clamped to that horizon. Credentials can be renewed
-within the horizon, without resetting counters.
+| Configuration | Distinct states |
+|---|---:|
+| EnrollmentSafety | 5,960 |
+| RotationSafety | 60,280 |
+| IntroductionsSafety | 232 |
+| RequestLimit | 616 |
+| VaultSafety | 1,672 |
+| Authorization | 196 |
 
-Weak fairness advances time, closes eligible handshakes, and executes both release
-steps. It does not force participant cooperation. With the finite horizon,
-eventual cleanup is checked; this is not a proof of bounded latency in a perpetually
-running deployment. Multi-epoch transitions and clock rollback resistance are
-future model work. The recovery extension keeps the same bounded clock.
+The run directory is ignored by Git; rerun `./run.sh` to regenerate evidence.
 
-Release remains enabled even after revocation, expiry, or operational closure.
-The model preserves availability indefinitely. It does not model deletion policy,
-storage loss, or key recovery.
+## Modules
 
-## Single-machine recovery extension
+| Module | Scope | Finite configuration |
+|---|---|---|
+| `Enrollment.tla` | Bounded invitation grants, cancellation, expiry, sponsor revocation, pinned backups, atomic admission, retry recovery, key rotation, revocation and cleanup | Two enrollment attempts race for one token; separate scenario has enrollment plus two competing rotations |
+| `Vault.tla` | Independent immutable uploads, conditional revision advancement, conflict/reconciliation, persistence acknowledgments, old-key invalidation and deletion | Two devices, at most one successful write per device |
+| `Authorization.tla` | Captured proof replay with substituted deployment, owner key or operation purpose; challenge expiry and revoked keys | Two challenges, two deployments, two keys and two purposes |
+| `Introductions.tla` | Paid member requests, category opt-in, voluntary responses, immutable packages, mutual consent, durable commitment and recovery of joint availability | Two members, one category/epoch and one slot per member; one request normally, two in the limit/race scenario |
 
-`Recovery.tla` reuses the base actions and invariants. It introduces one volatile
-worker; no queues, replicas or distributed coordination are required.
+These are decomposed contracts, not a mechanically checked composition or
+implementation refinement. For example, enrollment abstracts a valid key-possession
+check; `Authorization` checks binding/replay rules separately. Cryptographic
+soundness, unguessability, client correctness and authenticated private-service
+communication remain assumptions.
 
-| State | Meaning and crash behavior |
-|---|---|
-| `running`, `work` | Volatile process status and current commit/send/record operation; crash clears work |
-| `Durable` | Local credential, handshake, consent, budget, commitment, contact, release-material and completion records; survives crash |
-| `released`, `learned` | Recipient-visible effects; crashing the coordinator cannot undo them |
-| `now` | External clock; continues advancing while the coordinator is down |
-| `retries`, `lostIntents` | Ghost history for reachability checks, not production storage |
+## Safety
 
-`BeginCommit` creates only a volatile intent. `FlushCommit` executes the base
-commit atomically: it rechecks live credentials, consent, deadlines, available
-budgets and durable release material before persisting commitment and both charges.
-A crash either precedes or follows that transaction's durable linearization point.
-Partial database writes are excluded by the assumed transactional store.
+Enrollment checks grant bounds, one admission per invitation, stable principal
+identity, active backup custody, no early credential result, terminal decisions,
+single winning rotation and preservation of pending storage pins. Eligibility is
+rechecked at commit; old verification observations do not override later expiry,
+revocation or competing rotation. Temporal safety properties explicitly check
+commit-time eligibility and non-refunding allowance history.
 
-Release material is abstract, recipient-bound and persisted at preparation. It
-does not represent escrow of complete identity-decryption keys. The model assumes
-the client already durably holds its private key and verified encrypted package.
+Vault checks compare-and-swap through distinct accepted base revisions, one revision
+advance per committed proposal, durable head custody, pending pins and no receipt
+before commitment. Reconciliation reads the latest revision; because ciphertext
+contents are abstract, semantic merging of key sets remains a client obligation.
 
-Each release has separate start, delivery and durable-record steps. A crash after
-delivery but before recording loses the in-flight operation, not its external
-effect. On restart the worker discovers the unrecorded obligation and delivers
-again to the same recipient. Duplicate delivery is allowed; duplicate charging
-and disclosure to a different recipient are not.
+Authorization enumerates attempted substitutions of deployment/key/purpose.
+Only signatures for issued challenges are available (signature unforgeability
+assumption). Accepting a captured proof consumes its challenge once. It does not
+model a concrete signature format or network implementation.
+Expiry and revocation are explicitly rechecked at acceptance. Deadlock detection
+is disabled only for this finite authorization model, where exhausting/expiring
+all challenges is legitimate quiescence; no liveness claim is made for it.
 
-Company identity release waits for the durable completion marker for applicant
-identity release. This marker is internal bookkeeping, not a new company consent
-or acknowledgment that could block reciprocal disclosure. Actual reading remains
-optional. `Deliver` abstracts a successful, persistent recipient-visible release;
-it does not model TCP delivery, mailboxes, or acknowledgments. The implementation
-must establish what makes that abstract effect durable before recording it.
+Introductions checks that requests require paid membership, slot limits cannot
+be exceeded, responses are voluntary, both consents and both packages precede
+commitment, and disclosure is pair-scoped. Closing before commitment deletes
+deposits; closing after commitment preserves release obligations. Upfront voluntary
+identity text is outside the gated package and is not modeled as secret.
 
-Closure, revocation and expiry do not suppress committed release work. Restart
-does not restore a volatile queue: obligations are reconstructed from durable
-commitments and completion markers.
+## Crashes and liveness
 
-### Recovery checks and assumptions
+Safety permits arbitrary crash/restart schedules. Crashes clear volatile issuer
+checks, not protected storage or committed decisions. A committed issuance can
+be retrieved without reusing its invitation. Storage persistence/pinning, issuer
+commit and storage finalization are distinct actions; no cross-service atomic
+transaction is assumed.
 
-`RecoverySafetySpec` permits arbitrary crashes and downtime, including infinite
-crash/restart loops. Inherited safety properties plus the following are checked:
+Liveness additionally assumes eventual continuous service availability and weak
+fairness of explicitly named recovery actions. Pending enrollment/rotation
+operations eventually resolve, but may abort; this does not promise admission
+under arbitrary delay. Committed credential results are eventually obtainable
+unless the membership is revoked. Pending vault saves resolve; committed saves
+can recover their acknowledgment. Committed introductions eventually become
+available without participant cooperation. Actual reads remain voluntary.
 
-- Committed release material remains durable.
-- Completion markers follow delivery and preserve applicant-first order.
-- Crashes and restarts preserve all durable state.
-- Only commitment changes charge budgets; delivery, recording and retries do not.
-- Every new disclosure has a commitment already flushed in the preceding state.
-- Release material and completion markers never regress.
-- A stopped process has no volatile work; retries remain pair-scoped.
+Finite models do not include disk loss, restoring stale server snapshots,
+permanent network suppression or lost client recovery secrets.
 
-`RecoverySpec` adds weak fairness for recovery work and **eventually always
-running** (`<>[]running`). Under this explicit availability assumption, all
-inherited termination/release properties and eventual durable recording of both
-deliveries are checked. There is no bound on the number of crashes in a finite
-prefix; liveness does not claim progress during perpetual crashes.
+## Negative checks
 
-Both recovery configurations use two attempts sharing one applicant and company,
-with one disclosure budget, so recovery/retries coexist with capacity reuse and
-budget exhaustion.
+Expected counterexamples establish reachability of admission, rotation, lost
+replies, physical cleanup, stale-write conflict, successful reconciliation,
+disclosure and closure after commitment. These are intentionally false `Never*`
+invariants, not rejected protocol safety properties.
 
-Additional required counterexamples demonstrate loss of a volatile commit intent,
-a crash between delivery and recording, an actual duplicate delivery after
-restart, and a crash between the two identity releases.
+Generated mutation models remove:
 
-Disk failure, storage corruption, stale-backup restore, client-state loss, and
-cryptographic recovery are excluded. Durability/atomicity of the local database
-and persistence of recipient-visible effects are assumptions, not verified
-database or transport implementations.
+- Spent-invitation checking: `OneAdmission` must fail.
+- Mutual-consent checking: `MutualConsent` must fail.
+- Atomic slot consumption checking: `BoundedRequests` must fail.
+- Vault revision comparison: `DistinctBases` must fail.
+- Authorization deployment/key/purpose binding: `BoundAuthorization` must fail.
 
-## What the checks establish
+The runner requires the expected TLC exit code and exact invariant name. Any
+other error is a failure, not a passing counterexample.
 
-The base configuration exercises repeated attempts between one applicant and one
-company, including capacity reuse and exhausted budgets. Additional generated
-configurations exercise shared company and shared applicant capacity.
+## Data minimization and anonymity limits
 
-State invariants check typing, vetting, pair scoping, consent/preparation,
-commitment-gated disclosure, release ordering, caps, budgets, contact prerequisites,
-and freed slots.
+Model variables describing enrollment origin, participant ownership and history
+are ghost/specification knowledge, not proposed production graph records.
+No anonymity/noninterference theorem has been checked. In particular, hiding a
+referral field does not establish privacy against journals or timing; invitation
+owners can probe bearer tokens. Admission does not establish unique personhood.
 
-Temporal safety checks inspect the *pre-state* of each commitment, rather than
-incorrectly requiring credentials to remain live after release. They also enforce
-monotonic revocation, charges, entitlements, knowledge, terminal contacts and
-closure, plus strictly separate applicant-first release transitions.
+Subscription category privacy, aggregate-count leakage, malicious root selection,
+OHTTP assumptions and report-based identity disclosure require separate work.
+No model equates a public API acknowledgment with protected persistence.
 
-Liveness checks cover accepted-handshake resolution, revoked/deadline cleanup,
-reciprocal release, contact death and eventual closure.
+## Implementation obligations
 
-Expected-failure reachability checks require TLC counterexamples showing:
+- Canonically bind deployment, operation, key generation, revision and package
+  commitments in signed messages; prove control of replacement keys as needed.
+- Authenticate private storage acknowledgments and pin exact immutable versions.
+- Retain old needed exchange keys in replacement vaults before deleting old ones.
+- Make challenge consumption/action commitment and slot consumption/post creation
+  locally atomic. Enforce purpose and expected-root checks outside proof verification.
+- Provide durable decisions for idempotent replay and reconciliation.
+- Do not implement the ghost referral graph or log private recovery material.
 
-1. A revoked participant and an available release can coexist.
-2. Closure with an outstanding committed release is reachable.
-3. Contact consumption is reachable.
-4. A second prepared handshake can be blocked by an exhausted disclosure budget.
-
-These are witnesses, not bugs. The runner checks the exact expected invariant
-violation and fails on unrelated errors. They prevent a vacuous success in which
-the happy path or important exceptional schedules are unreachable.
-
-## Not established
-
-There is no cryptographic implementation or proof here. In particular, the model
-does not establish anonymous credential security, package binding, offline guessing
-resistance, identity non-retention, unlinkability, traffic anonymity, or TEE
-security. They are assumptions or future verification obligations, not invariants
-made true by omitting identity variables.
-
-An untrusted board's dropping/replaying messages is abstracted by stuttering and
-guarded single-use actions. An active cryptographic/network adversary is not modeled.
-No modeled action lets that adversary forge consent or valid prepared packages.
-
-Enrollment uniqueness is assumed at the opaque-principal boundary. The model
-does not prevent Sybils. Budgets are per principal, never a coalition-wide bound.
-
-Neither module has public board state, opportunity/predicate matching, or a
-verification-memory lifecycle. Recovery models an abstract atomic durable store;
-it does not implement SQLite or verify filesystem durability settings.
+New enrollment implementation remains gated on review of these models and their
+assumptions. The existing browser key-custody prototype is not a conforming issuer.

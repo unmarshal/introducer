@@ -1,0 +1,3 @@
+[workspace]
+members = ["experiments/predicates"]
+resolver = "2"

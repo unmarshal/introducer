@@ -5,7 +5,7 @@ use ark_serialize::CanonicalSerialize;
 use arkworks_predicates_poc::{
     escrow::{
         acceptance_message, company_authorization_message, exchange_id,
-        identity_attestation_message, Authorizations, Deposit, PartyEscrow,
+        identity_attestation_message, Authorizations, CoordinatorEscrow, Deposit,
     },
     hiring::{self, Attributes, HiringCircuit, HiringPolicy, Industry, Record},
     opportunity::{CompanyIdentity, Position},
@@ -40,10 +40,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .tempdir_in("runs")?;
     let escrow_path = directory.path().join("release.sqlite");
 
-    println!(
-        "1. Generate Party issuer, applicant/company alias and recipient encryption keypairs."
-    );
-    let party = SigningKey::generate(&mut rng);
+    println!("1. Generate issuer, applicant/company alias and recipient encryption keypairs.");
+    let issuer = SigningKey::generate(&mut rng);
     let applicant = SigningKey::generate(&mut rng);
     let company = SigningKey::generate(&mut rng);
     let applicant_alias = applicant.verifying_key();
@@ -51,9 +49,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (applicant_secret, applicant_recipient) = ResumeKem::gen_keypair(&mut rng);
     let (company_secret, company_recipient) = ResumeKem::gen_keypair(&mut rng);
     let mut company_secret = Some(company_secret);
-    let mut escrow = PartyEscrow::open(&escrow_path, party.verifying_key())?;
+    let mut escrow = CoordinatorEscrow::open(&escrow_path, issuer.verifying_key())?;
 
-    println!("2. Load attributes and company identity at the simulated Party verifier.");
+    println!("2. Load attributes and company identity at the simulated issuer.");
     println!("   Synthetic fixtures replace real vetting and domain verification.");
     let (encrypted_resume, resume_key) = resume::encrypt(
         &company_recipient,
@@ -61,7 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &plaintext_resume,
         &mut rng,
     )?;
-    // The trusted Party constructs and attests this identity package transiently.
+    // The trusted issuer constructs and attests this identity package transiently.
     // Only ciphertext and its wrapped key are retained for the exchange.
     let (encrypted_identity, identity_key) = resume::encrypt(
         &applicant_recipient,
@@ -78,7 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let authorizations = Authorizations {
         applicant_submission: applicant.sign(&resume_binding),
         company_release: company.sign(&company_authorization_message(&exchange, &offer)),
-        party_identity_attestation: party.sign(&identity_attestation_message(&identity_binding)),
+        issuer_identity_attestation: issuer.sign(&identity_attestation_message(&identity_binding)),
     };
     escrow.prepare(
         Deposit {
@@ -99,7 +97,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "3. Preposition encrypted resume and company identity with their intended recipients."
     );
-    println!("   Party stores both wrapped keys; company preauthorizes reciprocal disclosure.");
+    println!(
+        "   Coordinator stores both wrapped keys; company preauthorizes reciprocal disclosure."
+    );
     let premature_resume = escrow.release_applicant(&exchange)?;
     let premature_identity = escrow.release_company(&exchange)?;
     assert!(premature_resume.is_none() && premature_identity.is_none());
@@ -137,10 +137,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 application_binding: other_binding,
             },
         ],
-        &party,
+        &issuer,
         &mut rng,
     );
-    println!("4. Applicant receives a Party credential and reviews this anonymous position:");
+    println!("4. Applicant receives an issuer credential and reviews this anonymous position:");
     println!("{}", serde_json::to_string_pretty(&position)?);
     println!("   Company query: {}", serde_json::to_string(&policy)?);
     if !policy.matches(attributes) {
@@ -177,7 +177,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     applicant_alias.verify_strict(&received_binding, &authorizations.applicant_submission)?;
     if !hiring::verify(
         &vk,
-        &party.verifying_key(),
+        &issuer.verifying_key(),
         &signed,
         policy,
         &received_binding,
@@ -198,16 +198,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         &company_authorization_message(&exchange, &reviewed_offer),
         &authorizations.company_release,
     )?;
-    party.verifying_key().verify_strict(
+    issuer.verifying_key().verify_strict(
         &identity_attestation_message(&identity_binding),
-        &authorizations.party_identity_attestation,
+        &authorizations.issuer_identity_attestation,
     )?;
     let consent = applicant.sign(&acceptance_message(&exchange, &reviewed_offer));
     escrow.commit(&exchange, &consent)?;
-    println!("7. Applicant accepts the exact position; Party atomically commits BOTH releases.");
+    println!("7. Applicant accepts; coordinator atomically commits BOTH releases.");
     assert!(escrow.release_company(&exchange)?.is_none());
     drop(escrow);
-    let mut escrow = PartyEscrow::open(&escrow_path, party.verifying_key())?;
+    let mut escrow = CoordinatorEscrow::open(&escrow_path, issuer.verifying_key())?;
     let resume_key = escrow
         .release_applicant(&exchange)?
         .ok_or_else(|| io::Error::other("missing resume release"))?;
@@ -228,7 +228,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     drop(company);
     drop(escrow);
     println!("9. Company disconnects; coordinator restarts between releases.");
-    let escrow = PartyEscrow::open(&escrow_path, party.verifying_key())?;
+    let escrow = CoordinatorEscrow::open(&escrow_path, issuer.verifying_key())?;
     let identity_key = escrow
         .release_company(&exchange)?
         .ok_or_else(|| io::Error::other("missing reciprocal release"))?;
@@ -240,7 +240,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let revealed: CompanyIdentity = serde_json::from_slice(&opened)?;
     println!(
-        "10. Applicant decrypts the Party-attested company identity:\n{}",
+        "10. Applicant decrypts the issuer-attested company identity:\n{}",
         serde_json::to_string_pretty(&revealed)?
     );
     println!(

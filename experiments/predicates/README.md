@@ -1,6 +1,6 @@
-# Party-certified category predicate — minimal Arkworks PoC
+# Issuer-certified category predicate — minimal Arkworks PoC
 
-Small standalone experiments with Party-certified attributes; no service or
+Small standalone experiments with issuer-certified attributes; no service or
 application integration. These do not select a production anonymous-credential
 or identity-escrow construction.
 
@@ -31,14 +31,14 @@ in SQLite, as described in its README.
 
 ### Statement
 
-> I know a salted category record in this Party-signed batch, and its category
+> I know a salted category record in this issuer-signed batch, and its category
 > equals one of the two public allowed categories.
 
-- **Public:** Party-signed batch root, requested allowed categories, Groth16 proof.
+- **Public:** Issuer-signed batch root, requested allowed categories, Groth16 proof.
 - **Private:** category, 32-byte salt, sibling commitment and position.
-- **Verifier configuration:** expected Party public key and circuit verifying key.
+- **Verifier configuration:** expected issuer public key and circuit verifying key.
 
-The Party signs a common root rather than each participant presenting a distinct
+The issuer signs a common root rather than each participant presenting a distinct
 signed commitment. A per-participant public commitment would be a stable
 identifier. A shared root still reveals **batch membership**; a batch of two is
 only a tiny functional fixture, not a useful anonymity guarantee.
@@ -47,10 +47,10 @@ only a tiny functional fixture, not a useful anonymity guarantee.
 
 1. `leaf = SHA256(leaf-domain || category-byte || random-salt)`.
 2. `root = SHA256(node-domain || left-leaf || right-leaf)`.
-3. Party signs `signature-domain || root` with Ed25519.
+3. Issuer signs `signature-domain || root` with Ed25519.
 4. Holder uses Arkworks Groth16 over BLS12-381 to prove root membership and the
    allowed-category predicate together.
-5. Verifier checks The Party signature outside the circuit, then verifies the
+5. Verifier checks the issuer signature outside the circuit, then verifies the
    Groth16 proof against **that exact root and its own requested allowed set**.
 
 The signature and circuit are bound through the root public input. This avoids
