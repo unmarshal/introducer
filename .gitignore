@@ -13,3 +13,4 @@ dist/
 .env.*.local
 test-results/
 playwright-report/
+__pycache__/

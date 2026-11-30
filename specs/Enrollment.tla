@@ -1,184 +1,206 @@
------------------------------ MODULE Enrollment -----------------------------
-EXTENDS Naturals, FiniteSets, TLC
+---------------------------- MODULE Enrollment ----------------------------
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+CONSTANTS Codes, Commitments
+NoCode == "unknown"
+NoRow == "none"
+Elems(s) == {s[k] : k \in 1..Len(s)}
+Orders(S) == {s \in [1..Cardinality(S) -> S] : Elems(s) = S}
 
-CONSTANTS Ops, Invites, Grant
-Members == {"m1", "m2"}
-Keys == {"k1", "k2", "k3", "k4"}
-Enrolls == Ops \cap {"e1", "e2"}
-Rotations == Ops \cap {"r1", "r2"}
-Owner(o) == IF o = "e2" THEN "m2" ELSE "m1"
-NewKey(o) == CASE o = "e1" -> "k1" [] o = "e2" -> "k2"
-                 [] o = "r1" -> "k3" [] OTHER -> "k4"
-\* Both enrollment attempts race for the same invitation.
-Invite(o) == "i1"
-ExpectedKey(o) == IF o \in Rotations THEN "k1" ELSE "none"
-ExpectedHead(o) == IF o \in Rotations THEN "e1" ELSE "none"
+\* Hashes/roots are collision-free structural values, NOT implementations.
+RECURSIVE Leaves(_)
+Leaves(v) == IF Len(v) = 0 THEN <<>>
+             ELSE Leaves(SubSeq(v,1,Len(v)-1)) \o v[Len(v)].batch
+Prefix(a,b) == Len(a) <= Len(b) /\ a = SubSeq(b,1,Len(a))
+Minted(v) == IF Len(v) = 0 THEN 0 ELSE v[Len(v)].minted
+Entry(v,b,m) == [prev |-> v, batch |-> b, minted |-> m,
+                count |-> Len(Leaves(v) \o b), root |-> Leaves(v) \o b]
+Valid(v) ==
+  \A k \in 1..Len(v):
+    LET e == v[k] p == SubSeq(v,1,k-1) IN
+    /\ e.prev = p
+    /\ e.root = Leaves(p) \o e.batch
+    /\ e.count = Len(e.root)
+    /\ Cardinality(Elems(e.root)) = Len(e.root)
+    /\ e.count <= e.minted
+    /\ IF Len(e.batch) = 0
+       THEN e.minted > Minted(p)
+       ELSE e.minted = Minted(p)
 
-VARIABLES issued, cancelled, expired, sponsorRevoked, spent, members, revoked,
-          active, head, phase, backups, pins, tombstones, checked, received, up,
-          admitted, rotated, lostReply
-vars == <<issued, cancelled, expired, sponsorRevoked, spent, members, revoked,
-          active, head, phase, backups, pins, tombstones, checked, received, up,
-          admitted, rotated, lostReply>>
-\* admitted/rotated/lostReply are specification history, NOT retained graph data.
+VARIABLES d, up, preparing, reply, lost, recovered, pin, confirmed, audit,
+          rx, row
+vars == <<d, up, preparing, reply, lost, recovered, pin, confirmed, audit,
+          rx, row>>
+\* d is durable server state; audit is ghost admission history, never stored.
+\* pin/confirmed are durable client state. Replies/preparation are volatile.
+\* rx/row are specification-only observations of each redemption step.
+Pending(s) == {p[2] : p \in s.pending}
+Members(s) == Elems(s.members)
+Existing(s,c) == c \in Pending(s) \cup Members(s)
+Live(s,i) == i \in s.issued \ (s.spent \cup s.cancelled) /\ ~s.expired
+\* Server decision ladder: the EVENT table as an implementation would code it.
+Result(s,i,c) ==
+  IF <<i,c>> \in s.pending THEN "accepted"
+  ELSE IF Existing(s,c) THEN "already-enrolled"
+  ELSE IF i \in s.spent THEN "used"
+  ELSE IF ~Live(s,i) THEN "invalid"
+  ELSE "accepted"
+
+\* Independent oracle over raw fields; shares no operator with Result.
+RawPending(s) == {p[2] : p \in s.pending}
+Seen(s,c) == c \in RawPending(s) \cup Elems(s.members)
+RawLive(s,i) ==
+  /\ i \in s.issued /\ i \notin s.spent /\ i \notin s.cancelled /\ ~s.expired
+Outcome(s,t,i,c,r) ==
+  /\ r \in {"accepted","already-enrolled","used","invalid"}
+  /\ r = "accepted" =>
+       \/ <<i,c>> \in s.pending /\ t = s
+       \/ /\ RawLive(s,i) /\ ~Seen(s,c)
+          /\ t = [s EXCEPT !.spent = @ \cup {i}, !.pending = @ \cup {<<i,c>>}]
+  /\ r = "already-enrolled" => <<i,c>> \notin s.pending /\ Seen(s,c) /\ t = s
+  /\ r = "used" => ~Seen(s,c) /\ i \in s.spent /\ t = s
+  /\ r = "invalid" => ~Seen(s,c) /\ i \notin s.spent /\ ~RawLive(s,i) /\ t = s
+\* Witness label for the pre-state of a redemption. R2own uses ghost history:
+\* this exact pair was admitted (audit), its accepted reply lost, then sealed.
+RowOf(s,i,c) ==
+  CASE <<i,c>> \in s.pending -> IF s.expired THEN "R1x" ELSE "R1"
+    [] Seen(s,c) ->
+         (CASE <<i,c>> \in lost \cap audit /\ c \in Elems(s.members) -> "R2own"
+            [] i \notin s.issued -> "R2unknown"
+            [] RawLive(s,i) -> "R2live"
+            [] i \in s.spent /\ c \in RawPending(s) -> "R2spent"
+            [] i \notin s.spent -> "R2dead"
+            [] OTHER -> "R2other")
+    [] i \in s.spent -> IF s.expired THEN "R3x" ELSE "R3"
+    [] i \notin s.issued -> "R4unknown"
+    [] i \in s.cancelled -> "R4cancelled"
+    [] s.expired -> "R4expired"
+    [] OTHER -> "R5"
+
+\* Volatile seal preparation: shuffled batch plus the log head it extends.
+NoPrep == [b |-> <<>>, h |-> 0]
+Fresh(s,p) == Elems(p.b) = Pending(s) /\ p.h = Len(s.log)
+
 Init ==
-  /\ issued = {} /\ cancelled = {} /\ expired = FALSE
-  /\ sponsorRevoked = FALSE /\ spent = {} /\ members = {} /\ revoked = {}
-  /\ active = [m \in Members |-> "none"]
-  /\ head = [m \in Members |-> "none"]
-  /\ phase = [o \in Ops |-> "new"]
-  /\ backups = {} /\ pins = {} /\ tombstones = {} /\ checked = {}
-  /\ received = {} /\ up = TRUE
-  /\ admitted = {} /\ rotated = {} /\ lostReply = FALSE
-
-Issue(i) ==
-  /\ up /\ ~sponsorRevoked /\ i \notin issued /\ Cardinality(issued) < Grant
-  /\ issued' = issued \cup {i}
-  /\ UNCHANGED <<cancelled, expired, sponsorRevoked, spent, members, revoked,
-       active, head, phase, backups, pins, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
+  /\ d = [issued |-> {}, spent |-> {}, cancelled |-> {}, expired |-> FALSE,
+          pending |-> {}, members |-> <<>>, log |-> <<>>]
+  /\ up = TRUE /\ preparing = NoPrep /\ reply = <<>>
+  /\ lost = {} /\ recovered = FALSE /\ pin = <<>> /\ confirmed = {}
+  /\ audit = {} /\ rx = FALSE /\ row = NoRow
+Mint(i) ==
+  /\ up /\ i \notin d.issued
+  /\ d' = [d EXCEPT !.issued = @ \cup {i},
+       !.log = Append(@,Entry(@,<<>>,Cardinality(d.issued)+1))]
+  /\ UNCHANGED <<up,preparing,reply,lost,recovered,pin,confirmed,audit,rx,row>>
 Cancel(i) ==
-  /\ up /\ i \in issued /\ i \notin cancelled
-  /\ cancelled' = cancelled \cup {i}
-  /\ UNCHANGED <<issued, expired, sponsorRevoked, spent, members, revoked,
-       active, head, phase, backups, pins, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
+  /\ up /\ i \in d.issued \ (d.spent \cup d.cancelled)
+  /\ d' = [d EXCEPT !.cancelled = @ \cup {i}]
+  /\ UNCHANGED <<up,preparing,reply,lost,recovered,pin,confirmed,audit,rx,row>>
 Expire ==
-  /\ ~expired /\ expired' = TRUE
-  /\ UNCHANGED <<issued, cancelled, sponsorRevoked, spent, members, revoked,
-       active, head, phase, backups, pins, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
-RevokeSponsor ==
-  /\ up /\ ~sponsorRevoked /\ sponsorRevoked' = TRUE
-  /\ UNCHANGED <<issued, cancelled, expired, spent, members, revoked,
-       active, head, phase, backups, pins, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
-Revoke(m) ==
-  /\ up /\ m \in members \ revoked /\ revoked' = revoked \cup {m}
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       active, head, phase, backups, pins, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
-
-\* The honest client has confirmed its fresh phrase and round-tripped ciphertext.
-\* Storage persists AND pins exact immutable bytes, separately from issuer commit.
-Prepare(o) ==
-  /\ phase[o] = "new"
-  /\ phase' = [phase EXCEPT ![o] = "prepared"]
-  /\ backups' = backups \cup {o} /\ pins' = pins \cup {o}
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
-Check(o) ==
-  /\ up /\ phase[o] = "prepared" /\ o \in backups \cap pins
-  /\ o \notin checked /\ checked' = checked \cup {o}
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, phase, backups, pins, tombstones, received, up,
-       admitted, rotated, lostReply>>
-Eligible(o) ==
-  IF o \in Enrolls
-  THEN /\ Invite(o) \in issued \ (spent \cup cancelled)
-       /\ ~expired /\ ~sponsorRevoked /\ Owner(o) \notin members
-  ELSE /\ Owner(o) \in members \ revoked
-       /\ active[Owner(o)] = ExpectedKey(o)
-       /\ head[Owner(o)] = ExpectedHead(o)
-Commit(o) ==
-  /\ up /\ phase[o] = "prepared" /\ o \in checked /\ Eligible(o)
-  /\ o \in backups \cap pins
-  /\ phase' = [phase EXCEPT ![o] = "committed"]
-  /\ members' = members \cup {Owner(o)}
-  /\ active' = [active EXCEPT ![Owner(o)] = NewKey(o)]
-  /\ head' = [head EXCEPT ![Owner(o)] = o]
-  /\ spent' = IF o \in Enrolls THEN spent \cup {Invite(o)} ELSE spent
-  /\ admitted' = IF o \in Enrolls THEN admitted \cup {o} ELSE admitted
-  /\ rotated' = IF o \in Rotations THEN rotated \cup {o} ELSE rotated
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, revoked,
-       backups, pins, tombstones, checked, received, up, lostReply>>
-Abort(o) ==
-  /\ up /\ phase[o] = "prepared"
-  /\ phase' = [phase EXCEPT ![o] = "aborted"]
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, backups, pins, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
-\* A durable decision releases only its own pin. Committed head remains protected.
-Finalize(o) ==
-  /\ up /\ phase[o] \in {"committed", "aborted"} /\ o \in pins
-  /\ pins' = pins \ {o}
-  /\ tombstones' = IF phase[o] = "aborted" THEN tombstones \cup {o}
-       ELSE IF o \in Rotations THEN tombstones \cup {ExpectedHead(o)}
-       ELSE tombstones
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, phase, backups, checked, received, up,
-       admitted, rotated, lostReply>>
-Delete(o) ==
-  /\ o \in (backups \cap tombstones) \ pins
-  /\ \A m \in members : head[m] # o
-  /\ backups' = backups \ {o}
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, phase, pins, tombstones, checked, received, up,
-       admitted, rotated, lostReply>>
-\* Fresh proof of the CURRENT key retrieves own credential, without invitation.
-Fetch(m) ==
-  /\ up /\ m \in members \ revoked /\ head[m] \notin received
-  /\ received' = received \cup {head[m]}
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, phase, backups, pins, tombstones, checked, up,
-       admitted, rotated, lostReply>>
+  /\ ~d.expired /\ d' = [d EXCEPT !.expired = TRUE]
+  /\ UNCHANGED <<up,preparing,reply,lost,recovered,pin,confirmed,audit,rx,row>>
+Redeem(i,c) ==
+  /\ up
+  /\ LET r == Result(d,i,c)
+         fresh == r = "accepted" /\ <<i,c>> \notin d.pending
+     IN
+     /\ d' = IF fresh THEN [d EXCEPT !.spent = @ \cup {i},
+                                      !.pending = @ \cup {<<i,c>>}] ELSE d
+     /\ audit' = IF fresh THEN audit \cup {<<i,c>>} ELSE audit
+     /\ reply' = <<i,c,r>>
+     /\ recovered' = (recovered \/ (<<i,c>> \in lost /\ Existing(d,c) /\
+                           r \in {"accepted","already-enrolled"}))
+  /\ rx' = ~rx /\ row' = RowOf(d,i,c)
+  /\ UNCHANGED <<up,preparing,lost,pin,confirmed>>
+Prepare ==
+  /\ up /\ preparing = NoPrep /\ d.pending # {}
+  /\ \E b \in Orders(Pending(d)): preparing' = [b |-> b, h |-> Len(d.log)]
+  /\ UNCHANGED <<d,up,reply,lost,recovered,pin,confirmed,audit,rx,row>>
+\* Commit revalidates the snapshot; the entry is built from the prepared head.
+Seal ==
+  /\ up /\ preparing # NoPrep /\ d.pending # {} /\ Fresh(d,preparing)
+  /\ LET b == preparing.b
+         pl == SubSeq(d.log,1,preparing.h)
+     IN d' = [d EXCEPT !.members = @ \o b,
+              !.log = Append(@,Entry(pl,b,Minted(pl))),
+              !.pending = {}]
+  /\ preparing' = NoPrep
+  /\ UNCHANGED <<up,reply,lost,recovered,pin,confirmed,audit,rx,row>>
+Discard ==
+  /\ up /\ preparing # NoPrep /\ ~Fresh(d,preparing) /\ preparing' = NoPrep
+  /\ UNCHANGED <<d,up,reply,lost,recovered,pin,confirmed,audit,rx,row>>
 Crash ==
-  /\ up /\ up' = FALSE /\ checked' = {}
-  /\ lostReply' = (lostReply \/ (\E m \in members : head[m] \notin received))
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, phase, backups, pins, tombstones, received,
-       admitted, rotated>>
+  /\ up /\ up' = FALSE /\ preparing' = NoPrep
+  /\ lost' = IF reply # <<>> THEN
+                IF reply[3] = "accepted"
+                THEN lost \cup {<<reply[1],reply[2]>>} ELSE lost
+             ELSE lost
+  /\ reply' = <<>>
+  /\ UNCHANGED <<d,recovered,pin,confirmed,audit,rx,row>>
 Restart ==
   /\ ~up /\ up' = TRUE
-  /\ UNCHANGED <<issued, cancelled, expired, sponsorRevoked, spent, members,
-       revoked, active, head, phase, backups, pins, tombstones, checked, received,
-       admitted, rotated, lostReply>>
+  /\ UNCHANGED <<d,preparing,reply,lost,recovered,pin,confirmed,audit,rx,row>>
+DropReply ==
+  /\ reply # <<>> /\ reply' = <<>>
+  /\ lost' = IF reply[3] = "accepted"
+             THEN lost \cup {<<reply[1],reply[2]>>} ELSE lost
+  /\ UNCHANGED <<d,up,preparing,recovered,pin,confirmed,audit,rx,row>>
+Read ==
+  /\ up /\ pin # d.log
+  /\ Valid(d.log) /\ Prefix(pin,d.log)
+  /\ pin' = d.log /\ confirmed' = Elems(Leaves(d.log))
+  /\ UNCHANGED <<d,up,preparing,reply,lost,recovered,audit,rx,row>>
 Next ==
-  \/ \E i \in Invites : Issue(i) \/ Cancel(i)
-  \/ Expire \/ RevokeSponsor
-  \/ \E m \in Members : Revoke(m) \/ Fetch(m)
-  \/ \E o \in Ops : Prepare(o) \/ Check(o) \/ Commit(o) \/ Abort(o)
-                      \/ Finalize(o) \/ Delete(o)
-  \/ Crash \/ Restart
+  \/ \E i \in Codes: Mint(i) \/ Cancel(i)
+  \/ \E i \in Codes \cup {NoCode}, c \in Commitments: Redeem(i,c)
+  \/ Expire \/ Prepare \/ Seal \/ Discard \/ Crash \/ Restart \/ DropReply
+  \/ Read
 SafetySpec == Init /\ [][Next]_vars
-Spec == SafetySpec /\ <>[]up
-        /\ \A o \in Ops : WF_vars(Abort(o)) /\ WF_vars(Finalize(o))
-                           /\ WF_vars(Delete(o))
-        /\ \A m \in Members : WF_vars(Fetch(m))
+\* Finite Codes bound mints/admissions, so a stable window for Seal follows.
+Spec == SafetySpec /\ <>[]up /\ WF_vars(Prepare) /\ WF_vars(Seal)
+        /\ WF_vars(Discard) /\ WF_vars(Read)
 
 TypeOK ==
-  /\ issued \subseteq Invites /\ spent \subseteq issued /\ cancelled \subseteq issued
-  /\ members \subseteq Members /\ revoked \subseteq members
-  /\ active \in [Members -> Keys \cup {"none"}]
-  /\ head \in [Members -> Ops \cup {"none"}]
-  /\ phase \in [Ops -> {"new", "prepared", "committed", "aborted"}]
-  /\ backups \subseteq Ops /\ pins \subseteq backups /\ tombstones \subseteq Ops
-  /\ checked \subseteq Ops /\ received \subseteq Ops
-  /\ admitted \subseteq Enrolls /\ rotated \subseteq Rotations
-  /\ up \in BOOLEAN /\ expired \in BOOLEAN /\ sponsorRevoked \in BOOLEAN
-  /\ lostReply \in BOOLEAN
-BoundedGrants == Cardinality(issued) <= Grant
-OneAdmission == \A a,b \in admitted : Invite(a) = Invite(b) => a = b
-StablePrincipal == members = {Owner(o) : o \in admitted}
-ActiveBackup == \A m \in members :
-  /\ head[m] \in backups /\ phase[head[m]] = "committed"
-  /\ active[m] = NewKey(head[m])
-NoEarlyReply == \A o \in received : phase[o] = "committed"
-NoResurrection == \A o \in admitted \cup rotated : phase[o] = "committed"
-SingleRotation == Cardinality(rotated) <= 1
-PinSafety == \A o \in Ops : phase[o] = "prepared" => o \in pins \cap backups
-PreparedResolves == \A o \in Ops : (phase[o] = "prepared") ~> (phase[o] # "prepared")
-Finalized == \A o \in Ops :
-  (phase[o] \in {"committed", "aborted"}) ~> (o \notin pins)
-ResultRecoverable == \A m \in Members :
-  (m \in members) ~> (m \in revoked \/ head[m] \in received)
-CommitRechecksEligibility == [][\A o \in Ops :
-  (phase[o] # "committed" /\ phase'[o] = "committed") => Eligible(o)]_vars
-NoAllowanceRefund == [][issued \subseteq issued']_vars
-\* Deliberately false properties: expected witnesses, not guarantees.
-NeverAdmit == admitted = {}
-NeverRotate == rotated = {}
-NeverLoseReply == ~lostReply
-NeverDelete == tombstones \subseteq backups
+  /\ d.issued \subseteq Codes /\ d.spent \subseteq d.issued
+  /\ d.cancelled \subseteq d.issued /\ d.expired \in BOOLEAN
+  /\ d.pending \subseteq Codes \X Commitments
+  /\ d.members \in Seq(Commitments)
+  /\ up \in BOOLEAN /\ rx \in BOOLEAN
+  /\ preparing.b \in Seq(Commitments) /\ preparing.h \in Nat
+OneUse == \A i \in Codes: Cardinality({p \in audit : p[1] = i}) <= 1
+NoDoubleCharge == \A c \in Commitments:
+                    Cardinality({p \in audit : p[2] = c}) <= 1
+Conservation ==
+  /\ Cardinality(d.spent) = Cardinality(d.pending) + Len(d.members)
+  /\ Pending(d) \cap Members(d) = {}
+  /\ Cardinality(Members(d)) = Len(d.members)
+  /\ {p[1] : p \in d.pending} \subseteq d.spent
+  /\ {p[2] : p \in audit} = Pending(d) \cup Members(d)
+AtomicLog ==
+  /\ Valid(d.log)
+  /\ Leaves(d.log) = d.members
+  /\ Minted(d.log) = Cardinality(d.issued)
+PairErasure == \A p \in d.pending: p[2] \notin Members(d)
+VerifiedOnly == confirmed \subseteq Members(d) /\ Prefix(pin,d.log)
+AppendOnly == [][Prefix(d.log,d.log')]_vars
+ResultSemantics ==
+  [][rx' # rx => Outcome(d,d',reply'[1],reply'[2],reply'[3])]_vars
+CommitEligible == [][\A p \in audit' \ audit:
+    /\ p[1] \in d.issued /\ p[1] \notin d.spent \cup d.cancelled
+    /\ ~d.expired
+    /\ p[2] \notin RawPending(d) \cup Elems(d.members)]_vars
+SealTakesAll == [][Len(d'.members) > Len(d.members) =>
+    /\ d'.pending = {}
+    /\ Elems(SubSeq(d'.members,Len(d.members)+1,Len(d'.members)))
+         = RawPending(d)]_vars
+AcceptedEventuallySealed == \A c \in Commitments:
+                            (c \in Pending(d)) ~> (c \in Members(d))
+SealedEventuallyVerified == \A c \in Commitments:
+                            (c \in Members(d)) ~> (c \in confirmed)
+NeverSeal == d.members = <<>>
+NeverRecover == ~recovered
+NeverCrashPending == up \/ d.pending = {}
+NeverCrashAfterSeal == up \/ d.members = <<>>
+NeverSecondBatch == Len(d.members) < 2 \/ Cardinality({k \in 1..Len(d.log):
+                                                    d.log[k].batch # <<>>}) < 2
+NeverStale == preparing = NoPrep \/ Fresh(d,preparing)
 =============================================================================

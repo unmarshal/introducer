@@ -1,7 +1,0 @@
-SYNTHETIC DEMO RESUME
-
-Applicant: Example Candidate
-Industry: Software
-Experience: Four years building backend services.
-
-This fictional resume exists only to demonstrate recipient-only encryption.

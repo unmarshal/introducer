@@ -1,8 +1,24 @@
 # Operator-blind design: stateless client
 
-Status: proposed, 2026-11-29. Not agreed, not modelled. If adopted it supersedes
-the enrollment decisions listed under [Changes to agreed decisions](#changes-to-agreed-decisions);
-until then [`ENROLLMENT_PROTOCOL.md`](ENROLLMENT_PROTOCOL.md) remains the register.
+Status: non-normative future proposal, 2026-11-29. The event enrollment subset
+has been adopted and refined in [EVENT.md](EVENT.md), the sole current
+specification. Its explicit redemption precedence overrides the overlapping
+table below. Everything beyond that subset remains proposed; cryptographic
+claims here are not launch requirements or verified dependency selections.
+Historical models and decision registers are preserved in Git at `34fc879`.
+
+Terminology: see the [shared glossary](../UBIQUITOUS_LANGUAGE.md) for identity,
+admission, enrollment, roots, scopes and nullifiers, and the
+[Semaphore guide](../reports/Semaphore%20ownership%20guide.md#reading-the-cryptography)
+for cryptographic abbreviations. A **request** is a posted opportunity or need;
+a **response** is a member's reply; an **introduction** is the proposed
+pair-specific contact exchange. A **contact package** is the encrypted data
+chosen for that exchange, not a real-world identity certification.
+A **relay** forwards traffic between clients and coordinator to reduce direct
+network linkage. A **voucher** is a purchased bearer entitlement exchanged for
+request tokens; a **blind signature** signs a hidden token so issuance cannot
+ordinarily be linked to its later presentation. These are future concepts, not
+event enrollment requirements.
 
 A referral network for private discovery and introductions. Client keys derive
 from a recovery phrase; every action is authorized by an anonymous membership
@@ -310,7 +326,7 @@ For a request R and a responder:
 Optional: both clients show a short code derived from the transcript, compared
 when the parties first talk, which detects an operator in the middle.
 
-This keeps the order in [`Introductions.tla`](Introductions.tla): deposits,
+This keeps the order in historical `Introductions.tla` (Git `34fc879:specs/Introductions.tla`): deposits,
 consent over both package commitments, then commit and joint availability.
 
 ## Payment
@@ -441,16 +457,17 @@ If adopted:
 
 Also affected:
 
-- [`Introductions.tla`](Introductions.tla): opt-in becomes client-local, so
+- Historical `Introductions.tla` (Git `34fc879:specs/Introductions.tla`): opt-in becomes client-local, so
   `VoluntaryResponses` is vacuous; `paid` becomes tokens rather than a set of
   people; limits are per membership; self-response cannot be prevented; the model
   lacks the enter budget, deadlines, hid binding, root versions and mailbox.
-- [`Enrollment.tla`](Enrollment.tla) shrinks to invitations, pending pool, sealing
-  and boundary rotation; [`Vault.tla`](Vault.tla) is obsolete.
-- [`TOPOLOGY.md`](TOPOLOGY.md): issuer and coordinator are one process; the
+- Historical `Enrollment.tla` (Git `34fc879:specs/Enrollment.tla`) was replaced for
+  the event by invitations, pending pool and sealing only; boundary rotation
+  remains proposed. `Vault.tla` is obsolete and removed (Git `34fc879:specs/Vault.tla`).
+- Historical `TOPOLOGY.md` (Git `34fc879:specs/TOPOLOGY.md`): issuer and coordinator are one process; the
   independent party is a new role and does not serve code.
-- [`IDENTITY_VAULT.md`](IDENTITY_VAULT.md) and `apps/web/src/identity/vault.ts`:
-  the random P-256 key must not ship as the event credential.
+- Historical `IDENTITY_VAULT.md` (Git `34fc879:specs/IDENTITY_VAULT.md`) and the removed
+  `apps/web/src/identity/vault.ts`: the random P-256 key is not the event credential.
 
 ## Adoption
 

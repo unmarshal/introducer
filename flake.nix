@@ -1,5 +1,5 @@
 {
-  description = "Introducer — privacy-preserving hiring protocol models";
+  description = "Introducer — event enrollment protocol models";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -30,12 +30,7 @@
               bash
               shellcheck
               nixfmt
-              cargo
-              rustc
-              rustfmt
-              clippy
               just
-              nodejs_22
             ];
           };
         }
