@@ -26,7 +26,7 @@ algorithms for the event.
 | **Collision resistance** | Difficulty of finding two different inputs with the same hash output. |
 | **Preimage resistance** | Difficulty of finding an input matching a given hash output. |
 | **Poseidon** | A family of hashes designed for efficient arithmetic-circuit evaluation. |
-| **`poseidon2()`** | This library's two-input Poseidon function, not a reference to the separate Poseidon2 hash design. |
+| **`poseidon2()`** | The `poseidon-lite` export for original Poseidon over two inputs, not the separate Poseidon2 hash design. |
 | **BLAKE-512** | The original 512-bit BLAKE hash used inside this identity derivation, distinct from BLAKE2b. |
 | **Keccak-256** | The 256-bit Keccak hash used in Semaphore's message/scope preprocessing, distinct from standardized SHA3-256. |
 | **Finite field** | A finite set of values with addition, subtraction, multiplication and division by nonzero values, following field arithmetic. |
@@ -37,7 +37,7 @@ algorithms for the event.
 | **Discrete logarithm** | Recovery of `s` from `P` and `[s]P`, the hard problem underlying the relevant curve assumptions. |
 | **Baby Jubjub / Base8** | The curve used for Semaphore identity arithmetic / its selected prime-order subgroup generator. |
 | **EdDSA-Poseidon** | The Baby Jubjub signature construction used by the identity library, distinct from Ed25519 and from anonymous membership proofs. |
-| **BN254 / `bn128`** | Names used for the pairing-curve family supporting this Groth16 proof system; the name is not a claim of 128-bit security. |
+| **BN254 / `bn128`** | Names used here for the specific Barreto–Naehrig pairing curve supporting this Groth16 proof system; the name is not a claim of 128-bit security. |
 | **Base field / scalar field** | The field for curve coordinates / the field associated with its prime-order subgroup scalars. |
 | **Canonical encoding** | One permitted representation per value, preventing alternate spellings from becoming different protocol identifiers. |
 | **Big-endian / little-endian** | Integer byte order with the most significant / least significant byte first. |
@@ -83,7 +83,7 @@ algorithms for the event.
 | **Replay** | Presentation of an already-used or captured authorization again. |
 | **Front-running** | Submission of a copied authorization before its intended sender's submission takes effect. |
 | **Metadata / side channel** | Information about activity rather than its intended payload / an observable that leaks information outside the intended protocol statement. |
-| **Perfect zero knowledge** | Equality of the relevant proof-view distributions in the ideal mathematical definition, not a whole-application anonymity guarantee. |
+| **Perfect zero knowledge** | Real proofs have the same distribution as proofs simulated without the witness using the setup trapdoor, an exact property of the ideal construction rather than a whole-application anonymity guarantee. |
 | **Computational security** | A claim limited by the attacker's feasible resources and specified hardness assumptions. |
 | **Security bits** | A logarithmic estimate of attack cost under a particular attack model, not a key-size measurement or runtime promise. |
 | **RSA modulus / factoring** | The public composite integer in an RSA key / recovery of its prime factors. |
@@ -110,7 +110,7 @@ algorithms for the event.
 
 The later proof-packing section reuses `A`, `B`, `C` for **Groth16 proof points**;
 those are different objects from the identity public key and commitment.
-An **identity commitment** is public cryptographic data; a **database commit**
+An **identity commitment** is public cryptographic data; a **transaction commit**
 is a durable state transition; a **code release** is a software publication.
 
 ## 1. The event owns a recoverable credential and public history, not anonymous authorization
@@ -163,7 +163,7 @@ The phrase, `k`, and `s` are all sensitive, but not identical. The phrase recove
 
 The event's invitation is a random 128-bit bearer code. Minting atomically creates its durable record and a public count-only Mint entry before delivery. Redemption submits `(code,C)` and uses ordered, first-match semantics: the exact pending pair returns `accepted`, including after expiry; an already-pending or sealed `C` returns `already-enrolled`, regardless of code validity; otherwise a spent code returns `used`; an unknown, cancelled or expired code returns `invalid`; otherwise the transaction spends the code and inserts the pending pair. This order is intentional. A second live code submitted for an existing `C` stays live. An `accepted` response is advisory, not final enrollment. ([Event invitations and redemption](../specs/EVENT.md))
 
-At sealing, one transaction takes all pending commitments at its serialization point, shuffles their order, appends them to the membership list, writes an Append entry and deletes their pending pairings. Empty sealing is a no-op; the minimum nonempty batch is one. A crash before commit leaves the pending state; a crash after commit leaves the complete sealed result. Publication and signatures follow committed state. The phrase holder becomes confirmed only after checking an extending authenticated history and finding `C` in the sealed list. ([Event sealing and verification](../specs/EVENT.md))
+At sealing, one transaction takes all pending commitments at its serialization point, shuffles their order, appends them to the membership list, writes an Append entry and deletes their pending pairings. Empty sealing is a no-op; the minimum nonempty batch is one. A crash before commit leaves the pending state; a crash after commit leaves the complete sealed result. Publication and signatures follow committed state. The phrase holder reaches enrollment completion only after checking an extending authenticated history and finding `C` in the sealed list. ([Event sealing and verification](../specs/EVENT.md))
 
 Deleting pairings is a non-retention policy, not proof that the operator forgot them. At redemption it sees code, commitment and IP and can record their association. It can also mint invitations for itself. The public count proves neither unique humans nor honest distribution. **The event expressly makes no anonymity claim.** Its useful guarantee is auditable, internally consistent enrollment relative to a checkpoint, under the specified operator and storage assumptions. ([Event trust model](../specs/EVENT.md))
 

@@ -10,8 +10,9 @@ The [shared glossary](../UBIQUITOUS_LANGUAGE.md) defines the domain vocabulary.
 The **operator** is the issuing authority; the **coordinator** is its service.
 An **invitation** is a bearer authorization: possession of its secret code permits
 redemption, without identifying the person presenting it. **Admission** is the
-durable acceptance of a new commitment into the pending pool. **Sealing** publishes
-that commitment in the membership history. **Enrollment completion** is the
+durable acceptance of a new commitment into the pending pool. **Sealing** durably
+appends that commitment to the membership list and log; publication follows commit.
+**Enrollment completion** is the
 client's verification of its sealed inclusion—not merely an `accepted` reply.
 
 **C** denotes the public membership commitment, a hash of an identity public key;
@@ -26,7 +27,7 @@ effect relative to competing transactions.
 A **checkpoint** is the signed statement of a particular log head, root and count;
 a **pin** is a trusted key or checkpoint retained for later comparisons.
 **Canonical encoding** means exactly one permitted byte/text representation for
-a value, so equivalent spellings cannot be treated as different identities.
+a value, so equivalent spellings cannot be treated as different values or identifiers.
 
 ## Scope and trust
 
@@ -48,11 +49,13 @@ a valid signature on a new statement without the signing authority's secret key.
 
 ## Identity and recovery
 
-Generate 16 random entropy bytes locally; entropy here is the unpredictable input
-material, not an extra secret beyond those bytes. Encode it as 12 English
+Generate 16 random entropy bytes locally; **entropy** here is BIP-39's term for
+these random bytes, carrying 128 bits of unpredictability that derivation does
+not increase. Encode them as 12 English
 **BIP-39** words, the standard mnemonic encoding with a checksum.
 Decode words back to entropy, **not** BIP-39's PBKDF2 seed derivation.
-**PBKDF2** is BIP-39's separate password-based derivation step; we do not use it.
+**PBKDF2** is BIP-39's separate PBKDF2-HMAC-SHA512 mnemonic-and-optional-passphrase
+to seed step; we do not use it or its optional passphrase.
 Re-enter the phrase before sending a redemption; derive:
 
 - **HKDF-SHA256**: the extract-and-expand key derivation function based on
@@ -64,11 +67,13 @@ Re-enter the phrase before sending a redemption; derive:
 
 **Salt** is HKDF's extraction parameter; **info** is its context label, which
 separates this deployment and key purpose from others. Neither is secret.
-**UTF-8** is the text-to-byte encoding; a **field element** is an integer in the
-cryptographic field's permitted range, not an arbitrary-length number.
+**UTF-8** is the text-to-byte encoding; a **field element** here is an integer
+from zero up to, but excluding, the BN254 scalar-field modulus (also Baby Jubjub's
+base-field modulus), the field used by Semaphore's Poseidon.
 
 These derivation choices are the event profile for review, not a shipped format.
-The **profile** is the versioned set of algorithms, parameters and encodings.
+The **credential profile** covers identity derivation and encoding; the broader
+**protocol profile** also covers the tree, log and checkpoint algorithms and formats.
 The **dependency closure** includes a library and all its transitive dependencies;
 **test vectors** are fixed inputs and expected outputs shared across implementations.
 Freeze the deployment string/encoding, exact dependency closure and shared

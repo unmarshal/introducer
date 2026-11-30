@@ -12,7 +12,7 @@ Cryptographic notation is defined in the
 | Term | Definition | Aliases to avoid |
 |---|---|---|
 | **Deployment** | One independently operated community with its own membership history and protocol configuration. | Global network |
-| **Deployment ID** | The stable identifier included in credential derivation and protocol messages to distinguish one deployment from another. | Website address, origin |
+| **Deployment ID** | The stable identifier included in credential derivation and bound by log entries and checkpoints to distinguish deployments. | Website address, origin |
 | **Origin** | The web location identified by scheme, host and port from which a client loads the application. | Deployment ID |
 | **Operator** | The person or organization authorized to issue invitations and operate the deployment. | Member, coordinator process |
 | **Coordinator** | The service that applies invitation, redemption and sealing rules to durable state. | Operator as a person |
@@ -24,16 +24,17 @@ Cryptographic notation is defined in the
 
 | Term | Definition | Aliases to avoid |
 |---|---|---|
-| **Recovery phrase** | The twelve words encoding the client's randomly generated 128-bit entropy and BIP-39 checksum. | User-chosen password |
-| **Identity entropy** | The original sixteen random bytes recovered by decoding the phrase. | BIP-39 seed, 256-bit secret |
+| **Recovery phrase** | The twelve words encoding the client's randomly generated 128-bit entropy and BIP-39 checksum. | User-chosen password, optional BIP-39 passphrase |
+| **Phrase entropy (E)** | The original sixteen random bytes recovered by decoding the phrase. | BIP-39 seed, 256-bit secret |
 | **Membership identity** | The deployment-derived Semaphore cryptographic identity whose secret controls one membership commitment. | Person, name, account |
 | **Private-key input** | The 32 derived bytes supplied to the Semaphore identity constructor. | Secret scalar |
 | **Secret scalar** | The secret integer derived from those bytes that determines the identity public key and future proof nullifiers. | Phrase, private-key input |
 | **Identity public key** | The Baby Jubjub curve point derived from the secret scalar. | Commitment |
-| **Membership commitment (C)** | The public Poseidon hash of the identity public-key coordinates that serves as a membership-tree leaf. | Secret, database commit |
+| **Membership commitment (C)** | The public Poseidon hash of the identity public-key coordinates that serves as a membership-tree leaf. | Secret, transaction commit |
 | **Phrase-only restoration** | Reconstruction of identity control from the phrase, with membership confirmed against authentic public history. | Server reset, backup download |
 | **Key control** | Possession of secret material sufficient to exercise the corresponding cryptographic identity. | Knowledge of C, legal identity |
 | **Credential profile** | The versioned derivation and encoding choices that determine which identity a phrase produces. | Library version alone |
+| **Protocol profile** | The versioned algorithms, parameters and encodings governing a deployment's protocol, including its tree, log and checkpoints. | Credential profile alone |
 
 ## Invitation and enrollment lifecycle
 
@@ -50,14 +51,18 @@ Cryptographic notation is defined in the
 | **Pending pair** | The retained association between one spent code digest and its admitted, not-yet-sealed C. | Permanent referral edge |
 | **Pending pool** | The set of admitted commitments and their code pairings awaiting sealing. | Sealed membership list |
 | **Spent invitation** | An invitation already consumed by admission, even if its C has not yet been sealed. | Expired invitation |
-| **Spent tombstone** | The retained spent-code marker used to recognize consumption during the retry window. | Code-to-member pairing |
+| **Spent tombstone** | The retained code digest with spent status used to recognize consumption during the retry window. | Code-to-member pairing |
+| **Retry window** | The promised interval for recognizing old spends, with a deferred deadline independent of and potentially later than invitation expiry. | Invitation validity period |
 | **Cancellation** | The terminal withdrawal of an unused invitation by a code holder. | Member revocation |
 | **Expiry** | The deadline condition that prevents fresh admission with an invitation. | Cancellation, removal of an admitted C |
 | **Retry-safe redemption** | Repeating a redemption without another invitation consumption or duplicate admission, although the result can change after sealing. | Identical-response guarantee |
 | **Sealing** | The atomic transition that appends all pending commitments in shuffled order to the public history and deletes their pairings. | Signing a checkpoint |
 | **Sealed membership** | A commitment included in the durable membership list through a completed seal. | Pending admission |
 | **Enrollment completion** | The client's verified inclusion of its C in authenticated sealed membership history. | Receiving `accepted` |
+| **Confirmed set (model)** | All commitments a client has verified as sealed in a log extending its pin, including but not limited to its own C. | Client's own identity only |
 | **Server recovery** | Resuming protocol operations after a crash with intact durable storage. | Phrase restoration, disk-loss recovery |
+| **Lost-reply recovery** | A retry recognizing a durably accepted admission after its reply was lost, with `accepted` or `already-enrolled` as appropriate. | Fresh admission |
+| **Issuance delivery recovery** | Resolution of uncertain invitation delivery without minting another batch for the same issuance operation. | Recovery from coordinator digests alone |
 
 The response names have precise meanings in the ordered table in `EVENT.md`:
 
@@ -66,7 +71,7 @@ The response names have precise meanings in the ordered table in `EVENT.md`:
 | **`accepted`** | Fresh admission or an exact pending-pair retry, not proof of sealed inclusion. |
 | **`already-enrolled`** | C already exists pending or sealed, except for the higher-priority exact pending-pair retry. |
 | **`used`** | The code is spent and C is neither pending nor sealed. |
-| **`invalid`** | The code cannot admit a new C and none of the higher-priority retry, existing-C or spent-code cases applies. |
+| **`invalid`** | The code is unknown, cancelled or expired and unspent, and C is neither pending nor sealed. |
 
 ## Public membership history
 
@@ -86,8 +91,8 @@ The response names have precise meanings in the ordered table in `EVENT.md`:
 | **Log prefix** | An initial sequence of complete entries from a history. | Arbitrary subset |
 | **Extending history** | A history that preserves every entry of a trusted prefix and adds entries only after it. | Any longer log |
 | **Checkpoint** | A signed statement binding deployment/profile, log head/length, tree root and member count. | Root alone |
-| **Pin** | A locally retained trusted key or checkpoint against which later material is checked. | Automatically trusted download |
-| **Manifest** | The published, authenticated description of a deployment's selected protocol profile and verification material. | Membership log |
+| **Pin** | A locally retained trusted key, checkpoint or verified log prefix against which later material is checked. | Automatically trusted download |
+| **Manifest** | The published description of a deployment's protocol profile and verification material that clients must obtain authentically, with its trust-distribution mechanism still deferred. | Membership log |
 | **Genesis** | The agreed initial log state and configuration from which history verification begins. | First observed response |
 | **Rollback** | Presentation or restoration of a history older than the accepted state. | Legitimate extension |
 | **Fork** | A history that diverges from another rather than extending it. | Different cache age |
@@ -99,6 +104,8 @@ The response names have precise meanings in the ordered table in `EVENT.md`:
 | Term | Definition | Aliases to avoid |
 |---|---|---|
 | **Membership proof** | A zero-knowledge proof of control of some identity under a particular root, bound to a public message and scope. | Identity signature |
+| **Proof profile** | The compatible circuit, depth, artifacts, verifier and encodings selected for future anonymous authorization. | Credential profile |
+| **Zero entry** | A proposed log record replacing specified sealed leaves with zero, excluded from the event milestone. | Event Append entry |
 | **Witness** | The private scalar and membership-path inputs that satisfy the proof circuit. | Proof sent to server |
 | **Public statement** | The root, nullifier, processed message and processed scope against which a proof is checked. | Private witness |
 | **Message** | The public value binding a proof to the action authorized, rather than an encrypted chat message. | Request body without defined encoding |
@@ -147,7 +154,11 @@ The response names have precise meanings in the ordered table in `EVENT.md`:
   use **enrollment completion** only for verified sealed inclusion.
 - **Spent** must identify its object: an invitation, a future nullifier, or the
   public **sealed spent count**, which excludes pending invitation spends.
-- **Recovery** must specify **phrase-only restoration** or **server recovery**.
+- **Recovery** must specify **phrase-only restoration**, **server recovery**,
+  **lost-reply recovery** or **issuance delivery recovery**; `Recovery` also names
+  the model checker's liveness configuration.
+- **Profile** must be qualified when ambiguous: **credential profile**,
+  **protocol profile** or **proof profile**.
 - **Root** means **tree root**; use **log head** for the history's latest entry.
 - **Batch** must specify **mint batch** or **seal batch**.
 - **Public unauthenticated download** means no reader authentication is required,
@@ -155,4 +166,6 @@ The response names have precise meanings in the ordered table in `EVENT.md`:
 - **Witness** means private proof inputs in cryptography, but a reachable
   example trace in model checking; qualify it as **proof witness** or
   **reachability witness** when both subjects are in view.
-- **Model** means the TLA+ protocol description in the specifications, not an AI model.
+- Unqualified **model** means the TLA+ protocol description in the specifications,
+  not an AI model; qualified terms such as **threat model**, **trust model** and
+  **failure model** describe their respective assumptions.

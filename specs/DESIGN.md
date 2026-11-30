@@ -10,8 +10,8 @@ Historical models and decision registers are preserved in Git at `34fc879`.
 Terminology: see the [shared glossary](../UBIQUITOUS_LANGUAGE.md) for identity,
 admission, enrollment, roots, scopes and nullifiers, and the
 [Semaphore guide](../reports/Semaphore%20ownership%20guide.md#reading-the-cryptography)
-for cryptographic abbreviations. A **request** is a posted opportunity or need;
-a **response** is a member's reply; an **introduction** is the proposed
+for cryptographic abbreviations. A **board request** is a posted opportunity or need;
+a **board response** is a member's reply; an **introduction** is the proposed
 pair-specific contact exchange. A **contact package** is the encrypted data
 chosen for that exchange, not a real-world identity certification.
 A **relay** forwards traffic between clients and coordinator to reduce direct
@@ -19,6 +19,8 @@ network linkage. A **voucher** is a purchased bearer entitlement exchanged for
 request tokens; a **blind signature** signs a hidden token so issuance cannot
 ordinarily be linked to its later presentation. These are future concepts, not
 event enrollment requirements.
+Where context is ambiguous, qualify board requests/responses separately from HTTP
+requests and protocol responses such as redemption results.
 
 A referral network for private discovery and introductions. Client keys derive
 from a recovery phrase; every action is authorized by an anonymous membership

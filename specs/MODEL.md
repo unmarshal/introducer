@@ -94,9 +94,9 @@ No encryption, private vaults, member handles or key rotation are modeled.
 | TypeOK | Basic durable state domains |
 | OneUse | No invitation admits two different commitments |
 | NoDoubleCharge | No commitment consumes two invitations |
-| Conservation | Spent = pending + sealed; no lost or duplicated admission |
+| Conservation | Spent invitations = pending pairs + sealed memberships; no lost or duplicated admission |
 | AtomicLog | Log reconstructs list and public minted count exactly |
-| PairErasure | No pending pairing survives sealing its commitment |
+| PairErasure | Logical deletion: no pending pairing survives sealing its commitment |
 | VerifiedOnly | Client confirmation follows the durable log (honest server here) |
 | AppendOnly | Durable log never truncates or rewrites a prefix |
 | ResultSemantics | Each reply's pre-state condition and exact durable effect |
@@ -112,6 +112,10 @@ so it determines the table without restating its precedence ladder.
 `VerifiedOnly` is weak here because the modeled server never publishes an invalid
 log; adversarial views are checked in `LogVerification`. `SealTakesAll` encodes the
 adopted semantics, not safety: a subset seal violates nothing else.
+Conservation uses the private total of spent invitations; the public sealed spent
+count excludes pending admissions. `confirmed` contains every commitment verified
+in the client's accepted log, not just its own; its own inclusion establishes
+enrollment completion.
 
 Safety allows arbitrary crashes and lost responses. Recovery additionally assumes
 eventual continuous uptime and weak fairness of Prepare, Seal, Discard and Read.
