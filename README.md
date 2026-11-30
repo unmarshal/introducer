@@ -8,7 +8,8 @@ and a publicly verifiable membership log.
 The 71-check event model baseline is approved. The
 [identity/tree compatibility profile](interop/README.md) has executable locked
 vectors. The public-history reference profile has signed replay/pinning vectors;
-deployment configuration and crash-tested application integration remain.
+the [local application](app/README.md) implements enrollment and browser pins.
+Real-event deployment remains separate.
 
 - [Model and check evidence](specs/MODEL.md)
 - [Shared terminology](UBIQUITOUS_LANGUAGE.md)
@@ -23,6 +24,7 @@ nix develop
 just models
 just lint
 just interop
+just app-check
 ```
 
 `./run.sh` also enters the Nix shell automatically if TLC is unavailable.
@@ -32,4 +34,11 @@ Runs snapshot their inputs and save logs/counterexamples under ignored `runs/`.
 Old prototypes, specifications and models have been removed; their complete
 pre-event source is preserved at tag `pre-event-archive` (`34fc879`).
 Historical TLC run directories are local ignored evidence, not committed history.
-There is no event application yet.
+## Local demo
+
+```sh
+bash app/demo.sh
+```
+
+Uses a public fixture signing key, development-only invitations and loopback HTTP.
+See the [walkthrough and remaining launch requirements](app/README.md).

@@ -1,0 +1,241 @@
+"""Black-box coordinator/crash tests. Fixture state never leaves test-results."""
+import concurrent.futures
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = ROOT / "app/coordinator/target/debug/introducer-local"
+BASE = ROOT / "app/test-results"
+BASE.mkdir(exist_ok=True)
+checks = 0
+
+
+def call(state, *args, fail=None):
+    env = {**os.environ, "INTRODUCER_STATE": str(state)}
+    env.pop("INTRODUCER_FAILPOINT", None)
+    if fail:
+        env["INTRODUCER_FAILPOINT"] = fail
+    p = subprocess.run([str(BIN), *map(str, args)], env=env, capture_output=True, text=True)
+    if fail:
+        assert p.returncode == 86, (args, p.returncode, p.stderr)
+        return None
+    assert p.returncode == 0, (args, p.stderr)
+    return json.loads(p.stdout)
+
+
+def expect(value, expected):
+    global checks
+    assert value == expected, (value, expected)
+    checks += 1
+
+
+def rejected(state, *args):
+    p = subprocess.run([str(BIN), *map(str, args)],
+                       env={**os.environ, "INTRODUCER_STATE": str(state)},
+                       capture_output=True, text=True)
+    assert p.returncode != 0, args
+    return p.stderr
+
+
+def verify_snapshot(state):
+    snapshot = call(state, "snapshot")
+    p = subprocess.run(["node", str(ROOT / "app/tests/verify_snapshot.mjs")],
+                       input=json.dumps(snapshot), text=True, capture_output=True)
+    assert p.returncode == 0, p.stderr
+    return snapshot
+
+
+def counts(state):
+    with sqlite3.connect(state / "coordinator.sqlite") as db:
+        return tuple(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                     for table in ["invitations", "pending", "members", "log"])
+
+
+with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
+    base = Path(temp)
+    configured = base / "configured"
+    deadline = int(time.time()) + 3600
+    created = subprocess.run([str(BIN), "init", str(deadline)],
+        env={**os.environ, "INTRODUCER_STATE": str(configured),
+             "INTRODUCER_SEAL_DEADLINE": str(deadline + 10),
+             "INTRODUCER_RETRY_UNTIL": str(deadline + 20),
+             "INTRODUCER_ISSUANCE_BUDGET": "10"}, capture_output=True, text=True)
+    assert created.returncode == 0, created.stderr
+    settings = json.loads(created.stdout)
+    expect((settings["sealDeadline"], settings["retryUntil"], settings["issuanceBudget"]),
+           (deadline + 10, deadline + 20, 10))
+    call(configured, "mint", "budget-ten", 10)
+    rejected(configured, "mint", "budget-eleven", 1)
+    state = base / "main"
+    call(state, "init")
+    verify_snapshot(state)
+    card = call(state, "mint", "batch", 6)
+    codes = card["codes"]
+    verify_snapshot(state)
+    expect(call(state, "mint", "batch", 6), card)
+    expect(counts(state), (6, 0, 0, 1))
+    expect(call(state, "redeem", codes[0], "1")["result"], "accepted")
+    expect(call(state, "redeem", codes[0], "1")["result"], "accepted")
+    expect(call(state, "redeem", codes[1], "1")["result"], "already-enrolled")
+    expect(call(state, "redeem", "0" * 32, "1")["result"], "already-enrolled")
+    expect(call(state, "redeem", codes[0], "2")["result"], "used")
+    expect(call(state, "cancel", codes[0]), {"result": "ok"})
+    expect(call(state, "redeem", codes[0], "2")["result"], "used")
+    expect(call(state, "cancel", codes[2]), {"result": "ok"})
+    expect(call(state, "redeem", codes[2], "2")["result"], "invalid")
+    expect(call(state, "redeem", codes[1], "2")["result"], "accepted")
+    expect(call(state, "seal"), {"sealed": 2})
+    expect(call(state, "seal"), {"sealed": 0})
+    expect(counts(state), (6, 0, 2, 2))
+    expect(call(state, "redeem", codes[0], "1")["result"], "already-enrolled")
+    snapshot = verify_snapshot(state)
+    expect(set(snapshot["members"]), {"1", "2"})
+    expect(call(state, "snapshot"), snapshot)  # deterministic re-signing after restart
+    for code in codes:
+        assert code.encode() not in (state / "coordinator.sqlite").read_bytes()
+    with sqlite3.connect(state / "coordinator.sqlite") as db:
+        rows = db.execute("SELECT digest FROM invitations").fetchall()
+        assert all(len(row[0]) == 64 and row[0] not in codes for row in rows)
+        expect(db.execute("SELECT count(*) FROM pending").fetchone()[0], 0)
+    # Cross-process operator retries are serialized; no duplicate issuance.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        cards = list(pool.map(lambda _: call(state, "mint", "concurrent", 1), range(6)))
+    assert all(c == cards[0] for c in cards)
+    expect(counts(state)[0], 7)
+    # Two processes contest one code: exactly one fresh commitment wins.
+    concurrent_code = cards[0]["codes"][0]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(lambda c: call(state, "redeem", concurrent_code, c)["result"], ["10", "11"]))
+    expect(sorted(replies), ["accepted", "used"])
+    # Concurrent redemptions and seals preserve every accepted member exactly once.
+    race = call(state, "mint", "seal-race", 12)["codes"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(call, state, "redeem", code, str(100+i)) for i, code in enumerate(race)]
+        futures += [pool.submit(call, state, "seal") for _ in range(3)]
+        for future in futures:
+            future.result()
+    call(state, "seal")
+    raced = verify_snapshot(state)
+    expect(len(raced["members"]), len(set(raced["members"])))
+    assert set(map(str, range(100,112))).issubset(raced["members"])
+    expect(counts(state)[1], 0)
+    rejected(state, "mint", "batch", 5)
+    missing = state / "operator/concurrent.json"
+    missing.unlink()
+    assert "missing" in rejected(state, "mint", "concurrent", 1)
+    (state / "operator/stale.tmp").write_text("interrupted partial file")
+    expect(call(state, "mint", "stale", 1)["issuance"], "committed")
+    assert "different expiry" in rejected(state, "init", 1)
+    # Budget counts cancelled stock; no invitation recycling.
+    budget = base / "budget"
+    call(budget, "init")
+    stock = call(budget, "mint", "all-stock", 5000)
+    call(budget, "cancel", stock["codes"][0])
+    rejected(budget, "mint", "too-many", 1)
+    expect(counts(budget), (5000, 0, 0, 1))
+
+    for point in ["mint-after-file", "mint-before-commit", "mint-after-commit"]:
+        s = base / point
+        call(s, "init")
+        call(s, "mint", "retry", 2, fail=point)
+        persisted = json.loads((s / "operator/retry.json").read_text())
+        expect(counts(s), (2, 0, 0, 1) if point == "mint-after-commit" else (0, 0, 0, 0))
+        expect(call(s, "mint", "retry", 2), {**persisted, "issuance": "committed"})
+        expect(counts(s), (2, 0, 0, 1))
+    for point in ["redeem-before-commit", "redeem-after-commit"]:
+        s = base / point
+        call(s, "init")
+        code = call(s, "mint", "retry", 1)["codes"][0]
+        call(s, "redeem", code, "12", fail=point)
+        expect(counts(s)[1], 1 if point == "redeem-after-commit" else 0)
+        expect(call(s, "redeem", code, "12")["result"], "accepted")
+        expect(counts(s)[1], 1)
+    for point in ["seal-before-commit", "seal-after-commit"]:
+        s = base / point
+        call(s, "init")
+        batch = call(s, "mint", "retry", 2)
+        for c, value in zip(batch["codes"], ["20", "21"]):
+            call(s, "redeem", c, value)
+        call(s, "seal", fail=point)
+        expect(counts(s), (2, 0, 2, 2) if point == "seal-after-commit" else (2, 2, 0, 1))
+        call(s, "seal")
+        expect(counts(s), (2, 0, 2, 2))
+        expect(set(call(s, "snapshot")["members"]), {"20", "21"})
+    # Actual wall-clock expiry, followed by mandatory final sealing/recovery.
+    s = base / "expiry"
+    expiry = int(time.time()) + 2
+    call(s, "init", expiry)
+    batch = call(s, "mint", "expiry", 2)["codes"]
+    call(s, "redeem", batch[0], "30")
+    time.sleep(max(0, expiry - time.time() + 0.05))
+    expect(call(s, "redeem", batch[0], "30")["result"], "accepted")
+    expect(call(s, "redeem", batch[1], "31")["result"], "invalid")
+    expect(call(s, "redeem", batch[0], "31")["result"], "used")
+    expect(call(s, "seal"), {"sealed": 1})
+    expect(call(s, "redeem", batch[1], "30")["result"], "already-enrolled")
+    expect(call(s, "mint", "expiry", 2)["codes"], batch)
+    rejected(s, "mint", "after-expiry", 1)
+    # A prepared operator file can survive a crash but is not issuance evidence.
+    orphan = base / "expired-preparation"
+    end = int(time.time()) + 2
+    call(orphan, "init", end)
+    call(orphan, "mint", "orphan", 1, fail="mint-after-file")
+    prepared = json.loads((orphan / "operator/orphan.json").read_text())
+    expect(prepared["issuance"], "prepared-not-proof-of-issuance")
+    time.sleep(max(0, end - time.time() + 0.05))
+    rejected(orphan, "mint", "orphan", 1)
+    expect(counts(orphan), (0, 0, 0, 0))
+    # Commit followed by process death before an HTTP reply.
+    s = base / "http-loss"
+    call(s, "init")
+    code = call(s, "mint", "http", 1)["codes"][0]
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {**os.environ, "INTRODUCER_STATE": str(s), "INTRODUCER_FAILPOINT": "redeem-after-commit"}
+    server = subprocess.Popen([str(BIN), "serve", str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert "Local demo:" in server.stdout.readline()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("POST", "/api/redeem", json.dumps({"code": code, "commitment": "40"}),
+                     {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+        try:
+            connection.getresponse()
+            raise AssertionError("expected connection loss")
+        except http.client.RemoteDisconnected:
+            pass
+        expect(server.wait(timeout=5), 86)
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+    expect(call(s, "redeem", code, "40")["result"], "accepted")
+    call(s, "seal")
+    expect(call(s, "redeem", code, "40")["result"], "already-enrolled")
+    # An actual operational DB failure must not masquerade as malformed input.
+    env.pop("INTRODUCER_FAILPOINT")
+    server = subprocess.Popen([str(BIN), "serve", str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert "Local demo:" in server.stdout.readline()
+        with sqlite3.connect(s / "coordinator.sqlite") as db:
+            db.execute("DROP TABLE config")
+            db.execute("DROP TABLE invitations")
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("GET", "/api/history")
+        expect(connection.getresponse().status, 503)
+        connection.close()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("POST", "/api/redeem", json.dumps({"code": code, "commitment": "41"}),
+                           {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+        expect(connection.getresponse().status, 503)
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
+print(f"PASS coordinator: {checks} assertions; precedence, concurrent retries, expiry, issuance recovery, process-death transactions and HTTP lost reply")

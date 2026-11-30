@@ -11,3 +11,10 @@ __pycache__/
 interop/node_modules/
 interop/rust/target/
 interop/.history-mutants-*/
+app/coordinator/target/
+app/dist/
+app/state/
+app/test-results/
+app/node_modules/
+app/playwright-report/
+app/test-dist/

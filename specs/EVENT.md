@@ -145,7 +145,9 @@ After extracting the code into transient client state, remove it from the visibl
 URL/history entry with `history.replaceState`; this does not erase prior copies.
 Client submits the code only to redemption/cancellation over HTTPS.
 Store only code digest, expiry and status; never publish codes or digests.
-Exact code/hash encoding and endpoint paths are launch blockers.
+The [local application profile](../app/README.md#implemented-boundaries) selects
+32-character lowercase hex codes, domain-separated SHA-256 digests and
+`/api/redeem` / `/api/cancel`. Public deployment configuration remains a launch gate.
 
 Minting durably creates invitation records and a public Mint entry atomically,
 before cards are handed out. Repeated presentation never remints a code.

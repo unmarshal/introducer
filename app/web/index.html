@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Introducer — local enrollment</title></head>
+<body>
+<main>
+<h1>Introducer</h1><p>Local development only · public fixture signing key</p>
+<section><h2>1. Trust this deployment</h2>
+<label>Manifest fingerprint from operator material <input id="fingerprint" autocomplete="off" spellcheck="false"></label>
+<button id="trust">Verify manifest</button><p id="deployment"></p>
+</section>
+<section><h2>2. Recoverable identity</h2>
+<button id="generate" disabled>Generate phrase</button>
+<p id="phrase" hidden></p>
+<button id="hide" hidden>I've saved it — hide phrase</button>
+<label>Re-enter saved phrase (or restore an existing identity)
+<textarea id="phraseInput" rows="3" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea></label>
+<button id="confirm" disabled>Confirm / restore identity</button>
+<p id="commitment"></p>
+</section>
+<section><h2>3. Admission and sealed inclusion</h2>
+<label>Invitation code <input id="code" autocomplete="off" spellcheck="false"></label>
+<button id="redeem" disabled>Redeem invitation</button>
+<button id="cancel" disabled>Cancel unused invitation</button>
+<button id="verify" disabled>Verify sealed inclusion</button>
+<label>Optional displayed checkpoint ID <input id="displayId" autocomplete="off" spellcheck="false"></label>
+<label>Displayed checkpoint envelope (paste operator output)
+<textarea id="displayCheckpoint" rows="3" spellcheck="false"></textarea></label>
+<p>Without a displayed checkpoint, verification establishes authenticity, not event-final freshness.</p>
+</section>
+<p id="status" role="status" aria-live="polite">Enter the trusted fingerprint from your local operator output.</p>
+<details id="forkEvidence" hidden><summary>Conflicting signed history evidence (save for comparison)</summary><pre id="evidence"></pre></details>
+</main><script type="module" src="/main.js"></script>
+</body></html>

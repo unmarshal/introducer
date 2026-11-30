@@ -1,7 +1,9 @@
 # Event enrollment model — review packet
 
 Contract: [EVENT.md](EVENT.md). Run `bash ./run.sh` or `just models`.
-No application code implements this model.
+A local application now implements the event transitions; see
+[its integration and crash tests](../app/README.md). Those tests are not a formal
+implementation-refinement proof of this model.
 Superseded models were removed and remain available in Git at `34fc879`.
 
 ## Baseline approval

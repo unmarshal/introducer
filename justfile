@@ -11,9 +11,16 @@ models:
 interop:
     bash interop/check.sh
 
+# Local application process-crash and real Chromium integration tests.
+app-check:
+    bash app/check.sh
+
+demo:
+    bash app/demo.sh
+
 lint:
     nixfmt --check flake.nix
-    shellcheck run.sh interop/check.sh
-    python3 -m py_compile specs/check_event.py interop/check_hkdf.py interop/check_history.py
+    shellcheck run.sh interop/check.sh app/check.sh app/demo.sh app/operator.sh
+    python3 -m py_compile specs/check_event.py interop/check_hkdf.py interop/check_history.py app/tests/coordinator.py app/tests/demo_smoke.py
 
 check: lint models
