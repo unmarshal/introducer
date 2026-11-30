@@ -10,9 +10,10 @@ import { poseidon2 } from "poseidon-lite";
 const p = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 const hex = bytes => Buffer.from(bytes).toString("hex");
 const hash = (a, b) => poseidon2([a, b]);
-const normalize = phrase => phrase.trim().toLowerCase().replace(/\s+/gu, " ");
+const normalize = phrase => phrase.normalize("NFKD").trim().toLowerCase().replace(/\s+/gu, " ");
 function decode(phrase) {
   const normalized = normalize(phrase);
+  assert.match(normalized, /^[a-z]+(?: [a-z]+){11}$/);
   assert.equal(normalized.split(" ").length, 12);
   const entropy = mnemonicToEntropy(normalized, wordlist);
   assert.equal(entropy.length, 16);
@@ -49,6 +50,25 @@ function layers(leaves) {
   }
   return levels;
 }
+// Bind compressed paths to the original position and authenticated leaf count.
+function verifyPath(leaf, leafIndex, count, proof, root) {
+  if (!Number.isSafeInteger(leafIndex) || !Number.isSafeInteger(count) ||
+      leafIndex < 0 || leafIndex >= count || count < 1 ||
+      !Number.isSafeInteger(proof.index) || proof.index < 0) return false;
+  let at = leafIndex, width = count, expectedIndex = 0, length = 0;
+  while (width > 1) {
+    if (at % 2 === 1 || at + 1 < width) {
+      expectedIndex += (at % 2) * 2 ** length++;
+    }
+    at = Math.floor(at / 2); width = Math.ceil(width / 2);
+  }
+  if (proof.index !== expectedIndex || proof.siblings.length !== length) return false;
+  let value = leaf;
+  for (let bit = 0; bit < length; bit++)
+    value = Math.floor(proof.index / 2 ** bit) % 2
+      ? hash(proof.siblings[bit], value) : hash(value, proof.siblings[bit]);
+  return value === root;
+}
 const salt = createHash("sha256").update("introducer/hkdf/v1").digest();
 const identities = [];
 for (const [entropyHex, deployment] of [
@@ -80,6 +100,11 @@ assert.notEqual(identities[1].commitment, identities[4].commitment);
 // Published BIP-39 zero-entropy example anchors mnemonic encoding independently
 // of generating and decoding with the same library.
 assert.equal(identities[0].phrase, "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about");
+assert.equal(identities[2].phrase, "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong");
+for (const phrase of [
+  identities[0].phrase.replace("about", "ａｂｏｕｔ"),
+  `\ufeff${identities[0].phrase.replaceAll(" ", "\u3000")}\u00a0`,
+]) assert.equal(hex(decode(phrase)), identities[0].entropyHex);
 const invalidPhrases = ["", "abandon ".repeat(12).trim(),
   identities[0].phrase.replace("about", "notaword"),
   identities[0].phrase.split(" ").slice(1).join(" "),
@@ -96,6 +121,8 @@ assert.throws(() => members(["1", "1"]));
 const trees = [];
 const cases = [[], ["1"], ["1", "2"], ["1", "2", "3"], ["3", "2", "1"],
   identities.map(i => i.commitment), Array.from({ length: 9 }, (_, i) => String(i + 1)),
+  Array.from({ length: 6 }, (_, i) => String(i + 1)),
+  Array.from({ length: 11 }, (_, i) => String(i + 1)),
   ["1", (p - 1n).toString()]];
 for (const texts of cases) {
   const leaves = members(texts), batch = new LeanIMT(hash, leaves), incremental = new LeanIMT(hash);
@@ -126,6 +153,22 @@ for (const texts of cases) {
     assert.deepEqual(proof.siblings, siblings);
     assert.equal(proof.index, compressedIndex);
     assert(!batch.verifyProof({ ...proof, leaf: (leaf + 1n) % p }));
+    assert(verifyPath(leaf, index, leaves.length, proof, root));
+    assert(!verifyPath((leaf + 1n) % p, index, leaves.length, proof, root));
+    assert(!verifyPath(leaf, index, leaves.length, proof, (root + 1n) % p));
+    for (const bad of [
+      { ...proof, index: proof.index + 2 ** proof.siblings.length },
+      { ...proof, index: proof.index + 2 ** 32 },
+      { ...proof, siblings: [...proof.siblings, 1n] },
+      ...(proof.siblings.length ? [
+        { ...proof, siblings: proof.siblings.slice(1) },
+        { ...proof, index: proof.index ^ 1 },
+        ...proof.siblings.map((_, i) => ({ ...proof, siblings:
+          proof.siblings.map((s, j) => j === i ? (s + 1n) % p : s) })),
+      ] : []),
+      ...(proof.siblings.length > 1 && proof.siblings[0] !== proof.siblings[1]
+        ? [{ ...proof, siblings: [proof.siblings[1], proof.siblings[0], ...proof.siblings.slice(2)] }] : []),
+    ]) assert(!verifyPath(leaf, index, leaves.length, bad, root));
     return { leafIndex: index, index: compressedIndex, siblings: siblings.map(String) };
   });
   trees.push({ leaves: texts, root: root.toString(), prefixRoots, proofs });

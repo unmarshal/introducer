@@ -30,7 +30,9 @@ Cryptographic notation is defined in the
 | **Private-key input** | The 32 derived bytes supplied to the Semaphore identity constructor. | Secret scalar |
 | **Secret scalar** | The secret integer derived from those bytes that determines the identity public key and future proof nullifiers. | Phrase, private-key input |
 | **Identity public key** | The Baby Jubjub curve point derived from the secret scalar. | Commitment |
-| **Membership commitment (C)** | The public Poseidon hash of the identity public-key coordinates that serves as a membership-tree leaf. | Secret, transaction commit |
+| **Cryptographic commitment** | A published value that binds its creator to hidden data: **binding** means they cannot feasibly open it as different data; **hiding** means it does not reveal the committed data. These properties depend on the construction; hashing arbitrary data alone does not guarantee hiding. | Encryption |
+| **Commitment** | In this project, shorthand for **membership commitment (C)**: a public value representing a cryptographic identity in the membership list, without publishing its secret. Knowing C does not give control of that identity. | Promise, secret, transaction commit |
+| **Membership commitment (C)** | Semaphore's deterministic public Poseidon hash of the identity public-key coordinates, used as a membership-tree leaf. The same identity always produces the same C. This is not a separately randomized commit-and-reveal scheme; future membership proofs establish control without revealing which leaf is theirs. | Secret, transaction commit |
 | **Phrase-only restoration** | Reconstruction of identity control from the phrase, with membership confirmed against authentic public history. | Server reset, backup download |
 | **Key control** | Possession of secret material sufficient to exercise the corresponding cryptographic identity. | Knowledge of C, legal identity |
 | **Credential profile** | The versioned derivation and encoding choices that determine which identity a phrase produces. | Library version alone |

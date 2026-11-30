@@ -17,8 +17,11 @@ This is an interoperability harness, not application code or a browser bundle.
 ## Selected profile
 
 - English BIP-39, exactly 12 words / 16 entropy bytes, using
-  `@scure/bip39` 2.0.1. Normalize with ECMAScript `trim()`, `toLowerCase()`,
-  then replace each run matching `/\s+/gu` with an ASCII space. Reject any
+  `@scure/bip39` 2.0.1. Normalize with ECMAScript `normalize("NFKD")`, `trim()`,
+  `toLowerCase()`, then replace each run matching `/\s+/gu` with an ASCII space.
+  Require exactly twelve space-separated ASCII lowercase words after normalization.
+  Compatibility spellings such as fullwidth letters are accepted when NFKD maps
+  them to valid words. Reject any
   non-word, wrong word count or bad checksum. No BIP-39 seed/passphrase step.
 - HKDF-SHA256, 32 output bytes. Salt is SHA-256 of UTF-8
   `introducer/hkdf/v1`; info is UTF-8 `JSON.stringify([deployment,"membership",1])`.
@@ -52,13 +55,21 @@ will need their own release verification.
 
 ## Evidence and boundaries
 
-`vectors.json` contains five identity derivations and eight trees (25 inclusion
+`vectors.json` contains five identity derivations and ten trees (42 inclusion
 paths), including odd trees, reversed order, field boundary values, identity
-commitments and every incremental prefix. JavaScript verifies every frozen byte
-and value, compares WebCrypto HKDF with Node's OpenSSL HKDF, and checks an
+commitments and every incremental prefix. JavaScript regression-checks the frozen
+identity values using the same packages that generated them; scalar/public-key
+derivation does not have a second implementation here. Published zero and all-ones
+BIP-39 vectors anchor mnemonic encoding. JavaScript compares WebCrypto HKDF with
+Node's OpenSSL HKDF, and checks an
 independent level-by-level tree against LeanIMT. Python independently implements
 HKDF extract/expand. Rust checks public-key-to-commitment hashing, every tree and
-prefix root, path siblings/directions and rejection of tampered leaves.
+prefix root and path siblings/directions. Both languages strictly bind compressed
+paths to leaf position and leaf count, rejecting changed leaves/roots, replaced
+or swapped siblings, dropped/extra siblings, flipped directions and unused high
+index bits. LeanIMT's raw verifier does not enforce these shape constraints;
+do not copy it unchanged into a production path verifier. The six- and eleven-leaf
+cases exercise absent levels between actual hash steps.
 
 Negative cases cover malformed phrases, bad checksum, wrong phrase/key lengths,
 invalid deployment strings, noncanonical/out-of-range/zero commitments and

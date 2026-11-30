@@ -105,6 +105,40 @@ fn members(values: &[Value]) -> Result<Vec<Fr>, String> {
     }
     Ok(result)
 }
+fn verify_path(
+    leaf: Fr,
+    mut at: usize,
+    mut count: usize,
+    index: u64,
+    siblings: &[Fr],
+    root: Fr,
+) -> bool {
+    if at >= count {
+        return false;
+    }
+    let mut expected_index = 0u64;
+    let mut length = 0;
+    while count > 1 {
+        if at % 2 == 1 || at + 1 < count {
+            expected_index |= (at as u64 % 2) << length;
+            length += 1;
+        }
+        at /= 2;
+        count = count / 2 + count % 2;
+    }
+    if index != expected_index || siblings.len() != length {
+        return false;
+    }
+    let mut value = leaf;
+    for (bit, sibling) in siblings.iter().enumerate() {
+        value = if (index >> bit) & 1 == 1 {
+            hash(*sibling, value)
+        } else {
+            hash(value, *sibling)
+        };
+    }
+    value == root
+}
 fn main() {
     let path = std::env::args().nth(1).expect("vectors.json argument");
     let v: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
@@ -113,6 +147,8 @@ fn main() {
         assert!(canonical(value.as_str().unwrap(), true).is_err());
     }
     assert!(members(&[Value::from("1"), Value::from("1")]).is_err());
+    assert!(members(&[Value::from(1)]).is_err());
+    assert!(members(&[Value::Null]).is_err());
     for id in v["identities"].as_array().unwrap() {
         assert_eq!(
             text(hash(field(&id["publicKey"][0]), field(&id["publicKey"][1]))),
@@ -123,6 +159,12 @@ fn main() {
     for tree in v["trees"].as_array().unwrap() {
         let leaves = members(tree["leaves"].as_array().unwrap()).unwrap();
         let expected = field(&tree["root"]);
+        assert_eq!(
+            tree["prefixRoots"].as_array().unwrap().len(),
+            leaves.len() + 1
+        );
+        assert_eq!(tree["proofs"].as_array().unwrap().len(), leaves.len());
+        let mut seen = std::collections::HashSet::new();
         assert_eq!(root(&leaves), expected);
         let mut incremental = Incremental::default();
         assert_eq!(incremental.root(), field(&tree["prefixRoots"][0]));
@@ -134,6 +176,7 @@ fn main() {
         let levels = layers(&leaves);
         for proof in tree["proofs"].as_array().unwrap() {
             let index = proof["leafIndex"].as_u64().unwrap() as usize;
+            assert!(index < leaves.len() && seen.insert(index));
             let mut at = index;
             let mut siblings = Vec::new();
             let mut compressed = 0;
@@ -154,18 +197,67 @@ fn main() {
                 .collect();
             assert_eq!(siblings, expected_siblings);
             assert_eq!(compressed, proof["index"].as_u64().unwrap());
-            let verify = |mut value: Fr| {
-                for (bit, sibling) in siblings.iter().enumerate() {
-                    value = if (compressed >> bit) & 1 == 1 {
-                        hash(*sibling, value)
-                    } else {
-                        hash(value, *sibling)
-                    };
-                }
-                value == expected
+            let directions = proof["index"].as_u64().unwrap();
+            let verify = |value, bits, path: &[Fr], root| {
+                verify_path(value, index, leaves.len(), bits, path, root)
             };
-            assert!(verify(leaves[index]));
-            assert!(!verify(leaves[index] + Fr::from(1u64)));
+            assert!(verify(
+                leaves[index],
+                directions,
+                &expected_siblings,
+                expected
+            ));
+            assert!(!verify(
+                leaves[index] + Fr::from(1u64),
+                directions,
+                &expected_siblings,
+                expected
+            ));
+            assert!(!verify(
+                leaves[index],
+                directions,
+                &expected_siblings,
+                expected + Fr::from(1u64)
+            ));
+            assert!(!verify(
+                leaves[index],
+                directions + (1 << expected_siblings.len()),
+                &expected_siblings,
+                expected
+            ));
+            assert!(!verify(
+                leaves[index],
+                directions + (1 << 32),
+                &expected_siblings,
+                expected
+            ));
+            let mut extra = expected_siblings.clone();
+            extra.push(Fr::from(1u64));
+            assert!(!verify(leaves[index], directions, &extra, expected));
+            if !expected_siblings.is_empty() {
+                assert!(!verify(
+                    leaves[index],
+                    directions,
+                    &expected_siblings[1..],
+                    expected
+                ));
+                assert!(!verify(
+                    leaves[index],
+                    directions ^ 1,
+                    &expected_siblings,
+                    expected
+                ));
+                for i in 0..expected_siblings.len() {
+                    let mut bad = expected_siblings.clone();
+                    bad[i] += Fr::from(1u64);
+                    assert!(!verify(leaves[index], directions, &bad, expected));
+                }
+            }
+            if expected_siblings.len() > 1 && expected_siblings[0] != expected_siblings[1] {
+                let mut bad = expected_siblings.clone();
+                bad.swap(0, 1);
+                assert!(!verify(leaves[index], directions, &bad, expected));
+            }
             path_count += 1;
         }
     }
@@ -178,5 +270,5 @@ fn main() {
             .last(),
         Some(&1)
     );
-    println!("PASS Rust: light-poseidon public-key commitments, batch/incremental roots at every prefix, {path_count} inclusion paths, malformed leaf rejection");
+    println!("PASS Rust: light-poseidon commitments, batch/incremental roots, {path_count} paths; strict path mutations and malformed input rejection");
 }

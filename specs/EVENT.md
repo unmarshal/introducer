@@ -93,8 +93,10 @@ Phrase confirmation hides the initially displayed words and compares the
 re-entered phrase's decoded entropy with the generated entropy. A valid checksum
 alone is insufficient: twelve words have four checksum bits, and a random
 replacement with another valid wordlist word passes with probability roughly
-1/16. Reject unknown words and bad checksums; normalize English input by trimming,
-lowercasing and collapsing whitespace, and disable automatic text correction.
+1/16. Reject unknown words and bad checksums; normalize English input with
+Unicode NFKD, trimming, lowercasing and whitespace collapsing as specified in
+the compatibility profile. Require twelve ASCII lowercase words after
+normalization, and disable automatic text correction.
 Blocking paste is not proof of phrase custody and is not required.
 Require the final derivation input to be exactly 32 bytes before constructing
 `Identity`; the library accepts other lengths, including an empty byte array.
