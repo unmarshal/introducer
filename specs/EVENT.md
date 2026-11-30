@@ -46,6 +46,11 @@ are assumptions. No claim of anonymity follows from this model.
 **Collision resistance** means finding different inputs with the same hash is
 infeasible; **signature unforgeability** means an attacker cannot feasibly produce
 a valid signature on a new statement without the signing authority's secret key.
+The operator also serves the browser code: malicious replacement JavaScript can
+steal a phrase or skip verification. In-browser checks are not protection against
+that code origin. A key fingerprint printed on a card or placed in its URL fragment
+provides a separate expected value, but only a trustworthy verifier can enforce it.
+Checkpoint distribution and independent verification remain format-freeze work.
 
 ## Identity and recovery
 
@@ -82,6 +87,22 @@ shipping. Restrict the deployment ID to printable ASCII to eliminate Unicode
 normalization ambiguity. Strings containing JSON escapes use standard JSON
 escaping. The deployment ID is stable and independent of the HTTPS origin.
 
+Phrase confirmation hides the initially displayed words and compares the
+re-entered phrase's decoded entropy with the generated entropy. A valid checksum
+alone is insufficient: twelve words have four checksum bits, and a random
+replacement with another valid wordlist word passes with probability roughly
+1/16. Reject unknown words and bad checksums; normalize English input by trimming,
+lowercasing and collapsing whitespace, and disable automatic text correction.
+Blocking paste is not proof of phrase custody and is not required.
+Require the final derivation input to be exactly 32 bytes before constructing
+`Identity`; the library accepts other lengths, including an empty byte array.
+
+Exact direct dependency pins do not freeze transitive dependency ranges. The
+release must include a committed dependency lockfile with integrity hashes and a
+verified browser bundle; the concrete closure is not frozen yet.
+WebCrypto HKDF requires a secure context (HTTPS, with loopback development
+exceptions); fail before enrollment if the necessary cryptographic APIs are absent.
+
 Source inspection (2026-11-29; high confidence about source behavior):
 
 - [Semaphore v4.14.0 identity source](https://github.com/semaphore-protocol/semaphore/blob/v4.14.0/packages/identity/src/index.ts):
@@ -114,6 +135,8 @@ or a commitment without a known secret grants the submitter no key control.
 Operator generates random 128-bit codes; deliver in URL fragments (the part after
 `#`, not automatically included in the HTTP request) on shuffled
 cards without recording recipients. The fragment must not enter page telemetry.
+After extracting the code into transient client state, remove it from the visible
+URL/history entry with `history.replaceState`; this does not erase prior copies.
 Client submits the code only to redemption/cancellation over HTTPS.
 Store only code digest, expiry and status; never publish codes or digests.
 Exact code/hash encoding and endpoint paths are launch blockers.
@@ -157,7 +180,12 @@ not remove a durably accepted pending commitment.
 
 ## Sealing and durability
 
-Operator triggers a seal at event close; recovery may seal afterwards.
+Earlier operator-triggered seals are permitted. After the shared invitation
+expiry, the operator must perform a final seal of any remaining pending admissions
+by a published UTC completion deadline. After that deadline, sealing is for
+recovery of unfinished work; crashes do not cancel the obligation. No fresh
+admissions are possible after expiry, but existing-pair retries still work.
+The exact expiry and completion deadline remain launch configuration blockers.
 Minimum batch size one. Include all pending commitments at the transaction's
 serialization point, shuffle their order, append them to the membership list,
 write one Append log entry and delete all included pending pairings **atomically**.
@@ -201,6 +229,13 @@ Clients verify entry hashes and linkage from pinned genesis/checkpoint, sequence
 deployment/profile, permitted entry kind, count transitions, uniqueness, and
 reconstruct the ordered list and root. A supplied member-list cache must equal
 that reconstruction. Check C's inclusion before declaring enrollment complete.
+At redemption and when replaying Append entries, validate each C as a canonical
+integer satisfying `0 < C < r`, where r is the field modulus defined above, and
+check uniqueness on these integers before passing them to a tree library.
+Never silently reduce an out-of-range value modulo r. LeanIMT's root alone does
+not bind the leaf count or distinguish leaf boundaries: for example
+`root([a,b,c]) = root([H(a,b),c])`. The logged ordered list and signed count are
+therefore mandatory verification inputs, not redundant metadata.
 Reject rollback below a pin and any non-extending history. A new client needs
 an authenticated genesis/checkpoint; a self-consistent log alone is insufficient.
 
@@ -228,17 +263,34 @@ one protocol purpose cannot accidentally reuse another purpose's inputs.
 **Format freeze** is the decision to stabilize these bytes and algorithms before
 issuing credentials that must remain recoverable across releases.
 
+The identity pin does not select the tree package. For a LeanIMT implementation,
+the candidate to evaluate is `@zk-kit/lean-imt` **2.2.5**, or a separately pinned
+Semaphore Group version using it (4.14.3 and later in the inspected releases).
+In [2.2.4](https://unpkg.com/@zk-kit/lean-imt@2.2.4/src/lean-imt.ts), batch operations
+mistake a zero right child for an absent child; [2.2.5](https://unpkg.com/@zk-kit/lean-imt@2.2.5/src/lean-imt.ts)
+uses an explicit `undefined` check. Nonzero admission and no rotation limit the
+event's exposure, but the format-freeze vectors must cover batch versus incremental
+construction and rejection of zero/noncanonical inputs. Raw LeanIMT's empty root
+is undefined; Semaphore Group returns zero. The event must choose an explicit
+wire value rather than inherit either representation accidentally.
+
 ## Review and launch gates
 
 Resolved with operator: retry precedence above; any-code membership priority;
 spent tombstones through retry window; manual nonempty sealing plus recovery;
 operator-signed displayed checkpoint; phrase-only recovery, no targeted expulsion.
+Also resolved in the follow-up audit: retain code-holder cancellation and require
+a final post-expiry seal by a published deadline, while permitting earlier seals.
 Mint batches are publicly logged at issuance; spent counts report sealed
 redemptions only. Concrete formats and issuance delivery recovery are explicitly
 deferred to model review, as agreed with the operator.
 
 Explicitly deferred values: deployment ID, HTTPS origin, event date/UTC expiry,
-retry retention deadline. Before shipping also freeze identity/tree dependency
+final-seal completion deadline and retry retention deadline. The retry window must
+extend at least through invitation expiry and the final-seal completion deadline;
+retain spent records until unfinished admissions are sealed after an interruption.
+Tombstone deletion is outside the current model; expiry does not itself authorize
+deletion. Before shipping also freeze identity/tree dependency
 closure and vectors, wire/log/checkpoint formats, operator key distribution,
 invitation generation/delivery recovery and a crash-tested storage implementation.
 Recommendation for uncertain card delivery: a mint operation ID must recover the
@@ -247,4 +299,4 @@ should stay in an operator-controlled issuance workflow. Model assumes mint is
 an authenticated one-time operation, and does not model printers/card delivery.
 
 Model review is the next gate, before application code. Future scope requires a
-separate adoption decision; superseded E7–E8/E12/E14–E17 are not requirements.
+separate adoption decision; the entire historical E1–E19 register is non-normative.

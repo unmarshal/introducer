@@ -155,8 +155,12 @@ Next ==
   \/ Expire \/ Prepare \/ Seal \/ Discard \/ Crash \/ Restart \/ DropReply
   \/ Read
 SafetySpec == Init /\ [][Next]_vars
+\* Earlier manual seals are permitted, but progress is required after expiry.
+FinalPrepare == d.expired /\ Prepare
+FinalSeal == d.expired /\ Seal
 \* Finite Codes bound mints/admissions, so a stable window for Seal follows.
-Spec == SafetySpec /\ <>[]up /\ WF_vars(Prepare) /\ WF_vars(Seal)
+Spec == SafetySpec /\ <>[]up /\ WF_vars(Expire)
+        /\ WF_vars(FinalPrepare) /\ WF_vars(FinalSeal)
         /\ WF_vars(Discard) /\ WF_vars(Read)
 
 TypeOK ==
@@ -180,7 +184,10 @@ AtomicLog ==
   /\ Leaves(d.log) = d.members
   /\ Minted(d.log) = Cardinality(d.issued)
 PairErasure == \A p \in d.pending: p[2] \notin Members(d)
+SpentNotCancelled == d.spent \cap d.cancelled = {}
 VerifiedOnly == confirmed \subseteq Members(d) /\ Prefix(pin,d.log)
+PinMonotone == [][Prefix(pin,pin')]_vars
+ConfirmedFromPin == confirmed = Elems(Leaves(pin))
 AppendOnly == [][Prefix(d.log,d.log')]_vars
 ResultSemantics ==
   [][rx' # rx => Outcome(d,d',reply'[1],reply'[2],reply'[3])]_vars
@@ -203,4 +210,6 @@ NeverCrashAfterSeal == up \/ d.members = <<>>
 NeverSecondBatch == Len(d.members) < 2 \/ Cardinality({k \in 1..Len(d.log):
                                                     d.log[k].batch # <<>>}) < 2
 NeverStale == preparing = NoPrep \/ Fresh(d,preparing)
+NeverSealBeforeExpiry == [][~d.expired => d'.members = d.members]_vars
+NeverSealAfterExpiry == [][d.expired => d'.members = d.members]_vars
 =============================================================================

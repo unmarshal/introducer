@@ -96,12 +96,14 @@ No encryption, private vaults, member handles or key rotation are modeled.
 | NoDoubleCharge | No commitment consumes two invitations |
 | Conservation | Spent invitations = pending pairs + sealed memberships; no lost or duplicated admission |
 | AtomicLog | Log reconstructs list and public minted count exactly |
-| PairErasure | Logical deletion: no pending pairing survives sealing its commitment |
+| PairErasure | Named projection of Conservation: no pending pairing survives sealing its commitment |
+| SpentNotCancelled | A spent invitation is never marked cancelled |
 | VerifiedOnly | Client confirmation follows the durable log (honest server here) |
 | AppendOnly | Durable log never truncates or rewrites a prefix |
 | ResultSemantics | Each reply's pre-state condition and exact durable effect |
 | CommitEligible | Every fresh admission has a live code and new C at commit |
 | SealTakesAll | A seal appends exactly the whole pending set and clears it |
+| PinMonotone / ConfirmedFromPin | A client's retained log only extends, and its confirmed set equals the leaves verified in that pin |
 
 `ResultSemantics`, `CommitEligible` and `SealTakesAll` are action properties
 written over raw state fields. They share no operator with the server's `Result`
@@ -117,17 +119,30 @@ count excludes pending admissions. `confirmed` contains every commitment verifie
 in the client's accepted log, not just its own; its own inclusion establishes
 enrollment completion.
 
-Safety allows arbitrary crashes and lost responses. Recovery additionally assumes
-eventual continuous uptime and weak fairness of Prepare, Seal, Discard and Read.
+Safety allows arbitrary crashes and lost responses, including operator-triggered
+seals before expiry. Recovery additionally assumes eventual continuous uptime,
+eventual expiry, and weak fairness of post-expiry preparation/sealing, Discard
+and Read. `FinalPrepare` and `FinalSeal` restrict the progress obligation to after
+expiry; they do not forbid earlier manual seals. This models the operator's final
+post-expiry seal obligation, not an automatically running periodic job.
 Under these assumptions every accepted pending C eventually seals and every
 sealed C eventually reaches the client's verified view. This does not promise
 fresh admission before expiry, service during permanent outage, or automatic
 receipt by a client that never reads.
 Seal also needs a **quiet window**: no mint or admission commits between
 Prepare and Seal. The model gets this from bounded growth (finitely many codes, so
-mints and admissions stop). A deployment gets it from expiry, the end of minting,
-or by preparing under the transaction lock; continuous concurrent commits could
+mints and admissions stop). A deployment gets it from expiry together with the
+end of minting, or by preparing under the transaction lock; continuous concurrent commits could
 otherwise starve an out-of-transaction seal indefinitely.
+Minting after expiry is permitted by the model but cannot enable fresh admissions;
+expiry alone does not stop a mint from invalidating a prepared log head.
+The published UTC completion deadline is an operational requirement; this model
+has logical expiry and eventual progress, not elapsed-time bounds or a deadline
+guarantee under unbounded outage. After interruption, unfinished work still needs
+recovery. Negative liveness checks remove expiry, sealing or reading progress
+assumptions individually and must break the relevant eventual-result property.
+Preparation and stale-snapshot discard fairness are also removed separately in
+negative checks; both are necessary to guarantee eventual sealing.
 
 Row witnesses label each redemption by its raw pre-state and must each be reached:
 exact pending retry before/after expiry (R1/R1x); existing C with: the same pair
@@ -141,11 +156,34 @@ a prepared snapshot made stale by a concurrent commit.
 
 ## Adversarial log checks
 
-`LogVerification.tla` checks a finite set of public views against a pinned
-nonempty prefix: valid extension, rollback, a consistent fork off the pin,
-wrong root, wrong count, broken predecessor link, inconsistent minted count
-and duplicate commitment. A positive extension witness prevents a reject-all
-validator from passing unnoticed.
+`LogVerification.tla` maintains a client pin and verified membership set across
+successive adversarially chosen public views, starting from an authenticated
+nonempty prefix. Accepted views advance both; rejected views preserve both.
+Independent properties check pin monotonicity, acceptance against the prior pin,
+correct pin updates, and exact correspondence between pin and confirmed members.
+
+Its finite view set includes independently constructed valid prefixes, a valid
+branch after the initial pin, a same-minted-count fork before the pin, and faults.
+Root, count and predecessor-link corruptions are generated at every entry of
+every valid view; later links are rebuilt to expose validators checking only the
+last entry. Additional cases isolate overspending, zero/decreasing mint deltas,
+mint inflation during Append, duplicate leaves and root ordering. The validity
+oracle is the independently constructed set of valid histories, not `Valid`.
+Positive witnesses require Append and Mint extensions, multiple pin advances,
+and rejection of rollback/fork views after advancement. A two-advance witness
+requires an intermediate accepted pin, rather than a direct jump to the final view.
+The alternate branch must also be accepted from the initial pin and subsequently
+reject the other branch.
+
+Corruptions within an already authenticated pin are rejected by prefix equality;
+validator-clause tests concern entries after the pin. The valid-history oracle
+is independent of `Valid`'s conditions but shares the structural `Entry`/`Leaves`
+helpers; their correctness is not independently established by these checks.
+
+Valid alternate extensions of a common pin may be accepted before either branch
+has been pinned; a single client cannot detect global equivocation from those
+views alone. Authentication remains an assumption. This is bounded structural
+validation, not exhaustive testing of arbitrary wire encodings.
 
 Root is the exact ordered leaf sequence, and hash is the exact structural
 predecessor log. These ideal collision-free abstractions check consistency and
@@ -155,12 +193,22 @@ for both sealed-spent/member counts. Fixed deployment/profile and authenticated
 checkpoint availability are assumptions, not parsed wire fields or signatures.
 The model does not detect a consistent fork presented to a client without a pin.
 It does not model the server signature publication job or tree capacity.
+Cancellation replies and deletion of spent records are not modeled. Spent records
+are retained throughout this model; no retention/garbage-collection theorem is
+claimed. `PairErasure` is intentionally redundant with Conservation's disjointness
+clause, retained as a named explanation of logical pair deletion.
+Atomic Redeem assumes eligibility is rechecked inside the transaction; it cannot
+expose an implementation that checks expiry outside it and commits stale results.
+Member-list cache equality, separate wire count fields, signatures and concrete
+integer decoding remain implementation obligations.
 
 ## Negative checks
 
 Generated mutation modules are checked against only the named property and must
 violate it exactly: an invariant with TLC exit 12 and `Invariant X is violated.`,
-an action property with exit 13 and `Action property X is violated.`. Any other
+an action property with exit 13 and `Action property X is violated.`. Temporal
+negative checks declare only their target liveness property and require exit 13
+with `Temporal properties were violated.`. Any other
 exit, message, parse error, exception, deadlock or timeout fails the run.
 
 | Mutation | Required violation |
@@ -174,6 +222,7 @@ exit, message, parse error, exception, deadlock or timeout fails the run.
 | Admit expired code (shared `Live`) | CommitEligible |
 | Admit cancelled code (shared `Live`) | CommitEligible |
 | Admit unissued/unknown code (shared `Live`) | CommitEligible |
+| Cancel an already spent invitation | SpentNotCancelled |
 | Append list without log in seal | AtomicLog |
 | Keep pending pairings at seal | PairErasure |
 | Discard pending work on crash | Conservation |
@@ -181,12 +230,20 @@ exit, message, parse error, exception, deadlock or timeout fails the run.
 | Seal against stale log head (batch checked only) | AtomicLog |
 | Seal prepared subset, delete only its pairs | SealTakesAll |
 | Trust an extending log without validating contents | RejectTampering |
-| Ignore pinned prefix | RejectTampering |
+| Ignore pinned prefix | ClientPinMonotone |
+| Compare pin only by length or minted count | AcceptedExtendsPin |
+| Fail to update pin after acceptance | PinMatchesDecision |
+| Confirm membership from a rejected view | VerifiedFromPin |
+| Omit root, count, uniqueness, link, issuance-cap or mint-transition checks; compare roots as sets; validate only the last entry | RejectTampering |
+| Omit final-seal, expiry, preparation or discard progress assumption | AcceptedEventuallySealed |
+| Omit read progress assumption | SealedEventuallyVerified |
 
 The runner snapshots all model inputs, generated mutants/configurations,
 SHA-256 digests, Java/TLC location, Git HEAD/status, complete logs and traces
 under ignored `runs/`. Evidence below records completed checks, not an
 unbounded proof or implementation refinement.
+`tlc-runtime.txt` records TLC's own JVM/runtime header; `shell-java.txt` separately
+records the shell's Java, which can differ because the TLC wrapper selects a JVM.
 
 ## Review questions
 
@@ -201,23 +258,27 @@ unbounded proof or implementation refinement.
 
 ## Verification evidence
 
-Completed run: `runs/20261130T042645Z-event-0coiX0/summary.txt`.
-**39/39 passed**: 3 positive configurations, 19 reachability witnesses
-(13 table rows, 5 state, 1 log extension) and 17 mutation checks. TLC 2.19
-(rev `5a47802`), one worker, 2 GiB requested heap.
+Completed run: `runs/20261130T045657Z-event-wCeDlR/summary.txt`.
+**71/71 passed**: 3 positive configurations, 27 reachability witnesses
+(13 table rows, 7 enrollment-state/action, 7 client-view) and 41 mutation checks
+(36 safety/action checks and 5 temporal checks). TLC 2.19 (rev `5a47802`),
+one worker, 2 GiB requested heap; actual TLC JVM: Azul `1.8.0_514` x86_64.
 
 | Positive configuration | Generated states | Distinct states | Queue remaining |
 |---|---:|---:|---:|
 | Safety | 864,099 | 109,428 | 0 |
 | Recovery | 864,099 | 109,428 | 0 |
-| LogVerification | 111 | 11 | 0 |
+| LogVerification | 46,553 | 529 | 0 |
 
-Safety/recovery graph depth: 17. Recovery completed all four temporal-property
-branches. Superseded run `runs/20261130T035916Z-event-442yy8` (18/18) predates the
-independent semantic properties and prepared-snapshot model. Source digests and per-check counterexample traces are in the run
+Safety/recovery graph depth: 17; stateful client graph depth: 3. Recovery completed
+all four temporal-property branches. The former 39-check run
+`runs/20261130T042645Z-event-0coiX0` predates stateful client verification and
+post-expiry final-seal progress checks; the earlier 18-check run also predates
+independent result semantics and seal snapshots. Source digests and per-check counterexample traces are in the run
 directory; rerun the checked-in runner to reproduce evidence. Nix formatting,
 ShellCheck and Python compilation passed. `git diff --check` passed.
 
 Earlier development runs contain syntax/initialization failures; they are retained
 as local history, not counted as successful verification. The completed run above
-uses the final model sources. Later documentation-only edits do not alter them.
+uses the current model and harness sources. Later documentation-only edits do
+not alter the checks or establish additional verified properties.

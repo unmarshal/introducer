@@ -5,12 +5,6 @@ runs/
 states/
 *.class
 .DS_Store
-target/
-node_modules/
-dist/
-*.tsbuildinfo
 .env.local
 .env.*.local
-test-results/
-playwright-report/
 __pycache__/

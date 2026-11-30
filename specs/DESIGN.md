@@ -431,8 +431,11 @@ tables.
 
 The server needs Groth16 verification, Ed25519 verification and a LeanIMT root
 that matches the JavaScript library bit for bit. Rotation also needs EdDSA-Poseidon
-verification in Rust, which has no maintained crate matching `@zk-kit/eddsa-poseidon`;
-it can be deferred with rotation.
+verification in Rust. [`semaphore-protocol` 0.1.0](https://crates.io/crates/semaphore-protocol/0.1.0)
+contains identity/signature code, but full input-validation and signature
+equivalence with `@zk-kit/eddsa-poseidon` is not established by matching a few
+identity commitments. Dependency suitability and maintenance require evaluation;
+this remains deferred with rotation.
 
 ## Changes to agreed decisions
 

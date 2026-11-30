@@ -25,5 +25,6 @@ Runs snapshot their inputs and save logs/counterexamples under ignored `runs/`.
 `TLC_WORKERS` defaults to 1; `TLC_HEAP` defaults to 2g.
 
 Old prototypes, specifications and models have been removed; their complete
-pre-event source is preserved in Git at `34fc879`.
+pre-event source is preserved at tag `pre-event-archive` (`34fc879`).
+Historical TLC run directories are local ignored evidence, not committed history.
 There is no event application yet.

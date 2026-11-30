@@ -16,7 +16,9 @@ mkdir -p runs
 run="$(mktemp -d "$PWD/runs/$(date -u +%Y%m%dT%H%M%SZ)-event-XXXXXX")"
 cp specs/*.tla specs/*.cfg specs/EVENT.md specs/check_event.py \
   run.sh flake.nix flake.lock "$run/"
-java -version >"$run/java.txt" 2>&1
+# The TLC wrapper may use a different JVM; its actual runtime is captured by
+# check_event.py from TLC's own startup header in tlc-runtime.txt.
+java -version >"$run/shell-java.txt" 2>&1
 command -v tlc >"$run/tlc-path.txt"
 git rev-parse HEAD >"$run/git-head.txt"
 git status --short >"$run/git-status.txt"
