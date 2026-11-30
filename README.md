@@ -5,7 +5,9 @@ identity, operator-issued invitations, retry-safe redemption, atomic sealing
 and a publicly verifiable membership log.
 
 **[Current specification: specs/EVENT.md](specs/EVENT.md).**
-Application implementation is gated on review of the event TLA+ model.
+The 71-check event model baseline is approved. The
+[identity/tree compatibility profile](interop/README.md) has executable locked
+vectors. Public-history formats and deployment configuration are the next gate.
 
 - [Model and check evidence](specs/MODEL.md)
 - [Shared terminology](UBIQUITOUS_LANGUAGE.md)
@@ -18,6 +20,7 @@ Application implementation is gated on review of the event TLA+ model.
 nix develop
 just models
 just lint
+just interop
 ```
 
 `./run.sh` also enters the Nix shell automatically if TLC is unavailable.

@@ -115,7 +115,8 @@ text and derives a different key. Pin `@semaphore-protocol/identity` 4.14.x and
 Shared test vectors cover every row: phrase to entropy, the exact info bytes,
 HKDF output, the converted key in each library's import format (including the
 PKCS#8 wrapping WebCrypto needs for Ed25519), and the resulting public key or
-commitment. The JavaScript client and Rust verifier both run them. Salt, info
+commitment. Each client/server implementation runs the vectors relevant to its
+cryptographic boundary. Salt, info
 encoding, labels and conversions are frozen before the first event; the values
 above are proposals.
 
@@ -238,7 +239,8 @@ Every write carries a stock Semaphore v4 proof.
   with `snarkjs zkey verify`. Never fetched from the library's default host.
 - `message` = SHA-256 of the full request body; `scope` = SHA-256 of
   `(deployment, class, period, k)`; both reduced as the library does
-  (keccak256, shifted right 8 bits), which the Rust verifier reproduces exactly.
+  (keccak256, shifted right 8 bits), which the verification integration reproduces
+  exactly and binds to the coordinator's expected action and scope.
 
 ### Classes
 
@@ -390,7 +392,23 @@ two cadences. No push subscriptions.
 
 ## Server
 
-One Rust process and one SQLite file.
+A Rust coordinator owns the SQLite state. For future anonymous authorization,
+the agreed initial architecture uses official Semaphore JavaScript packages for
+browser proving and an internal Node service for server-side proof verification.
+Future features and concrete dependency/artifact profiles still require adoption
+and validation.
+
+The Node service verifies proofs against the supplied public statement using
+pinned verification artifacts. Rust owns accepted-root policy, expected
+message/scope binding, quotas, and atomic nullifier consumption with the action.
+Successful proof verification alone is not authorization: Rust binds the result
+to the exact request and rechecks transactional policy before committing.
+Verifier failure must not permit the action.
+
+`semaphore-rs` is reference-only, not a planned runtime dependency. A narrow
+Arkworks Groth16 verifier is a possible later replacement if operational benefits
+justify owning encoding, point-validation and interoperability work; it is not
+an already-validated substitute. Rotation signatures remain a separate decision.
 
 | Endpoint | Checks |
 |---|---|
@@ -429,9 +447,9 @@ and SSDs and copy-on-write filesystems keep old blocks. No timestamps finer than
 a period; no IP or access logs; no backups of the board, mailbox or introduction
 tables.
 
-The server needs Groth16 verification, Ed25519 verification and a LeanIMT root
+The server stack needs Groth16 verification (initially via Node), Ed25519 verification and a LeanIMT root
 that matches the JavaScript library bit for bit. Rotation also needs EdDSA-Poseidon
-verification in Rust. [`semaphore-protocol` 0.1.0](https://crates.io/crates/semaphore-protocol/0.1.0)
+verification. [`semaphore-protocol` 0.1.0](https://crates.io/crates/semaphore-protocol/0.1.0)
 contains identity/signature code, but full input-validation and signature
 equivalence with `@zk-kit/eddsa-poseidon` is not established by matching a few
 identity commitments. Dependency suitability and maintenance require evaluation;

@@ -1,0 +1,13 @@
+{
+  "name": "introducer-interop",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node check.mjs", "vectors": "node check.mjs --generate" },
+  "overrides": { "ws": "8.21.0" },
+  "dependencies": {
+    "@scure/bip39": "2.0.1",
+    "@semaphore-protocol/identity": "4.14.0",
+    "@zk-kit/lean-imt": "2.2.5",
+    "poseidon-lite": "0.3.0"
+  }
+}

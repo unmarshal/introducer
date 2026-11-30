@@ -68,7 +68,8 @@ Re-enter the phrase before sending a redemption; derive:
 - Salt: SHA-256 of UTF-8 `introducer/hkdf/v1`.
 - Info: UTF-8 JSON array `[deployment,"membership",1]`, no whitespace.
 - Length: 32 bytes; pass the bytes as `Uint8Array` to Semaphore `Identity`.
-- C: the resulting commitment, encoded canonically as a nonzero field element.
+- C: the resulting commitment, encoded as a canonical unsigned decimal JSON
+  string with `0 < C < r`: no sign, leading zeros, whitespace or alternate bases.
 
 **Salt** is HKDF's extraction parameter; **info** is its context label, which
 separates this deployment and key purpose from others. Neither is secret.
@@ -76,7 +77,8 @@ separates this deployment and key purpose from others. Neither is secret.
 from zero up to, but excluding, the BN254 scalar-field modulus (also Baby Jubjub's
 base-field modulus), the field used by Semaphore's Poseidon.
 
-These derivation choices are the event profile for review, not a shipped format.
+These derivation choices are selected in the
+[identity/tree compatibility profile](../interop/README.md), not a shipped release.
 The **credential profile** covers identity derivation and encoding; the broader
 **protocol profile** also covers the tree, log and checkpoint algorithms and formats.
 The **dependency closure** includes a library and all its transitive dependencies;
@@ -99,7 +101,8 @@ Require the final derivation input to be exactly 32 bytes before constructing
 
 Exact direct dependency pins do not freeze transitive dependency ranges. The
 release must include a committed dependency lockfile with integrity hashes and a
-verified browser bundle; the concrete closure is not frozen yet.
+verified browser bundle. The interoperability harness now locks its reference
+closure; the application bundle and release closure remain outstanding.
 WebCrypto HKDF requires a secure context (HTTPS, with loopback development
 exceptions); fail before enrollment if the necessary cryptographic APIs are absent.
 
@@ -250,11 +253,12 @@ are evidence of equivocation if compared, not prevented by a single signature.
 older history; a **prefix** is the initial sequence of entries that an extending
 history must preserve exactly. **Genesis** is the agreed initial history/configuration.
 
-Concrete tree algorithm/library pin, empty root, hash domain separation,
-canonical log/manifest/checkpoint bytes and signing key distribution remain
-format-freeze blockers. Recommendation: match Semaphore's ordered LeanIMT,
-publish deterministic JS/Rust root vectors (including empty/single/odd leaves),
-canonical versioned encoding and an independently pinned operator key.
+The [compatibility profile](../interop/README.md) selects ordered LeanIMT,
+two-input original Poseidon and an explicit empty root of decimal string `"0"`,
+with JS/Rust root and path vectors. There is no extra tree hash domain tag:
+compatibility uses Semaphore's untagged Poseidon construction. Log hash domain
+separation, canonical log/manifest/checkpoint bytes and signing key distribution
+remain format-freeze blockers.
 The TLA+ root/hash abstractions do not select or verify a concrete implementation.
 **LeanIMT** means Lean Incremental Merkle Tree: an ordered hash tree that promotes
 an unpaired child instead of filling the missing branch with zero leaves.
@@ -263,16 +267,14 @@ one protocol purpose cannot accidentally reuse another purpose's inputs.
 **Format freeze** is the decision to stabilize these bytes and algorithms before
 issuing credentials that must remain recoverable across releases.
 
-The identity pin does not select the tree package. For a LeanIMT implementation,
-the candidate to evaluate is `@zk-kit/lean-imt` **2.2.5**, or a separately pinned
-Semaphore Group version using it (4.14.3 and later in the inspected releases).
+The identity pin does not select the tree package. The reference tree package is
+separately pinned to `@zk-kit/lean-imt` **2.2.5**.
 In [2.2.4](https://unpkg.com/@zk-kit/lean-imt@2.2.4/src/lean-imt.ts), batch operations
 mistake a zero right child for an absent child; [2.2.5](https://unpkg.com/@zk-kit/lean-imt@2.2.5/src/lean-imt.ts)
 uses an explicit `undefined` check. Nonzero admission and no rotation limit the
-event's exposure, but the format-freeze vectors must cover batch versus incremental
+event's exposure; the compatibility vectors cover batch versus incremental
 construction and rejection of zero/noncanonical inputs. Raw LeanIMT's empty root
-is undefined; Semaphore Group returns zero. The event must choose an explicit
-wire value rather than inherit either representation accidentally.
+is undefined; the selected profile explicitly maps it to `"0"`.
 
 ## Review and launch gates
 
@@ -283,7 +285,7 @@ Also resolved in the follow-up audit: retain code-holder cancellation and requir
 a final post-expiry seal by a published deadline, while permitting earlier seals.
 Mint batches are publicly logged at issuance; spent counts report sealed
 redemptions only. Concrete formats and issuance delivery recovery are explicitly
-deferred to model review, as agreed with the operator.
+deferred until after model review, as agreed with the operator.
 
 Explicitly deferred values: deployment ID, HTTPS origin, event date/UTC expiry,
 final-seal completion deadline and retry retention deadline. The retry window must
@@ -298,5 +300,21 @@ same issued batch, never silently create a fresh batch on retry; card secrets
 should stay in an operator-controlled issuance workflow. Model assumes mint is
 an authenticated one-time operation, and does not model printers/card delivery.
 
-Model review is the next gate, before application code. Future scope requires a
-separate adoption decision; the entire historical E1–E19 register is non-normative.
+The operator approved the 71-check model baseline at `b35bba4`; see
+[the approval and evidence](MODEL.md#baseline-approval).
+Before application implementation, resolve these gates in order:
+
+1. **Identity/tree interoperability — established:** the
+   [locked harness](../interop/README.md) defines normalization, commitment
+   encoding, tree/hash profile and empty root, with JS/Python/Rust vectors and
+   negative checks. `semaphore-rs` is reference-only. Application integration
+   must preserve these results and lock its own release dependencies.
+2. **Public-history format:** freeze log encoding/hashing, checkpoint signed
+   bytes/signatures, operator key distribution and persistent client pins.
+   Include reconstruction, rollback and fork rejection vectors.
+3. **Operational profile:** supply deployment/origin/deadlines and resolve
+   recoverable invitation issuance, then implement and crash-test enrollment.
+
+Future scope requires separate adoption; the entire historical E1–E19 register
+is non-normative. The future verification architecture in
+[DESIGN.md](DESIGN.md#server) does not add anonymous authorization to this event.

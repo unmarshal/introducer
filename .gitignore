@@ -8,3 +8,5 @@ states/
 .env.local
 .env.*.local
 __pycache__/
+interop/node_modules/
+interop/rust/target/

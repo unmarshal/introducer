@@ -1,8 +1,22 @@
 # Event enrollment model — review packet
 
 Contract: [EVENT.md](EVENT.md). Run `bash ./run.sh` or `just models`.
-No application code implements this model; implementation waits for review.
+No application code implements this model.
 Superseded models were removed and remain available in Git at `34fc879`.
+
+## Baseline approval
+
+The operator approved proceeding from model review after the 71-check baseline
+committed at `b35bba4`, with evidence in
+`runs/20261130T045657Z-event-wCeDlR/summary.txt`.
+This approves the modeled enrollment semantics, including the final post-expiry
+seal obligation and retained holder cancellation. Concrete cryptographic formats,
+dependencies and implementation remain to be validated.
+
+Next: executable identity/tree interoperability vectors and format freeze,
+followed by public-history encoding and checkpoint/key distribution.
+The documented limits remain: finite exploration, abstract cryptography,
+no tombstone deletion, and eventual progress rather than wall-clock guarantees.
 
 ## Reading the model
 

@@ -1,0 +1,83 @@
+# Identity/tree compatibility profile v1
+
+Run from the repository root:
+
+```sh
+just interop
+# Equivalent without just:
+bash interop/check.sh
+```
+
+Requires Node 24, npm, Python 3 and Rust/Cargo (validated with Node 24.22.2
+and Rust 1.91.1). Initial execution needs registry access; subsequent executions
+use the package-manager caches. `npm ci --ignore-scripts` and `cargo --locked`
+consume the committed integrity/checksum lockfiles. Neither regenerates vectors.
+This is an interoperability harness, not application code or a browser bundle.
+
+## Selected profile
+
+- English BIP-39, exactly 12 words / 16 entropy bytes, using
+  `@scure/bip39` 2.0.1. Normalize with ECMAScript `trim()`, `toLowerCase()`,
+  then replace each run matching `/\s+/gu` with an ASCII space. Reject any
+  non-word, wrong word count or bad checksum. No BIP-39 seed/passphrase step.
+- HKDF-SHA256, 32 output bytes. Salt is SHA-256 of UTF-8
+  `introducer/hkdf/v1`; info is UTF-8 `JSON.stringify([deployment,"membership",1])`.
+  Deployment IDs are nonempty printable ASCII (0x20–0x7e). Fixtures use test
+  IDs, including JSON escaping; no live deployment ID has been selected.
+- `@semaphore-protocol/identity` 4.14.0, passed exactly 32 bytes, not hex text.
+  Fixtures retain the derived scalar, public-key coordinates and commitment.
+- Commitments are JSON **strings** containing canonical unsigned base-10 integers:
+  no signs, whitespace, exponent, hex or leading zeros; `0 < C < r`, with
+  `r = 21888242871839275222246405745257275088548364400416034343698204186575808495617`.
+  Reject duplicates before tree construction; never reduce input modulo r.
+- Ordered binary LeanIMT, `@zk-kit/lean-imt` 2.2.5 with
+  `poseidon-lite` 0.3.0 two-input original Poseidon. Unpaired children are
+  promoted unchanged. Empty root is explicitly **`"0"`** in this profile;
+  a singleton root equals its leaf. Roots/coordinates use canonical decimal
+  strings with zero permitted. Membership leaves still forbid zero.
+- Rust hash: `light-poseidon` 0.3.0 `Poseidon::<ark_bn254::Fr>::new_circom(2)`,
+  with Arkworks 0.5.0. The small tree implementation in `rust/src/main.rs`
+  specifies both level-by-level construction and an append-only frontier.
+  It does not depend on `semaphore-rs` or its proving stack.
+- Inclusion paths omit absent siblings. `leafIndex` is the original list
+  position; `index` packs only directions for actual hash steps, least
+  significant bit first. Paths are fixture representations, not frozen
+  public-history/proof wire formats.
+
+`package-lock.json` pins the whole JS closure. Its `ws` 8.21.0 override replaces
+a vulnerable transitive version brought in through LeanIMT → utils → ethers;
+the harness never opens WebSocket connections. `Cargo.lock` pins the Rust
+closure with registry checksums. Application lockfiles and browser bundle hashes
+will need their own release verification.
+
+## Evidence and boundaries
+
+`vectors.json` contains five identity derivations and eight trees (25 inclusion
+paths), including odd trees, reversed order, field boundary values, identity
+commitments and every incremental prefix. JavaScript verifies every frozen byte
+and value, compares WebCrypto HKDF with Node's OpenSSL HKDF, and checks an
+independent level-by-level tree against LeanIMT. Python independently implements
+HKDF extract/expand. Rust checks public-key-to-commitment hashing, every tree and
+prefix root, path siblings/directions and rejection of tampered leaves.
+
+Negative cases cover malformed phrases, bad checksum, wrong phrase/key lengths,
+invalid deployment strings, noncanonical/out-of-range/zero commitments and
+duplicates. A separate zero-child regression exercises the corrected library
+behavior without permitting zero enrollment leaves.
+
+Rust does **not** derive Semaphore identities; the browser does. No signature or
+SNARK interoperability claim follows from these vectors. Authentication, browser
+integration, persistent storage, log/checkpoint encodings and deployment values
+remain subsequent work. Matching finite vectors is evidence, not a proof of
+equivalence for every input.
+
+To intentionally update fixtures after reviewing a profile change:
+
+```sh
+cd interop
+npm run vectors
+```
+
+Review the JSON diff and rerun `just interop` from the root. Ordinary verification
+must never invoke generation. Fixture phrases and secret values are public test
+data and must never be used as credentials.
