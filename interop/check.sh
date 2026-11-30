@@ -8,5 +8,6 @@ cargo --version
 npm ci --ignore-scripts --no-audit --no-fund
 npm test
 python3 check_hkdf.py
-cargo run --locked --manifest-path rust/Cargo.toml -- vectors.json
-echo "PASS identity/tree compatibility profile"
+python3 check_history.py
+cargo run --locked --manifest-path rust/Cargo.toml -- vectors.json history-vectors.json
+echo "PASS identity/tree and public-history reference profiles"

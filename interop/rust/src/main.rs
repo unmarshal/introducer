@@ -271,4 +271,21 @@ fn main() {
         Some(&1)
     );
     println!("PASS Rust: light-poseidon commitments, batch/incremental roots, {path_count} paths; strict path mutations and malformed input rejection");
+    if let Some(history_path) = std::env::args().nth(2) {
+        let histories: Value =
+            serde_json::from_str(&fs::read_to_string(history_path).unwrap()).unwrap();
+        let snapshots = histories["snapshots"].as_object().unwrap();
+        for snapshot in snapshots.values() {
+            let mut leaves = Vec::new();
+            for entry in snapshot["entries"].as_array().unwrap() {
+                leaves.extend(members(entry[7].as_array().unwrap()).unwrap());
+                assert_eq!(root(&leaves), field(&entry[11]));
+            }
+            assert_eq!(root(&leaves), field(&snapshot["checkpoint"][0][6]));
+        }
+        println!(
+            "PASS Rust: independent roots for all {} signed history snapshots",
+            snapshots.len()
+        );
+    }
 }

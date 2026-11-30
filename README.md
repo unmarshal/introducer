@@ -7,10 +7,12 @@ and a publicly verifiable membership log.
 **[Current specification: specs/EVENT.md](specs/EVENT.md).**
 The 71-check event model baseline is approved. The
 [identity/tree compatibility profile](interop/README.md) has executable locked
-vectors. Public-history formats and deployment configuration are the next gate.
+vectors. The public-history reference profile has signed replay/pinning vectors;
+deployment configuration and crash-tested application integration remain.
 
 - [Model and check evidence](specs/MODEL.md)
 - [Shared terminology](UBIQUITOUS_LANGUAGE.md)
+- [Public-history format and pinning](specs/HISTORY.md)
 - [Future design proposal](specs/DESIGN.md): payment, rotation, discovery,
   introductions and anonymous authorization are not adopted for this milestone.
 

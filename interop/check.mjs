@@ -36,7 +36,7 @@ function identity(key) {
   return new Identity(key);
 }
 function infoFor(deployment) {
-  assert.match(deployment, /^[\x20-\x7e]+$/);
+  assert.match(deployment, /^[\x20-\x7e]{1,128}$/);
   return Buffer.from(JSON.stringify([deployment, "membership", 1]), "utf8");
 }
 // Independent level-by-level tree construction, not LeanIMT internals.
@@ -112,7 +112,8 @@ const invalidPhrases = ["", "abandon ".repeat(12).trim(),
 for (const value of invalidPhrases) assert.throws(() => decode(value));
 for (const key of [new Uint8Array(), new Uint8Array(31), new Uint8Array(33), "a".repeat(32)])
   assert.throws(() => identity(key));
-for (const deployment of ["", "é", "x\n", "x\u007f"]) assert.throws(() => infoFor(deployment));
+infoFor("x".repeat(128));
+for (const deployment of ["", "é", "x\n", "x\u007f", "x".repeat(129)]) assert.throws(() => infoFor(deployment));
 const invalidCommitments = ["0", "-1", "+1", "01", " 1", "1 ", "1\n", "0x1", "1.0",
   "1e2", "", p.toString(), (p + 1n).toString(), "９"];
 for (const value of [...invalidCommitments, 1, null]) assert.throws(() => commitment(value));

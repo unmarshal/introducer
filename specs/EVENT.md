@@ -50,7 +50,8 @@ The operator also serves the browser code: malicious replacement JavaScript can
 steal a phrase or skip verification. In-browser checks are not protection against
 that code origin. A key fingerprint printed on a card or placed in its URL fragment
 provides a separate expected value, but only a trustworthy verifier can enforce it.
-Checkpoint distribution and independent verification remain format-freeze work.
+The [public-history profile](HISTORY.md) defines checkpoint authentication and
+independent verification; concrete distribution logistics remain launch work.
 
 ## Identity and recovery
 
@@ -85,7 +86,7 @@ The **dependency closure** includes a library and all its transitive dependencie
 **test vectors** are fixed inputs and expected outputs shared across implementations.
 Freeze the deployment string/encoding, exact dependency closure and shared
 phrase → entropy → info → HKDF → public key → commitment test vectors before
-shipping. Restrict the deployment ID to printable ASCII to eliminate Unicode
+shipping. Restrict the deployment ID to 1–128 printable ASCII characters to eliminate Unicode
 normalization ambiguity. Strings containing JSON escapes use standard JSON
 escaping. The deployment ID is stable and independent of the HTTPS origin.
 
@@ -215,7 +216,9 @@ code, C and IP during redemption and can record that association.
 
 Public full log, member list and manifest; no reader authentication is required,
 but clients still authenticate and verify the contents. They are identical for all
-clients. The **manifest** describes the selected deployment/profile and verification
+clients. Encodings, log hashes, manifest fingerprints, Ed25519 checkpoints and
+pin comparison follow [HISTORY.md](HISTORY.md).
+The **manifest** describes the selected deployment/profile and verification
 material. The **log head** is the latest entry identified by position and hash;
 the **tree root** summarizes the ordered membership list. The log contains no
 pending pairings or invitation identifiers.
@@ -258,9 +261,10 @@ history must preserve exactly. **Genesis** is the agreed initial history/configu
 The [compatibility profile](../interop/README.md) selects ordered LeanIMT,
 two-input original Poseidon and an explicit empty root of decimal string `"0"`,
 with JS/Rust root and path vectors. There is no extra tree hash domain tag:
-compatibility uses Semaphore's untagged Poseidon construction. Log hash domain
-separation, canonical log/manifest/checkpoint bytes and signing key distribution
-remain format-freeze blockers.
+compatibility uses Semaphore's untagged Poseidon construction.
+[HISTORY.md](HISTORY.md) selects domain-separated SHA-256 log hashes, canonical
+array encodings, Ed25519 checkpoints and fingerprint-based key bootstrap.
+Concrete distribution channels and browser persistence remain launch work.
 The TLA+ root/hash abstractions do not select or verify a concrete implementation.
 **LeanIMT** means Lean Incremental Merkle Tree: an ordered hash tree that promotes
 an unpaired child instead of filling the missing branch with zero leaves.
@@ -294,9 +298,10 @@ final-seal completion deadline and retry retention deadline. The retry window mu
 extend at least through invitation expiry and the final-seal completion deadline;
 retain spent records until unfinished admissions are sealed after an interruption.
 Tombstone deletion is outside the current model; expiry does not itself authorize
-deletion. Before shipping also freeze identity/tree dependency
-closure and vectors, wire/log/checkpoint formats, operator key distribution,
-invitation generation/delivery recovery and a crash-tested storage implementation.
+deletion. Before shipping also validate application dependency closure and
+bundle hashes against the reference vectors, finalize redemption/cancellation
+wire formats, operator key distribution logistics, invitation generation/delivery
+recovery and a crash-tested storage implementation.
 Recommendation for uncertain card delivery: a mint operation ID must recover the
 same issued batch, never silently create a fresh batch on retry; card secrets
 should stay in an operator-controlled issuance workflow. Model assumes mint is
@@ -311,11 +316,13 @@ Before application implementation, resolve these gates in order:
    encoding, tree/hash profile and empty root, with JS/Python/Rust vectors and
    negative checks. `semaphore-rs` is reference-only. Application integration
    must preserve these results and lock its own release dependencies.
-2. **Public-history format:** freeze log encoding/hashing, checkpoint signed
-   bytes/signatures, operator key distribution and persistent client pins.
-   Include reconstruction, rollback and fork rejection vectors.
+2. **Public-history format — reference implementation:** [HISTORY.md](HISTORY.md)
+   defines bytes, hashes, signatures, trust bootstrap and pin compare-and-swap.
+   Its executable vectors cover replay, rollback and forks. Browser persistence
+   and operational key/checkpoint distribution still require implementation.
 3. **Operational profile:** supply deployment/origin/deadlines and resolve
    recoverable invitation issuance, then implement and crash-test enrollment.
+   Set an issuance budget within HISTORY.md's capacity reservation before minting.
 
 Future scope requires separate adoption; the entire historical E1–E19 register
 is non-normative. The future verification architecture in
