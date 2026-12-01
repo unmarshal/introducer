@@ -50,7 +50,8 @@ Introducer intentionally avoids claiming guarantees it cannot enforce:
 
 Security-critical state machines and cryptographic primitives are backed by automated verification rather than prose alone:
 
+- **3-service end-to-end architecture:** [poc/ThreeServicePoc.tla](../poc/ThreeServicePoc.tla) (52,121 distinct states, 0 errors) & [poc/check.mjs](../poc/check.mjs) (3 origins, split-origin CORS, SQLite + WAL role-separation checks, RFC 9474 blind RSA-PSS-SHA384, 3-of-5 Baby Jubjub DLEQ escrow & Schnorr quorum revocation, rolling `Append`, Epoch 2 cutover, phrase-only restore).
 - **Event enrollment & log verification:** [specs/Enrollment.tla](../specs/Enrollment.tla) & [specs/LogVerification.tla](../specs/LogVerification.tla) (71/71 TLC checks in [specs/MODEL.md](../specs/MODEL.md)), plus 13/13 history mutation checks in [interop/](../interop/README.md).
-- **Quarterly epochs & rolling onboarding:** [spikes/epochs/EpochMembership.tla](../spikes/epochs/EpochMembership.tla) (545,903 distinct states, 0 errors).
-- **Standing directory & blind-signed renewal:** [spikes/renewal-directory/RenewalDirectory.tla](../spikes/renewal-directory/RenewalDirectory.tla) (76,608 distinct states, 0 errors) & [spikes/renewal-directory/check.mjs](../spikes/renewal-directory/check.mjs) (RFC 9474 RSA-PSS-SHA384 + LeanIMT end-to-end).
+- **Epochs & rolling onboarding:** [spikes/epochs/EpochMembership.tla](../spikes/epochs/EpochMembership.tla) (545,903 distinct states, 0 errors).
+- **Standing directory & blind-signed renewal:** [spikes/renewal-directory/RenewalDirectory.tla](../spikes/renewal-directory/RenewalDirectory.tla) (76,608 distinct states, 0 errors) & [spikes/renewal-directory/check.mjs](../spikes/renewal-directory/check.mjs).
 - **Revocation escalation primitives:** [spikes/revocation/check.mjs](../spikes/revocation/check.mjs) (`@zk-kit/lean-imt@2.2.5` `Zero(C)` + 3-of-5 Baby Jubjub ElGamal & Chaum–Pedersen DLEQ).

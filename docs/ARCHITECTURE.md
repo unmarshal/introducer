@@ -1,21 +1,23 @@
 # Introducer Architecture
 
-This document explains how Introducer's components fit together across both the **built late-December event enrollment baseline** (`specs/EVENT.md`, `app/`) and the **verified post-event architecture spikes** (`spikes/`).
+Introducer has standardized on a **3-entity split-origin architecture** (implemented and verified end-to-end in [poc/](../poc/README.md)), built on top of the frozen Epoch-0 event enrollment baseline ([specs/EVENT.md](../specs/EVENT.md), [app/](../app/README.md)).
 
 ---
 
-## 1. Four Trust Boundaries
+## 1. Three Deployed Services & Four Trust Boundaries
 
-Rather than concentrating accounts, keys, and content on one server, Introducer splits state across four independent boundaries:
+Rather than concentrating accounts, keys, and content on one server, Introducer splits state across four independent boundaries (deployed as three separate services plus offline/threshold-encrypted steward custody):
 
-| Boundary | Status | Holds | Never Sees |
+| Boundary | Reference Implementation | Holds | Never Sees |
 |---|---|---|---|
-| **1. Split-Origin PWA Client** | Built (`app/web/`) | 12-word BIP-39 phrase (wrapped via WebAuthn PRF / AES-GCM), derived keys, IndexedDB checkpoint pins, local category filters | Other members' private keys or identities |
-| **2. Coordinator** | Enrollment built (`app/coordinator/`); actions proposed (`specs/DESIGN.md`) | Public commitments `C_e`, LeanIMT membership log, scoped nullifiers, encrypted board/mailbox/introduction rows, spent token digests | Names, emails, pseudonyms, phrase entropy, category opt-ins, message plaintext |
-| **3. Standing Directory** | Spiked (`spikes/renewal-directory/`) | Random 128-bit `pseudonym_id`, phrase-derived `auth_pubkey`, `standing` (`active \| revoked`), per-epoch blind-signature ledger | Names, emails, email hashes, commitments `C_e`, board/mailbox/intro activity |
-| **4. Onboarding / Steward Escrow** | Spiked (`spikes/renewal-directory/`, `spikes/revocation/`) | `person_ref → pseudonym_id` (offline or 3-of-5 threshold-encrypted) | Commitments `C_e`, proofs, nullifiers, board/mailbox activity |
+| **1. Community Member PWA** *(100% static files + `community.json`)* | `app/web/`, `poc/pwa/` | 12-word BIP-39 phrase (wrapped locally), derived keys, IndexedDB checkpoint pins, local category filters & enabled UI modules | Other members' private keys or identities |
+| **2. Blind Coordinator** *(single-tenant or multi-tenant by `D`)* | `app/coordinator/`, `poc/coordinator/` | Public commitments `C_e`, LeanIMT membership log, scoped nullifiers, encrypted board/mailbox/introduction rows, spent token digests | Names, emails, pseudonyms, `auth_pubkey`, phrase entropy, category opt-ins, message plaintext |
+| **3. Standing Directory & Steward Web App** | `poc/stewards/` | Random 128-bit `pseudonym_id`, phrase-derived `auth_pubkey`, `standing` (`active \| revoked`), per-epoch blind-signature ledger, opaque 3-of-5 encrypted escrow blobs | Plaintext names/emails, email hashes, commitments `C_e`, board/mailbox/intro activity |
+| **4. Steward Quorum (3-of-5)** | `poc/lib/escrow.mjs` | 5 Baby Jubjub key shares (`PK_stewards`); any 3 shares decrypt `{ person_ref, pseudonym_id }` with Chaum–Pedersen DLEQ proofs and co-sign `introducer-revoke-v1` Schnorr revocations | Coordinator DB, commitments `C_e`, proofs, nullifiers, board/mailbox activity |
 
-Hosting the static PWA bundle on an origin separate from the coordinator (`INTRODUCER_CLIENT_ORIGIN`) prevents a solo coordinator operator from silently pushing phrase-stealing JavaScript on a future page load.
+### Easy Community Spin-Up & Shared Coordinators
+- **Static PWA (`community.json`):** Every community can deploy the exact same audited static PWA bundle (GitHub Pages, Cloudflare Pages, Netlify, S3) and customize only a single `community.json` (`deploymentId`, `communityName`, `coordinatorUrl`, `directoryUrl`, `manifestFingerprint`, enabled modules, categories).
+- **Multi-tenant Coordinator:** Because every HKDF context, manifest, log entry, checkpoint, and epoch RSA key is domain-separated by Deployment ID `D`, a neutral Coordinator host can serve multiple independent communities while each community retains full sovereignty over its PWA, Standing Directory, epoch cadence, and 3-of-5 stewards.
 
 ---
 
@@ -48,9 +50,9 @@ Verified across JavaScript, Python, and Rust in [interop/](../interop/README.md)
 
 ---
 
-## 4. Quarterly Epochs & Zero-Tap Blind Renewal
+## 4. Configurable Epochs & Zero-Tap Blind Renewal
 
-To support bad-actor removal without an operator roster or custom ZK circuits, membership rolls over on a fixed **quarterly schedule** (`spikes/epochs/` + `spikes/renewal-directory/`):
+To support bad-actor removal without an operator roster or custom ZK circuits, membership rolls over on a **community-chosen cadence** (e.g., monthly, quarterly *(recommended default)*, semi-annual, or annual; modeled in `spikes/epochs/`, `spikes/renewal-directory/`, and `poc/ThreeServicePoc.tla`):
 
 ```mermaid
 sequenceDiagram

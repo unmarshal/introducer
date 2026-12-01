@@ -40,25 +40,22 @@ flowchart LR
 
 1. **One recovery phrase, zero server vault:** Your device generates 12 BIP-39 words (16 bytes of entropy) and wraps them locally behind Face ID / Touch ID (WebAuthn PRF, with non-extractable AES-256-GCM fallback). Every cryptographic key derives deterministically from that single phrase.
 2. **Enrolling without a roster:** At an event, attendees draw shuffled bearer invitation cards and submit only a public Semaphore commitment `C` to the coordinator. Pending admissions are shuffled, sealed into a public append-only LeanIMT membership log, and signed with strict Ed25519 checkpoints that clients verify and pin locally.
-3. **Private discovery & fair introductions *(proposed post-event)*:** Clients download full board/mailbox segments and filter categories locally (no audience counts exist). Every write carries an anonymous Semaphore v4 zero-knowledge proof with scoped nullifier rate limits. Contact packages release atomically only when both sides commit.
-4. **Seamless quarterly renewal & bad-actor removal *(spiked & modeled)*:** Each quarter, the tree rolls over to a new epoch with fresh unlinkable commitments `C_e` derived from the same 12-word phrase. A separate, PII-free **Standing Directory** issues one blind-signed renewal token per active random `pseudonym_id`, letting the PWA renew automatically while keeping the coordinator completely blind. To expel a known bad actor, stewards look up `person_ref → pseudonym_id` in offline/escrowed onboarding records and flip `standing = revoked`, silently excluding them from the next quarter without exposing a roster or leaf.
+3. **Private discovery & fair introductions *(next milestone)*:** Clients download full board/mailbox segments and filter categories locally (no audience counts exist). Every write carries an anonymous Semaphore v4 zero-knowledge proof with scoped nullifier rate limits. Contact packages release atomically only when both sides commit.
+4. **Seamless epoch renewal & bad-actor removal *(adopted 3-entity standard — working in `poc/`)*:** On a community-chosen cadence (monthly, quarterly, or annual), the tree rolls over to a new epoch with fresh unlinkable commitments `C_e` derived from the same 12-word phrase. A separate, PII-free **Standing Directory** issues one RFC 9474 blind-signed renewal token per active random `pseudonym_id`, letting the static `community.json`-driven PWA renew automatically while keeping the Coordinator completely blind. To expel a known bad actor, **3-of-5 stewards** decrypt `person_ref → pseudonym_id` locally in-browser (with Chaum–Pedersen DLEQ proofs) and submit **3-of-5 Baby Jubjub Schnorr signatures** to flip `standing = revoked`, silently excluding them from the next epoch without exposing a roster or leaf.
 
 ---
 
-## Project Status: Built vs. Spiked
+## Project Status
+
+Introducer has **standardized on the 3-entity architecture** (static `community.json` Member PWA + Standing Directory & 3-of-5 Steward Web App + Blind Coordinator). The late-December event enrollment subset in [specs/EVENT.md](specs/EVENT.md) and [app/](app/README.md) remains frozen as the Epoch-0 baseline while the full 3-entity stack moves from [poc/](poc/README.md) into production.
 
 | Area | Status | Location |
 |---|---|---|
-| **Event Enrollment Baseline** (phrase derivation, bearer invites, Rust/SQLite coordinator, public log, Ed25519 checkpoints, browser verifier & IndexedDB CAS pins) | **Normative & Built** (71/71 TLC checks, 240 coordinator tests, 14/14 Playwright tests, JS/Python/Rust interop vectors) | [specs/EVENT.md](specs/EVENT.md), [specs/HISTORY.md](specs/HISTORY.md), [app/](app/README.md), [interop/](interop/README.md) |
+| **3-Service End-to-End PoC** (static `community.json` PWA + Blind Coordinator + Steward App & Standing Directory with 3-of-5 DLEQ escrow & Schnorr quorum revocation) | **Adopted Architecture · E2E- & TLC-Verified** (52,121 distinct states) | [poc/](poc/README.md), [poc/ThreeServicePoc.tla](poc/ThreeServicePoc.tla) |
+| **Event Enrollment Baseline (Epoch 0)** (phrase derivation, bearer invites, Rust/SQLite coordinator, public log, Ed25519 checkpoints, browser verifier & IndexedDB CAS pins) | **Frozen Normative Baseline** (71/71 TLC checks, 240 coordinator tests, 14/14 Playwright tests, JS/Python/Rust interop vectors) | [specs/EVENT.md](specs/EVENT.md), [specs/HISTORY.md](specs/HISTORY.md), [app/](app/README.md), [interop/](interop/README.md) |
 | **Local Key Custody & Split-Origin CORS** (WebAuthn PRF + AES-GCM fallback, PWA manifest, `INTRODUCER_CLIENT_ORIGIN`) | **Built & Verified** | [app/web/custody.js](app/web/custody.js), [spikes/pwa-custody/](spikes/pwa-custody/README.md) |
-| **iOS Home Screen Web Push** (topic-blind weekly Declarative Web Push digests) | **Spiked** | [spikes/web-push/](spikes/web-push/README.md) |
-| **Quarterly Epochs & Rolling Onboarding** (epoch-derived `C_e`, rolling `Append` seals, grace window) | **Spiked & TLC-Verified** (545,903 distinct states) | [spikes/epochs/](spikes/epochs/README.md) |
-| **Bad-Actor Removal Ladder** (Case A/B analysis, LeanIMT `Zero(C)`, 3-of-5 Baby Jubjub ElGamal/DLEQ sizing) | **Spiked & Crypto-Verified** | [spikes/revocation/](spikes/revocation/README.md) |
-| **Zero-Tap Renewal Directory** (generated pseudonyms + RFC 9474 blind-signed renewal tokens) | **Spiked, TLC- & Crypto-Verified** (76,608 distinct states) | [spikes/renewal-directory/](spikes/renewal-directory/README.md) |
-| **3-Service End-to-End PoC** (static `community.json` PWA + Blind Coordinator + Steward App & Standing Directory with 3-of-5 quorum revocation) | **Built, E2E- & TLC-Verified** (52,121 distinct states) | [poc/](poc/README.md), [poc/ThreeServicePoc.tla](poc/ThreeServicePoc.tla) |
-| **Board, Responses, Introductions, Payment & Relay** | **Proposed** (not yet adopted into `app/`) | [specs/DESIGN.md](specs/DESIGN.md) |
-
-> **Note:** [specs/EVENT.md](specs/EVENT.md) is the sole normative specification for the late-December event milestone. Everything under `spikes/` and [specs/DESIGN.md](specs/DESIGN.md) / [specs/CLIENT_AND_EPOCHS.md](specs/CLIENT_AND_EPOCHS.md) is exploratory until explicitly promoted.
+| **Epochs, Revocation Ladder, Renewal Directory & iOS Web Push** | **Modeled & Verified** (545,903 + 76,608 TLC states) | [spikes/epochs/](spikes/epochs/README.md), [spikes/revocation/](spikes/revocation/README.md), [spikes/renewal-directory/](spikes/renewal-directory/README.md), [spikes/web-push/](spikes/web-push/README.md) |
+| **Board, Responses, Introductions, Payment & Relay** | **Next Milestone** | [specs/DESIGN.md](specs/DESIGN.md) |
 
 ---
 
