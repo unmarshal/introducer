@@ -1,85 +1,119 @@
 ------------------------- MODULE EpochMembership -------------------------
-EXTENDS Naturals, FiniteSets
-CONSTANT Members
+EXTENDS Naturals, FiniteSets, Sequences
+CONSTANTS Members, Alice, Bob, Carol
 Epochs == 0..1
 Kinds == {"Post", "Respond"}
-VARIABLES phase, pending, sealed, actions, finished
-vars == <<phase, pending, sealed, actions, finished>>
-Empty == [e \in Epochs |-> {}]
+VARIABLES phase, pending, sealed, roots, activationRoot, actions, finished
+vars == <<phase, pending, sealed, roots, activationRoot, actions, finished>>
+
 Init ==
-  /\ phase = "setup" /\ pending = Empty /\ sealed = Empty
+  /\ phase = "setup"
+  /\ pending = [e \in Epochs |-> {}] /\ sealed = pending
+  /\ roots = [e \in Epochs |-> <<>>] /\ activationRoot = 0
   /\ actions = {} /\ finished = {}
 
-Open(e) == IF e = 0 THEN phase = "setup" ELSE phase = "old"
+SuccessorActive == phase \in {"overlap", "retired"}
+\* Epoch 0 imports one final event checkpoint with up to two actors.
+\* Batch pre-cut epoch 1 enrollment, then explore arbitrary rolling batches.
+Open(e) == IF e = 0 THEN phase = "setup" /\ roots[0] = <<>>
+           ELSE (phase = "old" /\ roots[1] = <<>>) \/ SuccessorActive
 Admit(e,m) ==
   /\ Open(e) /\ m \notin pending[e] \cup sealed[e]
-  /\ e = 1 => m \in sealed[0]  \* renewal-only cohort
+  /\ e = 0 => Cardinality(pending[0]) < 2
   /\ pending' = [pending EXCEPT ![e] = @ \cup {m}]
-  /\ UNCHANGED <<phase,sealed,actions,finished>>
+  /\ UNCHANGED <<phase,sealed,roots,activationRoot,actions,finished>>
 Seal(e) ==
   /\ Open(e) /\ pending[e] # {}
   /\ sealed' = [sealed EXCEPT ![e] = @ \cup pending[e]]
+  /\ roots' = [roots EXCEPT ![e] = Append(@, sealed'[e])]
   /\ pending' = [pending EXCEPT ![e] = {}]
-  /\ UNCHANGED <<phase,actions,finished>>
+  /\ UNCHANGED <<phase,activationRoot,actions,finished>>
 Advance ==
   /\ CASE phase = "setup" -> pending[0] = {} /\ phase' = "old"
+                               /\ UNCHANGED activationRoot
        [] phase = "old" -> pending[1] = {} /\ phase' = "overlap"
-       [] phase = "overlap" -> phase' = "retired"
+                             /\ activationRoot' = Len(roots[1])
+       [] phase = "overlap" -> phase' = "retired" /\ UNCHANGED activationRoot
        [] OTHER -> FALSE
-  /\ UNCHANGED <<pending,sealed,actions,finished>>
+  /\ UNCHANGED <<pending,sealed,roots,actions,finished>>
 
-\* An authenticated checkpoint reference, not a raw tree hash. Members are
-\* ghost actors; a verifier learns only a proof/nullifier or a ticket signature.
-Root(e) == <<e,sealed[e]>>
-NewEpoch == IF phase = "old" THEN {0}
-            ELSE IF phase \in {"overlap","retired"} THEN {1} ELSE {}
+\* An authenticated checkpoint reference is abstracted as <<epoch, ordinal>>.
+\* Members are ghost actors. The verifier sees proofs/nullifiers or ticket signatures.
+Root(e) == <<e,Len(roots[e])>>
+ActiveEpoch == CASE phase = "old" -> {0}
+                 [] SuccessorActive -> {1}
+                 [] OTHER -> {}
 Spent(e,m,k) == {a \in actions : a.epoch = e /\ a.who = m /\ a.kind = k}
-New(e,m,k,r) ==
-  /\ e \in NewEpoch /\ r = Root(e) /\ m \in r[2]
+New(e,m,k) ==
+  /\ e \in ActiveEpoch /\ m \in sealed[e]
   /\ Spent(e,m,k) = {}
-  \* One representative request per author; respond to the other actor.
   /\ k = "Respond" => \E a \in actions:
        a.epoch = e /\ a.kind = "Post" /\ a.who # m
   /\ actions' = actions \cup
-       {[epoch |-> e, who |-> m, kind |-> k, ref |-> r, at |-> phase,
+       {[epoch |-> e, who |-> m, kind |-> k, ref |-> Root(e),
          ordinal |-> 1 + Cardinality(Spent(e,m,k))]}
-  /\ UNCHANGED <<phase,pending,sealed,finished>>
+  /\ UNCHANGED <<phase,pending,sealed,roots,activationRoot,finished>>
 
-\* Each accepted old response fixes one ticket and its completion key.
+\* Each committed old response fixes one ticket and its completion key.
+Completions(a) == {f \in finished : f.ticket = a}
 Complete(a) ==
   /\ phase = "overlap" /\ a.epoch = 0 /\ a.kind = "Respond"
-  /\ a.ref = Root(0) /\ ~(\E f \in finished : f.ticket = a)
-  /\ finished' = finished \cup {[ticket |-> a, at |-> phase]}
-  /\ UNCHANGED <<phase,pending,sealed,actions>>
+  /\ Completions(a) = {}
+  /\ finished' = finished \cup
+       {[ticket |-> a, at |-> phase, ordinal |-> 1 + Cardinality(Completions(a))]}
+  /\ UNCHANGED <<phase,pending,sealed,roots,activationRoot,actions>>
 Next ==
   \/ \E e \in Epochs, m \in Members : Admit(e,m)
   \/ \E e \in Epochs : Seal(e)
   \/ Advance
-  \/ \E e,j \in Epochs, m \in Members, k \in Kinds : New(e,m,k,Root(j))
+  \/ \E e \in Epochs, m \in Members, k \in Kinds : New(e,m,k)
   \/ \E a \in actions : Complete(a)
   \/ UNCHANGED vars  \* quiescence, including terminal states
 Spec == Init /\ [][Next]_vars
 
 ExpelledCannotActInNewEpoch ==
-  \A a \in actions :
-    a.who \notin sealed[1] =>
-      a.epoch # 1 /\ a.at \notin {"overlap","retired"}
-RootPolicyConsistent ==
-  \A a \in actions :
-    /\ a.ref = <<a.epoch,sealed[a.epoch]>> /\ a.who \in a.ref[2]
-    /\ IF a.epoch = 0 THEN a.at = "old" ELSE a.at \in {"overlap","retired"}
-NoCrossEpochBudgetResetOrLeak ==
+  \A a \in actions : a.epoch = 1 => a.who \in sealed[1]
+
+ValidSealedRoots ==
+  /\ \A e \in Epochs :
+       /\ sealed[e] = IF Len(roots[e]) = 0 THEN {} ELSE roots[e][Len(roots[e])]
+       /\ Len(roots[e]) > 0 => roots[e][1] # {}
+       /\ \A i \in 1..(Len(roots[e])-1) :
+            roots[e][i] \subseteq roots[e][i+1] /\ roots[e][i] # roots[e][i+1]
+  /\ \A a \in actions :
+       /\ a.ref[1] = a.epoch /\ a.ref[2] \in 1..Len(roots[a.epoch])
+       /\ a.who \in roots[a.epoch][a.ref[2]]
+       /\ a.epoch = 1 => SuccessorActive /\ a.ref[2] >= activationRoot
+RootPolicyStep ==
+  /\ SuccessorActive => activationRoot' = activationRoot
+  /\ \A e \in Epochs :
+       /\ sealed[e] \subseteq sealed'[e]
+       /\ Len(roots[e]) <= Len(roots'[e])
+       /\ \A i \in 1..Len(roots[e]) : roots[e][i] = roots'[e][i]
+  /\ \A a \in actions' \ actions :
+       /\ a.epoch \in ActiveEpoch /\ a.ref = Root(a.epoch)
+RootPolicyConsistent == []ValidSealedRoots /\ [][RootPolicyStep]_vars
+
+BudgetWithinSlots ==
   \A e \in Epochs, m \in Members, k \in Kinds : Cardinality(Spent(e,m,k)) <= 1
+NoCrossEpochBudgetResetOrLeak == []BudgetWithinSlots /\ [][actions \subseteq actions']_vars
+
 InFlightCompletionBounded ==
   \A f \in finished :
-    /\ f.at = "overlap" /\ f.ticket \in actions
-    /\ f.ticket.epoch = 0 /\ f.ticket.at = "old" /\ f.ticket.kind = "Respond"
+    /\ f.at = "overlap" /\ f.ordinal = 1 /\ f.ticket \in actions
+    /\ f.ticket.epoch = 0 /\ f.ticket.kind = "Respond"
     /\ f.ticket.ref = Root(0)
 CompletionCannotSpawn == [][finished' # finished => actions' = actions]_vars
 
 \* Check this deliberately false invariant to obtain a mixed-cohort witness.
+Posted(e,m,i) == \E a \in actions :
+  a.epoch = e /\ a.who = m /\ a.kind = "Post" /\ a.ref[2] = i
 NeverMixedOutcome ==
-  ~(phase = "retired" /\ sealed[1] # {} /\
-    (\E f \in finished : f.ticket.who \notin sealed[1]) /\
-    (\E a \in actions : a.epoch = 1))
+  ~( /\ phase = "retired" /\ activationRoot > 0
+     /\ Posted(0,Alice,1) /\ Posted(1,Alice,activationRoot)
+     /\ Bob \notin sealed[1]
+     /\ \E f \in finished : f.ticket.who = Bob
+     /\ Carol \notin sealed[0]
+     /\ Carol \notin roots[1][activationRoot]
+     /\ \E i \in (activationRoot+1)..Len(roots[1]) : Posted(1,Carol,i) )
 ==========================================================================
