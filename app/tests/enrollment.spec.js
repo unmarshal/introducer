@@ -393,3 +393,130 @@ test("HTTP boundary rejects malformed/cross-origin writes and reports operationa
   await page.locator("#redeem").click();
   await expect(page.getByRole("status")).toContainText("accepted");
 });
+
+async function reloadAndUnlock(page, app, commitment) {
+  await page.reload();
+  await expect(page.locator("#unlockCustody")).toBeDisabled();
+  await page.locator("#fingerprint").fill(app.cards.fingerprint);
+  await page.locator("#trust").click();
+  await expect(page.getByRole("status")).toContainText("Manifest authenticated");
+  await page.getByRole("button", { name: "Unlock saved identity" }).click();
+  await expect(page.getByRole("status")).toContainText("Identity unlocked");
+  await expect(page.locator("#commitment")).toHaveText(commitment);
+}
+
+test("local wrap saves no plaintext and unlocks the sealed identity after reload", async ({ page, app }) => {
+  await setup(page, app, app.cards.codes[0]);
+  await page.locator("#generate").click();
+  const phrase = await page.locator("#phrase").textContent();
+  await page.locator("#hide").click();
+  await restore(page, phrase);
+  const commitment = await page.locator("#commitment").textContent();
+  await page.getByRole("button", { name: "Save with Local Wrap Key" }).click();
+  await expect(page.getByRole("status")).toContainText("Identity saved");
+  await expect(page.locator("#savePrf")).toBeDisabled();
+  await page.locator("#redeem").click();
+  await expect(page.getByRole("status")).toContainText("Redemption: accepted");
+  expect(app.command("seal").sealed).toBe(1);
+  await page.locator("#verify").click();
+  await expect(page.getByRole("status")).toContainText("pin persisted");
+  const entropyHex = Buffer.from(mnemonicToEntropy(phrase, wordlist)).toString("hex");
+  for (const [name, store] of [["introducer-custody-v1", "records"], ["introducer-pins-v1", "pins"]]) {
+    const persisted = await page.evaluate(([name, store]) => new Promise((resolve, reject) => {
+      const req = indexedDB.open(name);
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result, tx = db.transaction(store), records = tx.objectStore(store);
+        const keys = records.getAllKeys(), values = records.getAll();
+        tx.onabort = () => reject(tx.error);
+        tx.oncomplete = () => {
+          db.close();
+          resolve(JSON.stringify([keys.result, values.result], (_, value) => {
+            if (value instanceof ArrayBuffer) value = new Uint8Array(value);
+            if (ArrayBuffer.isView(value)) value = Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+            if (Array.isArray(value) && value.every(Number.isInteger))
+              return value.map(v => v.toString(16).padStart(2, "0")).join("");
+            return value;
+          }));
+        };
+      };
+    }), [name, store]);
+    expect(persisted).toContain("introducer-local-dev");
+    expect(persisted).not.toContain(phrase);
+    expect(persisted).not.toContain(entropyHex);
+  }
+  await reloadAndUnlock(page, app, commitment);
+  await page.locator("#verify").click();
+  await expect(page.getByRole("status")).toContainText("verified sealed inclusion. pin unchanged");
+  await page.locator("#clearCustody").click();
+  await expect(page.getByRole("status")).toContainText("Saved identity cleared");
+  await page.locator("#unlockCustody").click();
+  await expect(page.getByRole("status")).toContainText("Custody missing");
+});
+
+for (const twoTap of [false, true]) {
+  test(`PRF ${twoTap ? "two-tap" : "single-tap"} save, duplicate check and unlock`, async ({ page, app }) => {
+    await page.addInitScript(twoTap => {
+      window.calls = { create: 0, get: 0 };
+      const rawId = new Uint8Array([1, 2, 3]).buffer;
+      const credential = prf => ({ type: "public-key", rawId, getClientExtensionResults: () => ({ prf }) });
+      const first = new Uint8Array(48).subarray(8, 40);
+      first.fill(42);
+      Object.defineProperty(navigator, "credentials", { value: {
+        async create() {
+          window.calls.create++;
+          return credential(twoTap ? { enabled: true } : { results: { first } });
+        },
+        async get() {
+          window.calls.get++;
+          return credential({ results: { first: first.slice().buffer } });
+        }
+      } });
+    }, twoTap);
+    await setup(page, app);
+    const phrase = identityVectors.identities[0].phrase;
+    await restore(page, phrase);
+    const commitment = await page.locator("#commitment").textContent();
+    await expect(page.locator("#completePrf")).toBeHidden();
+    await page.getByRole("button", { name: "Save with Passkey (PRF)" }).click();
+    if (twoTap) {
+      await expect(page.getByRole("status")).toContainText("Tap again");
+      expect(await page.evaluate(() => window.calls)).toEqual({ create: 1, get: 0 });
+      await page.getByRole("button", { name: "Tap again to complete PRF" }).click();
+    }
+    await expect(page.getByRole("status")).toContainText("Identity saved");
+    await expect(page.locator("#completePrf")).toBeHidden();
+    await expect(page.locator("#saveLocal")).toBeDisabled();
+    await restore(page, phrase);
+    await page.locator("#savePrf").click();
+    await expect(page.getByRole("status")).toContainText("Custody already exists");
+    expect(await page.evaluate(() => window.calls)).toEqual({ create: 1, get: Number(twoTap) });
+    await reloadAndUnlock(page, app, commitment);
+    expect(await page.evaluate(() => window.calls)).toEqual({ create: 0, get: 1 });
+  });
+}
+
+test("present null and undefined custody records fail closed", async ({ page, app }) => {
+  await page.goto(app.url + "/test.html");
+  await page.waitForFunction(() => !!window.testApi);
+  const errors = await page.evaluate(async () => {
+    const api = window.testApi, deployment = "corrupt-custody";
+    await api.clearCustody(deployment);
+    const errors = [];
+    for (const value of [null, undefined]) {
+      await new Promise((resolve, reject) => {
+        const req = indexedDB.open("introducer-custody-v1");
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+          const db = req.result, tx = db.transaction("records", "readwrite");
+          tx.objectStore("records").put(value, deployment);
+          tx.oncomplete = () => { db.close(); resolve(); }; tx.onabort = () => reject(tx.error);
+        };
+      });
+      try { await api.unlockEntropy(deployment); }
+      catch (error) { errors.push(error.message); }
+    }
+    return errors;
+  });
+  expect(errors).toEqual(["Invalid custody record", "Invalid custody record"]);
+});

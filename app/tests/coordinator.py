@@ -15,6 +15,10 @@ BIN = ROOT / "app/coordinator/target/debug/introducer-local"
 BASE = ROOT / "app/test-results"
 BASE.mkdir(exist_ok=True)
 checks = 0
+ORIGIN_VARY = "Origin"
+PREFLIGHT_VARY = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+CSP = ("default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 
 
 def call(state, *args, fail=None):
@@ -56,6 +60,162 @@ def counts(state):
     with sqlite3.connect(state / "coordinator.sqlite") as db:
         return tuple(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                      for table in ["invitations", "pending", "members", "log"])
+
+
+def request(port, method, path, headers=(), body=None):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        # Use the low-level API to preserve repeated header fields.
+        connection.putrequest(method, path)
+        for name, value in headers:
+            connection.putheader(name, value)
+        if body is not None:
+            connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders(body)
+        with connection.getresponse() as response:
+            return response.status, response.headers, response.read()
+    finally:
+        connection.close()
+
+
+def expect_cors(headers, vary, origin=None, method=None, allow_headers=None):
+    expected = {}
+    for name, value in [("access-control-allow-origin", origin),
+                        ("access-control-allow-methods", method),
+                        ("access-control-allow-headers", allow_headers)]:
+        if value is not None:
+            expected[name] = value
+    expect(sorted((name.lower(), value) for name, value in headers.items()
+                  if name.lower().startswith("access-control-allow-")),
+           sorted(expected.items()))
+    expect(headers.get_all("Vary"), [vary] if vary else None)
+
+
+def expect_security_headers(headers):
+    expect(headers["Cache-Control"], "no-store")
+    expect(headers["X-Content-Type-Options"], "nosniff")
+    expect(headers["Referrer-Policy"], "no-referrer")
+    expect(headers["Content-Security-Policy"], CSP)
+
+
+def test_split_origin(base, port):
+    state = base / "split-origin"
+    state.mkdir()
+    dist = base / "dist"
+    dist.mkdir()
+    manifest = b'{"name":"Introducer"}'
+    (dist / "manifest.webmanifest").write_bytes(manifest)
+    env = {**os.environ, "INTRODUCER_STATE": str(state), "INTRODUCER_DIST": str(dist)}
+    env.pop("INTRODUCER_FAILPOINT", None)
+    command = [str(BIN), "serve", str(port)]
+    origin = "https://client.example.org"
+    for invalid in [origin + "/", origin + "/app", origin + "?", origin + "?a=b",
+                    origin + "#fragment", "https://user@" + origin.removeprefix("https://"),
+                    origin + " ", origin + "\t", origin + "\x7f", "null", "ftp://x",
+                    "HTTPS://client.example.org", "https://", "https://:443",
+                    origin + ":wrong", origin + ":65536"]:
+        result = subprocess.run(command, env={**env, "INTRODUCER_CLIENT_ORIGIN": invalid},
+                                capture_output=True, text=True, timeout=5)
+        expect(result.returncode != 0, True)
+        assert "invalid INTRODUCER_CLIENT_ORIGIN" in result.stderr, (invalid, result.stderr)
+        expect(result.stdout, "")
+
+    env["INTRODUCER_CLIENT_ORIGIN"] = origin
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as server:
+        try:
+            assert "Local demo:" in server.stdout.readline()
+            origin_header = ("Origin", origin)
+            post_method = ("Access-Control-Request-Method", "POST")
+            get_method = ("Access-Control-Request-Method", "GET")
+            request_headers = "Access-Control-Request-Headers"
+            mixed_headers = [(request_headers, " Content-TYPE ,\tcontent-type "),
+                             (request_headers, "CONTENT-TYPE")]
+            for route, requested_method, extra, allowed in [
+                ("redeem", post_method, mixed_headers, "Content-Type"),
+                ("cancel", post_method, [(request_headers, "content-type")], "Content-Type"),
+                ("cancel", post_method, [], "Content-Type"),
+                ("history", get_method, [], None),
+            ]:
+                status, headers, body = request(port, "OPTIONS", f"/api/{route}",
+                                                [origin_header, requested_method, *extra])
+                expect((status, body), (204, b""))
+                expect_cors(headers, PREFLIGHT_VARY, origin, requested_method[1], allowed)
+                expect_security_headers(headers)
+
+            for route, invalid_headers in [
+                ("redeem", [post_method]),
+                ("redeem", [("Origin", "https://wrong.example.org"), post_method]),
+                ("redeem", [origin_header, origin_header, post_method]),
+                ("redeem", [("Origin", f"{origin}, {origin}"), post_method]),
+                ("redeem", [origin_header]),
+                ("redeem", [origin_header, get_method]),
+                ("redeem", [origin_header, post_method, post_method]),
+                ("redeem", [origin_header, ("Access-Control-Request-Method", "post")]),
+                ("redeem", [origin_header, post_method, (request_headers, "X-Evil")]),
+                ("redeem", [origin_header, post_method, *mixed_headers, (request_headers, "X-Evil")]),
+                ("cancel", [origin_header, post_method, (request_headers, "content-type,")]),
+                ("cancel", [origin_header, post_method, (request_headers, "content-type,,content-type")]),
+                ("cancel", [origin_header, post_method, (request_headers, "")]),
+                ("history", [origin_header, get_method, (request_headers, "content-type")]),
+                ("history", [origin_header, get_method, (request_headers, "")]),
+            ]:
+                status, headers, _ = request(port, "OPTIONS", f"/api/{route}", invalid_headers)
+                expect(status, 403)
+                expect_cors(headers, ORIGIN_VARY)
+            expect(list(state.iterdir()), [])  # No preflight opened SQLite.
+
+            call(state, "init")
+            code, cancel_code = call(state, "mint", "split", 2)["codes"]
+            snapshot = call(state, "snapshot")
+            for origins, allowed in [
+                ([origin_header], origin),
+                ([], None),
+                ([("Origin", origin + ".wrong")], None),
+                ([origin_header, origin_header], None),
+            ]:
+                status, headers, body = request(port, "GET", "/api/history", origins)
+                expect((status, json.loads(body)), (200, snapshot))
+                expect_cors(headers, ORIGIN_VARY, allowed)
+
+            payload = json.dumps({"code": code, "commitment": "1"}).encode()
+            json_header = ("Content-Type", "application/json")
+            for extra in [
+                [],
+                [("Origin", f"http://127.0.0.1:{port}")],
+                [("Origin", origin + ":8443")],
+                [origin_header, origin_header],
+            ]:
+                status, headers, _ = request(port, "POST", "/api/redeem", [json_header, *extra], payload)
+                expect(status, 400)
+                expect_cors(headers, ORIGIN_VARY)
+            for content_type in [[], [("Content-Type", "text/plain")]]:
+                status, headers, _ = request(port, "POST", "/api/redeem",
+                                             [origin_header, *content_type], payload)
+                expect(status, 400)
+                expect_cors(headers, ORIGIN_VARY, origin)
+            expect(counts(state), (2, 0, 0, 1))
+
+            status, headers, body = request(port, "POST", "/api/redeem",
+                                            [origin_header, json_header], payload)
+            expect((status, json.loads(body)), (200, {"result": "accepted"}))
+            expect_cors(headers, ORIGIN_VARY, origin)
+            cancel_payload = json.dumps({"code": cancel_code}).encode()
+            status, headers, body = request(port, "POST", "/api/cancel",
+                                            [origin_header, json_header], cancel_payload)
+            expect((status, json.loads(body)), (200, {"result": "ok"}))
+            expect_cors(headers, ORIGIN_VARY, origin)
+
+            status, headers, _ = request(port, "GET", "/api/not-found", [origin_header])
+            expect(status, 404)
+            expect_cors(headers, ORIGIN_VARY, origin)
+            status, headers, body = request(port, "GET", "/manifest.webmanifest", [origin_header])
+            expect((status, headers["Content-Type"], body), (200, "application/manifest+json", manifest))
+            expect_cors(headers, None)
+            expect_security_headers(headers)
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
 
 
 with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
@@ -230,6 +390,7 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     env = {**os.environ, "INTRODUCER_STATE": str(s), "INTRODUCER_FAILPOINT": "redeem-after-commit"}
+    env.pop("INTRODUCER_CLIENT_ORIGIN", None)
     server = subprocess.Popen([str(BIN), "serve", str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert "Local demo:" in server.stdout.readline()
@@ -255,6 +416,7 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
     extra_code = call(s, "mint", "http-extra", 1)["codes"][0]
     env.pop("INTRODUCER_FAILPOINT")
     env["INTRODUCER_HTTP_TIMEOUT_MS"] = "400"
+    env["INTRODUCER_CLIENT_ORIGIN"] = ""
     server = subprocess.Popen([str(BIN), "serve", str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     stalled = None
     stalled_hdr = None
@@ -277,7 +439,8 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
         stalled = socket.create_connection(("127.0.0.1", port), timeout=3)
         stalled.sendall(
             f"POST /api/redeem HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
-            f"Origin: http://127.0.0.1:{port}\r\nContent-Length: 100\r\n\r\n{{".encode()
+            f"Origin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+            "Content-Length: 100\r\n\r\n{".encode()
         )
         stalled_hdr = socket.create_connection(("127.0.0.1", port), timeout=3)
         stalled_hdr.sendall(b"POST /api/redeem HTTP/1.1\r\nHost: 127.0.0.1")
@@ -287,6 +450,7 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
         dup.sendall(
             f"POST /api/redeem HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
             f"Origin: http://127.0.0.1:{port}\r\nOrigin: https://untrusted.invalid\r\n"
+            "Content-Type: application/json\r\n"
             f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
             + payload
         )
@@ -300,6 +464,7 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
                            {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
         resp = connection.getresponse()
         expect(resp.status, 200)
+        expect_cors(resp.headers, ORIGIN_VARY, f"http://127.0.0.1:{port}")
         expect(json.loads(resp.read())["result"], "accepted")
         connection.close()
         expect(call(s, "seal"), {"sealed": 1})
@@ -311,9 +476,10 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
         expect(set(snap3["members"]), {"40", "41"})
         connection.close()
         # Both stalled clients must time out promptly (408 for body, close for headers).
-        stalled_reply = stalled.recv(4096)
-        assert b" 408 " in stalled_reply.split(b"\r\n", 1)[0], stalled_reply
-        checks += 1
+        with http.client.HTTPResponse(stalled) as stalled_reply:
+            stalled_reply.begin()
+            expect(stalled_reply.status, 408)
+            expect_cors(stalled_reply.headers, ORIGIN_VARY, f"http://127.0.0.1:{port}")
         assert stalled_hdr.recv(4096) == b""
         checks += 1
         # An actual operational DB failure must not serve stale cache or masquerade as 400.
@@ -322,12 +488,16 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
             db.execute("DROP TABLE invitations")
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         connection.request("GET", "/api/history")
-        expect(connection.getresponse().status, 503)
+        resp = connection.getresponse()
+        expect(resp.status, 503)
+        expect_cors(resp.headers, ORIGIN_VARY)
         connection.close()
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         connection.request("POST", "/api/redeem", json.dumps({"code": code, "commitment": "42"}),
                            {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
-        expect(connection.getresponse().status, 503)
+        resp = connection.getresponse()
+        expect(resp.status, 503)
+        expect_cors(resp.headers, ORIGIN_VARY, f"http://127.0.0.1:{port}")
         connection.close()
     finally:
         if stalled is not None:
@@ -336,4 +506,5 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
             stalled_hdr.close()
         server.terminate()
         server.wait(timeout=5)
-print(f"PASS coordinator: {checks} assertions; precedence, concurrent retries, expiry, issuance recovery, process-death transactions and HTTP lost reply")
+    test_split_origin(base, port)
+print(f"PASS coordinator: {checks} assertions; precedence, concurrent retries, expiry, issuance recovery, process-death transactions, HTTP lost reply and split-origin CORS")

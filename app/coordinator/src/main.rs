@@ -3,7 +3,7 @@ use ark_bn254::Fr;
 use ark_ff::PrimeField;
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
-use http::{header, Method, Request, Response, StatusCode};
+use http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::{Body, Incoming},
@@ -543,7 +543,7 @@ fn cached_snapshot_bytes(path: &Path, cache: &SnapshotCache) -> Result<Vec<u8>> 
 struct ServerState {
     path: PathBuf,
     dist: PathBuf,
-    expected_origin: String,
+    expected_origin: HeaderValue,
     cache: SnapshotCache,
     io_timeout: Duration,
 }
@@ -556,11 +556,71 @@ fn http_response(status: StatusCode, body: Vec<u8>, content_type: &str) -> Respo
         .header(header::REFERRER_POLICY, "no-referrer")
         .header(
             header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )
         .body(Full::new(Bytes::from(body)))
         .unwrap()
 }
+fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<&HeaderValue> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn preflight(
+    headers: &HeaderMap,
+    allowed_method: Method,
+    origin_matches: bool,
+    expected_origin: &HeaderValue,
+) -> Response<Full<Bytes>> {
+    let allow_content_type = allowed_method == Method::POST;
+    let valid = origin_matches
+        && single_header(headers, header::ACCESS_CONTROL_REQUEST_METHOD)
+            .is_some_and(|value| value.as_bytes() == allowed_method.as_str().as_bytes())
+        && headers
+            .get_all(header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .iter()
+            .all(|value| {
+                allow_content_type
+                    && value
+                        .as_bytes()
+                        .split(|&b| b == b',')
+                        .all(|name| name.trim_ascii().eq_ignore_ascii_case(b"content-type"))
+            });
+    let mut response = http_response(
+        if valid {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::FORBIDDEN
+        },
+        Vec::new(),
+        "application/json",
+    );
+    let headers = response.headers_mut();
+    if valid {
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static(
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            ),
+        );
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, expected_origin.clone());
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            allowed_method.as_str().parse().unwrap(),
+        );
+        if allow_content_type {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Content-Type"),
+            );
+        }
+    } else {
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    response
+}
+
 async fn handle_request(
     request: Request<Incoming>,
     state: Arc<ServerState>,
@@ -568,6 +628,23 @@ async fn handle_request(
     let method = request.method().clone();
     let url = request.uri().path().to_owned();
     let api = url.starts_with("/api/");
+    let origin_matches = single_header(request.headers(), header::ORIGIN)
+        .is_some_and(|value| value.as_bytes() == state.expected_origin.as_bytes());
+    if method == Method::OPTIONS {
+        let allowed_method = match url.as_str() {
+            "/api/history" => Some(Method::GET),
+            "/api/redeem" | "/api/cancel" => Some(Method::POST),
+            _ => None,
+        };
+        if let Some(allowed_method) = allowed_method {
+            return Ok(preflight(
+                request.headers(),
+                allowed_method,
+                origin_matches,
+                &state.expected_origin,
+            ));
+        }
+    }
     let mut failure_status = StatusCode::SERVICE_UNAVAILABLE;
     let outcome: Result<(StatusCode, Vec<u8>, &'static str)> = async {
         if method == Method::GET && url == "/api/history" {
@@ -580,15 +657,18 @@ async fn handle_request(
         }
         if method == Method::POST && (url == "/api/redeem" || url == "/api/cancel") {
             failure_status = StatusCode::BAD_REQUEST;
-            let origins: Vec<&[u8]> = request
-                .headers()
-                .get_all(header::ORIGIN)
-                .iter()
-                .map(|v| v.as_bytes())
-                .collect();
+            ensure!(origin_matches, "origin rejected");
             ensure!(
-                origins.len() == 1 && origins[0] == state.expected_origin.as_bytes(),
-                "origin rejected"
+                single_header(request.headers(), header::CONTENT_TYPE).is_some_and(|value| {
+                    value
+                        .as_bytes()
+                        .split(|&b| b == b';')
+                        .next()
+                        .unwrap()
+                        .trim_ascii()
+                        .eq_ignore_ascii_case(b"application/json")
+                }),
+                "expected application/json"
             );
             if let Some(len) = request.body().size_hint().exact() {
                 ensure!(len <= 4096, "request too large");
@@ -648,6 +728,8 @@ async fn handle_request(
             "text/css"
         } else if relative.ends_with(".json") || relative.ends_with(".map") {
             "application/json"
+        } else if relative.ends_with(".webmanifest") {
+            "application/manifest+json"
         } else if relative.ends_with(".svg") {
             "image/svg+xml"
         } else if relative.ends_with(".wasm") {
@@ -675,10 +757,51 @@ async fn handle_request(
             "application/json",
         )
     });
-    Ok(http_response(status, body, content_type))
+    let mut response = http_response(status, body, content_type);
+    if api {
+        let headers = response.headers_mut();
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        if origin_matches {
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                state.expected_origin.clone(),
+            );
+        }
+    }
+    Ok(response)
 }
 fn serve(path: &Path, port: u16, dist: &Path) -> Result<()> {
     let address = format!("127.0.0.1:{port}");
+    let expected_origin = match std::env::var("INTRODUCER_CLIENT_ORIGIN") {
+        Ok(origin) if !origin.is_empty() => {
+            let error = "invalid INTRODUCER_CLIENT_ORIGIN: expected an http:// or https:// origin";
+            let raw_authority = origin
+                .strip_prefix("http://")
+                .or_else(|| origin.strip_prefix("https://"))
+                .context(error)?;
+            ensure!(
+                !raw_authority.contains(['/', '?', '#', '@'])
+                    && !raw_authority
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control()),
+                "{error}"
+            );
+            let uri: Uri = origin.parse().context(error)?;
+            let host = uri.host().filter(|host| !host.is_empty()).context(error)?;
+            let suffix = raw_authority.strip_prefix(host).context(error)?;
+            ensure!(
+                suffix.is_empty()
+                    || (uri.port().is_some()
+                        && suffix
+                            .strip_prefix(':')
+                            .is_some_and(|port| { port.bytes().all(|b| b.is_ascii_digit()) })),
+                "{error}"
+            );
+            origin
+        }
+        Ok(_) | Err(std::env::VarError::NotPresent) => format!("http://{address}"),
+        Err(error) => return Err(error).context("invalid INTRODUCER_CLIENT_ORIGIN"),
+    };
     let io_timeout = Duration::from_millis(
         std::env::var("INTRODUCER_HTTP_TIMEOUT_MS")
             .ok()
@@ -692,7 +815,9 @@ fn serve(path: &Path, port: u16, dist: &Path) -> Result<()> {
     let state = Arc::new(ServerState {
         path: path.to_path_buf(),
         dist: dist.to_path_buf(),
-        expected_origin: format!("http://{address}"),
+        expected_origin: expected_origin
+            .parse()
+            .context("invalid INTRODUCER_CLIENT_ORIGIN")?,
         cache: Mutex::new(None),
         io_timeout,
     });

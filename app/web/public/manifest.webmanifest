@@ -1,0 +1,8 @@
+{
+  "id": "/",
+  "name": "Introducer",
+  "short_name": "Introducer",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone"
+}

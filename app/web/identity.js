@@ -15,9 +15,17 @@ export function entropy(phrase) {
   return bytes;
 }
 export async function derive(phrase, deployment) {
+  const bytes = entropy(phrase);
+  try { return await deriveFromEntropy(bytes, deployment); }
+  finally { bytes.fill(0); }
+}
+export async function deriveFromEntropy(entropyBytes, deployment) {
+  if (!(entropyBytes instanceof Uint8Array) || entropyBytes.byteLength !== 16)
+    throw new TypeError("Expected 16 bytes of entropy");
+  if (!globalThis.crypto?.subtle) throw Error("Secure-context cryptography unavailable");
   if (!/^[\x20-\x7e]{1,128}$/.test(deployment)) throw Error("Invalid deployment");
   const encode = s => new TextEncoder().encode(s);
-  const material = await crypto.subtle.importKey("raw", entropy(phrase), "HKDF", false, ["deriveBits"]);
+  const material = await crypto.subtle.importKey("raw", entropyBytes, "HKDF", false, ["deriveBits"]);
   const salt = await crypto.subtle.digest("SHA-256", encode("introducer/hkdf/v1"));
   const key = new Uint8Array(await crypto.subtle.deriveBits({
     name: "HKDF", hash: "SHA-256", salt, info: encode(JSON.stringify([deployment, "membership", 1]))

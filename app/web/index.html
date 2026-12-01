@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>Introducer — local enrollment</title></head>
 <body>
 <main>
@@ -17,6 +18,12 @@
 <textarea id="phraseInput" rows="3" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea></label>
 <button id="confirm" disabled>Confirm / restore identity</button>
 <p id="commitment"></p>
+<p>Optional: save this identity on this device. Keep your twelve-word backup.</p>
+<button id="savePrf" disabled>Save with Passkey (PRF)</button>
+<button id="completePrf" hidden disabled>Tap again to complete PRF</button>
+<button id="saveLocal" disabled>Save with Local Wrap Key</button>
+<button id="unlockCustody" disabled>Unlock saved identity</button>
+<button id="clearCustody" disabled>Clear saved identity</button>
 </section>
 <section><h2>3. Admission and sealed inclusion</h2>
 <label>Invitation code <input id="code" autocomplete="off" spellcheck="false"></label>

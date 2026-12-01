@@ -1,9 +1,22 @@
 import "./style.css";
 import { trust, evaluate } from "./history.js";
-import { newPhrase, entropy, derive } from "./identity.js";
+import { newPhrase, entropy, deriveFromEntropy } from "./identity.js";
+import { storeEntropy, completePRFStore, PRFAssertionRequired, unlockEntropy, clearCustody } from "./custody.js";
 import { loadPin, savePin, bindTrust } from "./pins.js";
 const $ = id => document.getElementById(id);
+const API_ORIGIN = (import.meta.env.VITE_API_ORIGIN ?? "").replace(/\/$/, "");
+const api = (path, options) => fetch(API_ORIGIN + path, {
+  credentials: "omit", ...(API_ORIGIN && { mode: "cors", redirect: "error" }), ...options
+});
 let ctx = null, generated = null, own = null, busy = false;
+let confirmedEntropy = null, pendingCredentialId = null;
+function forgetConfirmed() {
+  confirmedEntropy?.fill(0); confirmedEntropy = null; pendingCredentialId = null;
+}
+function forgetGenerated() {
+  generated?.fill(0); generated = null;
+  $("phrase").textContent = ""; $("phrase").hidden = true; $("hide").hidden = true;
+}
 const status = text => { $("status").textContent = text; };
 function controls() {
   $("generate").disabled = busy || !ctx;
@@ -11,6 +24,10 @@ function controls() {
   $("confirm").disabled = busy || !ctx || !$("phrase").hidden;
   for (const id of ["redeem", "verify"]) $(id).disabled = busy || !own || !ctx;
   $("cancel").disabled = busy || !ctx;
+  $("unlockCustody").disabled = $("clearCustody").disabled = busy || !ctx;
+  $("saveLocal").disabled = $("savePrf").disabled = busy || !ctx || !own || !confirmedEntropy;
+  $("completePrf").hidden = !pendingCredentialId;
+  $("completePrf").disabled = $("savePrf").disabled || !pendingCredentialId;
 }
 function action(id, fn) {
   $(id).onclick = async () => {
@@ -21,7 +38,7 @@ function action(id, fn) {
   };
 }
 async function snapshot() {
-  const response = await fetch("/api/history", { cache: "no-store", credentials: "omit" });
+  const response = await api("/api/history", { cache: "no-store" });
   if (!response.ok) throw Error("History unavailable");
   const text = await response.text();
   if (text.length > 12 * 1024 * 1024) throw Error("History response too large");
@@ -75,8 +92,8 @@ async function verifyMembership() {
   throw Error("Pin changed repeatedly; retry verification");
 }
 action("trust", async () => {
-  own = null; generated = null; $("phrase").textContent = ""; $("phrase").hidden = true;
-  $("hide").hidden = true; $("phraseInput").value = ""; $("commitment").textContent = ""; ctx = null;
+  forgetConfirmed(); forgetGenerated(); own = null;
+  $("phraseInput").value = ""; $("commitment").textContent = ""; ctx = null;
   const bundle = await snapshot(), candidate = trust(bundle.manifest, $("fingerprint").value.trim());
   let stored;
   try { stored = await loadPin(candidate.d); }
@@ -94,7 +111,8 @@ action("trust", async () => {
   status(`Manifest authenticated${binding === "not-persisted" ? " (trust not persisted)" : ""}. Generate a phrase or restore an existing one.`);
 });
 action("generate", async () => {
-  const phrase = newPhrase(); generated = Array.from(entropy(phrase)); own = null;
+  forgetConfirmed(); forgetGenerated();
+  const phrase = newPhrase(); generated = entropy(phrase); own = null;
   $("phrase").textContent = phrase; $("phrase").hidden = false; $("hide").hidden = false;
   $("phraseInput").value = ""; $("commitment").textContent = "";
   status("Save all twelve words, then hide them and re-enter.");
@@ -105,19 +123,53 @@ action("hide", async () => {
 });
 action("confirm", async () => {
   if (!$("phrase").hidden) throw Error("Hide the displayed phrase first");
-  const phrase = $("phraseInput").value, entered = Array.from(entropy(phrase));
-  if (generated && JSON.stringify(generated) !== JSON.stringify(entered)) throw Error("Phrase does not match generated identity");
-  own = await derive(phrase, ctx.d);
-  generated = null; $("phraseInput").value = ""; $("commitment").textContent = `Commitment: ${own}`;
+  const entered = entropy($("phraseInput").value);
+  try {
+    if (generated && !generated.every((v, i) => v === entered[i])) throw Error("Phrase does not match generated identity");
+    own = await deriveFromEntropy(entered, ctx.d);
+    forgetConfirmed(); confirmedEntropy = entered;
+  } finally { if (confirmedEntropy !== entered) entered.fill(0); }
+  forgetGenerated(); $("phraseInput").value = ""; $("commitment").textContent = `Commitment: ${own}`;
   status("Identity ready. Redeem a code, or verify an existing sealed membership.");
+});
+function saved() {
+  forgetConfirmed();
+  status("Identity saved on this device.");
+}
+action("savePrf", async () => {
+  pendingCredentialId = null;
+  try { await storeEntropy(ctx.d, confirmedEntropy, "prf"); }
+  catch (error) {
+    if (!(error instanceof PRFAssertionRequired)) throw error;
+    pendingCredentialId = error.credentialId;
+    status(error.message); return;
+  }
+  saved();
+});
+action("completePrf", async () => {
+  await completePRFStore(ctx.d, confirmedEntropy, pendingCredentialId); saved();
+});
+action("saveLocal", async () => {
+  await storeEntropy(ctx.d, confirmedEntropy, "local"); saved();
+});
+action("unlockCustody", async () => {
+  const bytes = await unlockEntropy(ctx.d);
+  try { own = await deriveFromEntropy(bytes, ctx.d); }
+  finally { bytes.fill(0); }
+  forgetGenerated(); forgetConfirmed(); $("phraseInput").value = "";
+  $("commitment").textContent = `Commitment: ${own}`;
+  status("Identity unlocked. Redeem a code, or verify an existing sealed membership.");
+});
+action("clearCustody", async () => {
+  await clearCustody(ctx.d); forgetConfirmed(); status("Saved identity cleared.");
 });
 action("redeem", async () => {
   const code = $("code").value.trim();
   if (!/^[0-9a-f]{32}$/.test(code)) throw Error("Invalid invitation encoding");
   let response;
   try {
-    response = await fetch("/api/redeem", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, commitment: own }), credentials: "omit" });
+    response = await api("/api/redeem", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, commitment: own }) });
   } catch { throw Error("Redemption outcome uncertain; retry the same code and identity"); }
   if (!response.ok) throw Error(response.status >= 500
     ? "Redemption outcome uncertain; retry the same code and identity" : "Malformed redemption request rejected");
@@ -130,8 +182,8 @@ action("redeem", async () => {
   status(`Redemption: ${result.result}. This reply does not confirm sealed inclusion.`);
 });
 action("cancel", async () => {
-  const response = await fetch("/api/cancel", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code: $("code").value.trim() }), credentials: "omit" });
+  const response = await api("/api/cancel", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: $("code").value.trim() }) });
   if (!response.ok) throw Error("Cancellation request failed");
   status("Cancellation request processed; no invitation status disclosed.");
 });
