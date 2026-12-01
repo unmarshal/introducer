@@ -124,4 +124,4 @@ nix develop --command tlc -workers 1 -metadir "$(mktemp -d)" spikes/renewal-dire
 
 ## License
 
-Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-or-later`) so that modified hosted deployments remain open source.
+Licensed under the [Apache License 2.0](LICENSE) (`Apache-2.0`).
