@@ -119,3 +119,9 @@ nix develop --command tlc -workers 1 -metadir "$(mktemp -d)" spikes/renewal-dire
 ```
 
 *(Note: `./run.sh` enters the Nix shell automatically if TLC is unavailable. Historical pre-event prototypes are preserved at tag `pre-event-archive` (`34fc879`).)*
+
+---
+
+## License
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-or-later`) so that modified hosted deployments remain open source.
