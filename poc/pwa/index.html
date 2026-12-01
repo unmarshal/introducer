@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f1f4ee">
+  <meta name="referrer" content="no-referrer">
+  <title>Member · Introducer</title>
+  <link rel="stylesheet" href="./style.css">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon-192.png">
+  <script type="module" src="./member.js"></script>
+</head>
+<body>
+  <header class="site-header"><div class="shell masthead">
+    <span class="brand"><span class="mark" aria-hidden="true"></span>Introducer</span>
+    <span class="site-role">Member</span>
+  </div></header>
+  <main class="shell">
+    <div class="hero">
+      <div><h1 id="community">Community membership</h1><p>Your recovery phrase unlocks membership on this device.</p></div>
+      <span id="badge" class="badge" role="status">Locked</span>
+    </div>
+    <p id="message" class="notice" role="status" hidden></p>
+    <div class="layout">
+      <section class="card" id="access">
+        <h2>Unlock membership</h2>
+        <form id="restore">
+          <label for="phrase">12-word recovery phrase</label>
+          <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
+          <div class="actions"><button type="submit" disabled>Restore phrase</button><button type="button" id="generate" class="secondary" disabled>Generate a phrase</button></div>
+        </form>
+        <div id="backup" hidden>
+          <p>Write down these 12 words, then hide them and re-enter the phrase.</p>
+          <ol id="words" class="words"></ol>
+          <button id="confirm" type="button">Hide words and confirm</button>
+        </div>
+        <form id="unlock" class="divider" hidden>
+          <label for="unlock-passphrase">Device passphrase</label>
+          <input type="password" id="unlock-passphrase" required autocomplete="current-password">
+          <div class="actions"><button type="submit" class="secondary">Unlock saved membership</button></div>
+        </form>
+      </section>
+      <section class="card" id="identity" hidden>
+        <div class="section-heading"><h2>Directory identity</h2><button id="lock" type="button" class="secondary compact">Lock</button></div>
+        <label for="auth-key">Onboarding public key</label>
+        <div class="input-action"><input id="auth-key" class="mono" readonly><button id="copy" type="button" class="secondary">Copy</button></div>
+        <p class="hint">Share this public key with a registrar to join.</p>
+        <div class="field-row"><span>Directory pseudonym</span><code id="pseudonym">Awaiting registration</code></div>
+        <form id="save" class="divider">
+          <label for="save-passphrase">Save on this device <span class="muted">(optional)</span></label>
+          <input id="save-passphrase" type="password" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
+          <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
+        </form>
+      </section>
+      <section class="card">
+        <div class="section-heading"><h2>Epoch history</h2><span id="active-epoch" class="muted"></span></div>
+        <p id="history-empty" class="hint">Unlock to verify signed checkpoints and check your inclusion.</p>
+        <ul id="history" class="history"></ul>
+        <div class="actions"><button type="button" id="renew" disabled>Enroll or renew</button></div>
+        <p id="pin-note" class="hint" hidden></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

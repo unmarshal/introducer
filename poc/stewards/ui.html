@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f1f4ee">
+  <title>Stewards · Introducer</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/stewards.js"></script>
+</head>
+<body>
+  <header class="site-header"><div class="shell masthead">
+    <span class="brand"><span class="mark" aria-hidden="true"></span>Introducer</span>
+    <span class="site-role">Stewards</span>
+  </div></header>
+  <main class="shell">
+    <div class="hero">
+      <div><h1>Steward console</h1><p>Manage onboarding, epoch changes and standing.</p></div>
+      <span class="badge" id="epoch-badge" role="status">Loading epoch</span>
+    </div>
+    <p id="message" class="notice" role="status" hidden></p>
+    <div class="layout">
+      <section class="card">
+        <h2>Setup &amp; epoch controls</h2>
+        <div class="field-row"><span>Deployment</span><code id="deployment">—</code></div>
+        <details><summary>Steward public key</summary><code id="public-key" class="wrap">—</code></details>
+        <div class="actions">
+          <button type="button" id="open" disabled>Open Next Epoch &amp; Sync Key to Coordinator</button>
+          <button type="button" id="seal" class="secondary" disabled>Trigger Coordinator Seal</button>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Onboarding registrar</h2>
+        <form id="onboard">
+          <label for="person">Person reference</label><input id="person" maxlength="256" required placeholder="e.g. Alice" autocomplete="off">
+          <label for="auth-key">Member public key</label><input id="auth-key" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste the member’s 64-character key">
+          <div class="actions"><button type="submit" disabled>Encrypt and register</button></div>
+        </form>
+      </section>
+      <section class="card wide">
+        <div class="section-heading"><h2>Standing Directory</h2><button type="button" id="refresh" class="secondary compact">Refresh</button></div>
+        <div class="table-scroll"><table>
+          <thead><tr><th scope="col">Pseudonym</th><th scope="col">Public key</th><th scope="col">Standing</th><th scope="col">Issued epochs</th></tr></thead>
+          <tbody id="members"><tr><td colspan="4" class="muted">Loading directory…</td></tr></tbody>
+        </table></div>
+      </section>
+      <section class="card wide">
+        <div class="section-heading"><h2>Steward quorum</h2><span class="badge" id="quorum-count">0 of 3 selected</span></div>
+        <p class="hint">Choose any three demo shares to open an escrow record in this browser.</p>
+        <fieldset id="shares" class="shares"><legend class="sr-only">Demo steward shares</legend></fieldset>
+        <div class="actions">
+          <button type="button" id="decrypt" disabled>Decrypt escrow records</button>
+          <button type="button" id="clear" class="secondary" disabled>Clear decrypted records</button>
+        </div>
+        <ul id="revealed" class="history" aria-live="polite"></ul>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

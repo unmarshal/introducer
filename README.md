@@ -55,6 +55,7 @@ flowchart LR
 | **Quarterly Epochs & Rolling Onboarding** (epoch-derived `C_e`, rolling `Append` seals, grace window) | **Spiked & TLC-Verified** (545,903 distinct states) | [spikes/epochs/](spikes/epochs/README.md) |
 | **Bad-Actor Removal Ladder** (Case A/B analysis, LeanIMT `Zero(C)`, 3-of-5 Baby Jubjub ElGamal/DLEQ sizing) | **Spiked & Crypto-Verified** | [spikes/revocation/](spikes/revocation/README.md) |
 | **Zero-Tap Renewal Directory** (generated pseudonyms + RFC 9474 blind-signed renewal tokens) | **Spiked, TLC- & Crypto-Verified** (76,608 distinct states) | [spikes/renewal-directory/](spikes/renewal-directory/README.md) |
+| **3-Service End-to-End PoC** (static `community.json` PWA + Blind Coordinator + Steward App & Standing Directory with 3-of-5 quorum revocation) | **Built, E2E- & TLC-Verified** (52,121 distinct states) | [poc/](poc/README.md), [poc/ThreeServicePoc.tla](poc/ThreeServicePoc.tla) |
 | **Board, Responses, Introductions, Payment & Relay** | **Proposed** (not yet adopted into `app/`) | [specs/DESIGN.md](specs/DESIGN.md) |
 
 > **Note:** [specs/EVENT.md](specs/EVENT.md) is the sole normative specification for the late-December event milestone. Everything under `spikes/` and [specs/DESIGN.md](specs/DESIGN.md) / [specs/CLIENT_AND_EPOCHS.md](specs/CLIENT_AND_EPOCHS.md) is exploratory until explicitly promoted.
@@ -109,13 +110,21 @@ just interop     # JS/Python/Rust identity, LeanIMT & history vectors (13/13 mut
 just app-check   # 240 coordinator assertions, 14/14 Playwright tests, demo smoke test
 ```
 
-### Run spike verifications
+### Run the 3-service local PoC
+
+```sh
+bash poc/demo.sh        # Launches Member PWA (:5173), Coordinator (:8787), Steward App (:8790)
+node poc/check.mjs      # End-to-end automated crypto, CORS, WAL-privacy, quorum & epoch tests
+```
+
+### Run spike & PoC formal verifications
 
 ```sh
 node spikes/revocation/check.mjs
 node spikes/renewal-directory/check.mjs
 nix develop --command tlc -workers 1 -metadir "$(mktemp -d)" spikes/epochs/EpochMembership.tla
 nix develop --command tlc -workers 1 -metadir "$(mktemp -d)" spikes/renewal-directory/RenewalDirectory.tla
+nix develop --command tlc -workers 1 -metadir "$(mktemp -d)" poc/ThreeServicePoc.tla
 ```
 
 *(Note: `./run.sh` enters the Nix shell automatically if TLC is unavailable. Historical pre-event prototypes are preserved at tag `pre-event-archive` (`34fc879`).)*
