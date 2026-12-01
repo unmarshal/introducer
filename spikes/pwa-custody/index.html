@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Introducer — PWA Custody Spike</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #111; }
+    h1 { margin-bottom: 0.25rem; }
+    .note { color: #555; font-size: 0.9rem; margin-top: 0; }
+    section { border: 1px solid #ddd; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+    label { display: block; margin: 0.5rem 0; font-weight: 600; }
+    input { width: 100%; box-sizing: border-box; padding: 0.45rem; font-family: ui-monospace, monospace; }
+    button { margin: 0.35rem 0.35rem 0.35rem 0; padding: 0.5rem 0.85rem; cursor: pointer; }
+    pre { background: #f6f6f6; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+    #status { font-weight: 600; padding: 0.75rem; background: #eef4ff; border-radius: 6px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Introducer — Custody Spike</h1>
+  <p class="note">Interactive test page for <code>spikes/pwa-custody/custody.js</code>, <code>manifest.webmanifest</code>, and <code>sw.js</code>. Use <strong>http://localhost</strong> (not 127.0.0.1) so WebAuthn works.</p>
+
+  <p id="status" role="status">Initializing…</p>
+
+  <section>
+    <h2>1. Environment &amp; PWA</h2>
+    <pre id="env">Checking…</pre>
+    <button id="persistBtn">Request persistent storage</button>
+    <button id="inspectBtn">Inspect IndexedDB record</button>
+  </section>
+
+  <section>
+    <h2>2. Generate &amp; Store 16-Byte Entropy</h2>
+    <label>Deployment ID
+      <input id="deployment" value="introducer-custody-spike" autocomplete="off" spellcheck="false">
+    </label>
+    <button id="genBtn">Generate 16 random bytes</button>
+    <pre id="generated">None generated yet.</pre>
+    <div>
+      <button id="storePrfBtn" disabled>Store with Passkey (PRF)</button>
+      <button id="finishPrfBtn" class="hidden">Tap again to complete PRF</button>
+      <button id="storeLocalBtn" disabled>Store with Local Wrap Key (fallback)</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>3. Unlock &amp; Clear</h2>
+    <button id="unlockBtn">Unlock stored entropy</button>
+    <button id="clearBtn">Clear custody record</button>
+    <pre id="unlocked">Locked.</pre>
+  </section>
+
+  <section>
+    <h2>IndexedDB Inspection</h2>
+    <pre id="idb">(click "Inspect IndexedDB record")</pre>
+  </section>
+
+  <script type="module">
+    import {
+      detectPRFSupport,
+      PRFAssertionRequired,
+      storeEntropy,
+      completePRFStore,
+      unlockEntropy,
+      clearCustody,
+    } from "./custody.js";
+
+    const $ = id => document.getElementById(id);
+    const toHex = b => Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
+    const setStatus = msg => { $("status").textContent = msg; };
+
+    let currentEntropy = null;
+    let pendingCredId = null;
+
+    async function refreshEnv() {
+      const prf = await detectPRFSupport();
+      const persisted = await navigator.storage?.persisted?.().catch(() => "error");
+      let swState = "unsupported";
+      if ("serviceWorker" in navigator) {
+        try {
+          const reg = await navigator.serviceWorker.register("/sw.js");
+          swState = reg.active ? "active" : reg.installing ? "installing" : "registered";
+        } catch (e) { swState = `error: ${e.message}`; }
+      }
+      $("env").textContent = JSON.stringify({
+        origin: location.origin,
+        isSecureContext: globalThis.isSecureContext,
+        standalone: matchMedia("(display-mode: standalone)").matches || !!navigator.standalone,
+        prfHint: prf,
+        storagePersisted: persisted ?? "unavailable",
+        serviceWorker: swState,
+      }, null, 2);
+    }
+
+    async function inspectIDB() {
+      const d = $("deployment").value.trim();
+      try {
+        const db = await new Promise((resolve, reject) => {
+          const req = indexedDB.open("introducer-custody-v1", 1);
+          req.onupgradeneeded = () => req.result.createObjectStore("records");
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+        const rec = await new Promise((resolve, reject) => {
+          const tx = db.transaction("records", "readonly");
+          const c = tx.objectStore("records").openCursor(IDBKeyRange.only(d));
+          let out = null;
+          c.onsuccess = () => {
+            if (c.result) {
+              const v = c.result.value;
+              out = {
+                present: true,
+                version: v?.version,
+                mode: v?.mode,
+                ivBytes: v?.iv?.byteLength,
+                ciphertextBytes: v?.ciphertext?.byteLength,
+                ciphertextHex: v?.ciphertext ? toHex(v.ciphertext) : null,
+                credentialIdBytes: v?.id?.byteLength ?? null,
+                hasNonExtractableCryptoKey: v?.key instanceof CryptoKey ? !v.key.extractable : false,
+              };
+            }
+          };
+          tx.oncomplete = () => { db.close(); resolve(out); };
+          tx.onabort = () => { db.close(); reject(tx.error); };
+        });
+        $("idb").textContent = rec ? JSON.stringify(rec, null, 2) : "No record stored for this deployment.";
+      } catch (e) {
+        $("idb").textContent = `Error: ${e.message}`;
+      }
+    }
+
+    $("persistBtn").onclick = async () => {
+      const granted = await navigator.storage?.persist?.().catch(() => false);
+      setStatus(`Persistent storage request: ${granted}`);
+      await refreshEnv();
+    };
+
+    $("inspectBtn").onclick = inspectIDB;
+
+    $("genBtn").onclick = () => {
+      currentEntropy = crypto.getRandomValues(new Uint8Array(16));
+      pendingCredId = null;
+      $("finishPrfBtn").classList.add("hidden");
+      $("generated").textContent = `Entropy (16 bytes): ${toHex(currentEntropy)}`;
+      $("storePrfBtn").disabled = false;
+      $("storeLocalBtn").disabled = false;
+      setStatus("Generated 16-byte entropy. Choose Passkey (PRF) or Local Wrap Key.");
+    };
+
+    $("storePrfBtn").onclick = async () => {
+      const d = $("deployment").value.trim();
+      try {
+        await storeEntropy(d, currentEntropy, "prf");
+        currentEntropy.fill(0); currentEntropy = null;
+        $("storePrfBtn").disabled = true; $("storeLocalBtn").disabled = true;
+        setStatus("Stored entropy with Passkey (PRF) in a single tap! In-memory buffer wiped.");
+        await inspectIDB();
+      } catch (e) {
+        if (e instanceof PRFAssertionRequired) {
+          pendingCredId = e.credentialId;
+          $("finishPrfBtn").classList.remove("hidden");
+          setStatus("Passkey created, but authenticator omitted PRF on create(). Click 'Tap again to complete PRF'.");
+        } else {
+          setStatus(`PRF store failed (${e.name}): ${e.message}`);
+        }
+      }
+    };
+
+    $("finishPrfBtn").onclick = async () => {
+      const d = $("deployment").value.trim();
+      try {
+        await completePRFStore(d, currentEntropy, pendingCredId);
+        currentEntropy.fill(0); currentEntropy = null; pendingCredId = null;
+        $("finishPrfBtn").classList.add("hidden");
+        $("storePrfBtn").disabled = true; $("storeLocalBtn").disabled = true;
+        setStatus("Completed two-tap Passkey (PRF) store! In-memory buffer wiped.");
+        await inspectIDB();
+      } catch (e) {
+        setStatus(`Second-tap PRF failed (${e.name}): ${e.message}`);
+      }
+    };
+
+    $("storeLocalBtn").onclick = async () => {
+      const d = $("deployment").value.trim();
+      try {
+        await storeEntropy(d, currentEntropy, "local");
+        currentEntropy.fill(0); currentEntropy = null;
+        $("storePrfBtn").disabled = true; $("storeLocalBtn").disabled = true;
+        setStatus("Stored entropy with non-extractable Local Wrap Key in IndexedDB.");
+        await inspectIDB();
+      } catch (e) {
+        setStatus(`Local store failed (${e.name}): ${e.message}`);
+      }
+    };
+
+    $("unlockBtn").onclick = async () => {
+      const d = $("deployment").value.trim();
+      try {
+        const bytes = await unlockEntropy(d);
+        const hex = toHex(bytes);
+        bytes.fill(0);
+        $("unlocked").textContent = `Recovered entropy (16 bytes): ${hex}`;
+        setStatus("Unlocked successfully! Compare the recovered hex against what you generated.");
+      } catch (e) {
+        $("unlocked").textContent = "Locked.";
+        setStatus(`Unlock failed (${e.name}): ${e.message}`);
+      }
+    };
+
+    $("clearBtn").onclick = async () => {
+      const d = $("deployment").value.trim();
+      try {
+        await clearCustody(d);
+        $("unlocked").textContent = "Locked.";
+        setStatus("Cleared IndexedDB custody record (note: any passkey remains in your password manager).");
+        await inspectIDB();
+      } catch (e) {
+        setStatus(`Clear failed (${e.name}): ${e.message}`);
+      }
+    };
+
+    await refreshEnv();
+    await inspectIDB();
+    setStatus("Ready.");
+  </script>
+</body>
+</html>
