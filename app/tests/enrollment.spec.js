@@ -319,6 +319,8 @@ test("browser/reference differential covers display, retries, caches and unsigne
     checkpoint: JSON.stringify(vectors.snapshots[name].checkpoint) });
   const cp = name => snapshot(name).checkpoint;
   const display = { id: vectors.checkpointId, checkpoint: cp("two") };
+  const displayFork = { id: await page.evaluate(s => window.testApi.digest(s), JSON.stringify(vectors.snapshots.fork.checkpoint[0])),
+    checkpoint: cp("fork") };
   const cases = [
     { bundle: snapshot("two"), pin: cp("two") },
     { bundle: { ...snapshot("two"), checkpoint: JSON.stringify(vectors.alternateCheckpoint) }, pin: cp("two") },
@@ -326,6 +328,8 @@ test("browser/reference differential covers display, retries, caches and unsigne
     { bundle: snapshot("recovery"), display, own: "4" },
     { bundle: snapshot("one"), display },
     { bundle: snapshot("longerFork"), display },
+    { bundle: snapshot("fork"), pin: cp("recovery"), display },
+    { bundle: snapshot("one"), pin: cp("two"), display: displayFork },
     { bundle: snapshot("two"), display: { ...display, id: "0".repeat(64) } },
     { bundle: { ...snapshot("two"), members: ["2", "1", "3"] } },
     { bundle: { ...snapshot("two"), checkpoint: cp("one") } },

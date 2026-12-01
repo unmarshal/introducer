@@ -96,14 +96,19 @@ export function evaluate(c, bundle, pin = null, display = null, own = null) {
     check(canonical(candidate.state) === canonical(history.states.at(-1)));
     if (bundle.members !== undefined) check(canonical(bundle.members) === canonical(history.leaves));
     let status = "advanced";
-    for (const prior of [previous, anchor]) {
-      if (!prior) continue;
-      if (candidate.length < prior.length) return { status: "stale" };
-      if (canonical(prior.state) !== canonical(history.states[prior.length])) {
-        return { status: "fork", evidence: { prior: prior === previous ? pin : display.checkpoint,
-          candidate: bundle.checkpoint, history: bundle.history } };
+    for (const [prior, raw] of [[previous, pin], [anchor, display?.checkpoint]]) {
+      if (prior && candidate.length >= prior.length &&
+          canonical(prior.state) !== canonical(history.states[prior.length])) {
+        return { status: "fork", evidence: { prior: raw, candidate: bundle.checkpoint,
+          history: bundle.history } };
       }
     }
+    if (previous && anchor && previous.length === anchor.length &&
+        canonical(previous.payload) !== canonical(anchor.payload)) {
+      return { status: "fork", evidence: { prior: pin, candidate: display.checkpoint } };
+    }
+    if ((previous && candidate.length < previous.length) ||
+        (anchor && candidate.length < anchor.length)) return { status: "stale" };
     if (previous?.length === candidate.length) {
       check(canonical(previous.payload) === canonical(candidate.payload)); status = "same";
     }

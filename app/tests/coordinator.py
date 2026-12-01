@@ -182,6 +182,34 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
     expect(call(s, "redeem", batch[1], "30")["result"], "already-enrolled")
     expect(call(s, "mint", "expiry", 2)["codes"], batch)
     rejected(s, "mint", "after-expiry", 1)
+    # Monotonic expiry latch survives a backward clock step (simulated by moving
+    # stored expiry forward while state.expired stays latched).
+    future = int(time.time()) + 3600
+    with sqlite3.connect(s / "coordinator.sqlite") as db:
+        expect(db.execute("SELECT expired FROM state WHERE id=1").fetchone()[0], 1)
+        cfg = json.loads(db.execute("SELECT value FROM config WHERE id=1").fetchone()[0])
+        cfg["expiry"] = future
+        db.execute("UPDATE config SET value=? WHERE id=1", (json.dumps(cfg),))
+        db.execute("UPDATE invitations SET expiry=?", (future,))
+    expect(call(s, "redeem", batch[1], "31")["result"], "invalid")
+    expect(call(s, "redeem", batch[0], "31")["result"], "used")
+    rejected(s, "mint", "after-clock-step", 1)
+    expect(call(s, "mint", "expiry", 2)["codes"], batch)
+    # Empty post-expiry seal also latches expiry durably.
+    empty_exp = base / "empty-expiry-seal"
+    end_empty = int(time.time()) + 1
+    call(empty_exp, "init", end_empty)
+    empty_codes = call(empty_exp, "mint", "empty-exp", 1)["codes"]
+    time.sleep(max(0, end_empty - time.time() + 0.05))
+    expect(call(empty_exp, "seal"), {"sealed": 0})
+    with sqlite3.connect(empty_exp / "coordinator.sqlite") as db:
+        expect(db.execute("SELECT expired FROM state WHERE id=1").fetchone()[0], 1)
+        cfg = json.loads(db.execute("SELECT value FROM config WHERE id=1").fetchone()[0])
+        cfg["expiry"] = future
+        db.execute("UPDATE config SET value=? WHERE id=1", (json.dumps(cfg),))
+        db.execute("UPDATE invitations SET expiry=?", (future,))
+    expect(call(empty_exp, "redeem", empty_codes[0], "32")["result"], "invalid")
+    rejected(empty_exp, "mint", "after-empty-seal", 1)
     # A prepared operator file can survive a crash but is not issuance evidence.
     orphan = base / "expired-preparation"
     end = int(time.time()) + 2
@@ -192,6 +220,8 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
     time.sleep(max(0, end - time.time() + 0.05))
     rejected(orphan, "mint", "orphan", 1)
     expect(counts(orphan), (0, 0, 0, 0))
+    with sqlite3.connect(orphan / "coordinator.sqlite") as db:
+        expect(db.execute("SELECT expired FROM state WHERE id=1").fetchone()[0], 1)
     # Commit followed by process death before an HTTP reply.
     s = base / "http-loss"
     call(s, "init")
@@ -219,11 +249,74 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
     expect(call(s, "redeem", code, "40")["result"], "accepted")
     call(s, "seal")
     expect(call(s, "redeem", code, "40")["result"], "already-enrolled")
-    # An actual operational DB failure must not masquerade as malformed input.
+    # Concurrent HTTP handling: stalled client must not block other requests;
+    # duplicate Origin headers must be rejected; snapshot cache refreshes on seal
+    # and does not mask operational DB failure.
+    extra_code = call(s, "mint", "http-extra", 1)["codes"][0]
     env.pop("INTRODUCER_FAILPOINT")
+    env["INTRODUCER_HTTP_TIMEOUT_MS"] = "400"
     server = subprocess.Popen([str(BIN), "serve", str(port)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    stalled = None
+    stalled_hdr = None
     try:
         assert "Local demo:" in server.stdout.readline()
+        # Warm snapshot cache and confirm identical repeat read.
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("GET", "/api/history")
+        r1 = connection.getresponse()
+        expect(r1.status, 200)
+        snap1 = json.loads(r1.read())
+        connection.close()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("GET", "/api/history")
+        r2 = connection.getresponse()
+        expect(r2.status, 200)
+        expect(json.loads(r2.read()), snap1)
+        connection.close()
+        # Hold stalled mid-body and partial-header sockets open while servicing concurrent requests.
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=3)
+        stalled.sendall(
+            f"POST /api/redeem HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Origin: http://127.0.0.1:{port}\r\nContent-Length: 100\r\n\r\n{{".encode()
+        )
+        stalled_hdr = socket.create_connection(("127.0.0.1", port), timeout=3)
+        stalled_hdr.sendall(b"POST /api/redeem HTTP/1.1\r\nHost: 127.0.0.1")
+        # Duplicate Origin headers (valid first, untrusted second) must fail closed.
+        dup = socket.create_connection(("127.0.0.1", port), timeout=5)
+        payload = json.dumps({"code": extra_code, "commitment": "41"}).encode()
+        dup.sendall(
+            f"POST /api/redeem HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Origin: http://127.0.0.1:{port}\r\nOrigin: https://untrusted.invalid\r\n"
+            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+            + payload
+        )
+        dup_status = dup.recv(4096).split(b"\r\n", 1)[0]
+        dup.close()
+        assert b" 400 " in dup_status, dup_status
+        checks += 1
+        # Valid concurrent redeem + external seal still work while stalled clients sit idle.
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("POST", "/api/redeem", json.dumps({"code": extra_code, "commitment": "41"}),
+                           {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
+        resp = connection.getresponse()
+        expect(resp.status, 200)
+        expect(json.loads(resp.read())["result"], "accepted")
+        connection.close()
+        expect(call(s, "seal"), {"sealed": 1})
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("GET", "/api/history")
+        r3 = connection.getresponse()
+        expect(r3.status, 200)
+        snap3 = json.loads(r3.read())
+        expect(set(snap3["members"]), {"40", "41"})
+        connection.close()
+        # Both stalled clients must time out promptly (408 for body, close for headers).
+        stalled_reply = stalled.recv(4096)
+        assert b" 408 " in stalled_reply.split(b"\r\n", 1)[0], stalled_reply
+        checks += 1
+        assert stalled_hdr.recv(4096) == b""
+        checks += 1
+        # An actual operational DB failure must not serve stale cache or masquerade as 400.
         with sqlite3.connect(s / "coordinator.sqlite") as db:
             db.execute("DROP TABLE config")
             db.execute("DROP TABLE invitations")
@@ -232,10 +325,15 @@ with tempfile.TemporaryDirectory(prefix="coordinator-", dir=BASE) as temp:
         expect(connection.getresponse().status, 503)
         connection.close()
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        connection.request("POST", "/api/redeem", json.dumps({"code": code, "commitment": "41"}),
+        connection.request("POST", "/api/redeem", json.dumps({"code": code, "commitment": "42"}),
                            {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"})
         expect(connection.getresponse().status, 503)
+        connection.close()
     finally:
+        if stalled is not None:
+            stalled.close()
+        if stalled_hdr is not None:
+            stalled_hdr.close()
         server.terminate()
         server.wait(timeout=5)
 print(f"PASS coordinator: {checks} assertions; precedence, concurrent retries, expiry, issuance recovery, process-death transactions and HTTP lost reply")

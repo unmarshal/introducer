@@ -1,20 +1,32 @@
 use anyhow::{bail, ensure, Context, Result};
 use ark_bn254::Fr;
 use ark_ff::PrimeField;
+use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
+use http::{header, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    body::{Body, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use light_poseidon::{Poseidon, PoseidonHasher};
 use rand::{rngs::OsRng, seq::SliceRandom, RngCore};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    convert::Infallible,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::{net::TcpListener, sync::Semaphore, task, time};
 
 const PROFILE: &str = "introducer-identity-tree-v1";
 const FIELD: &str = "21888242871839275222246405745257275088548364400416034343698204186575808495617";
@@ -28,11 +40,29 @@ fn bytes(v: &Value) -> Vec<u8> {
 fn hash(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
-fn now() -> i64 {
-    SystemTime::now()
+fn now() -> Result<i64> {
+    let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
+        .context("system clock before UNIX epoch")?
+        .as_secs();
+    i64::try_from(secs).context("system clock overflow")
+}
+fn expired(tx: &Connection, expiry: i64, current: i64) -> Result<bool> {
+    let latched: bool = tx
+        .query_row("SELECT expired FROM state WHERE id=1", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()?
+        .unwrap_or(0)
+        != 0;
+    if latched {
+        return Ok(true);
+    }
+    if current >= expiry {
+        tx.execute("INSERT OR REPLACE INTO state(id,expired) VALUES(1,1)", [])?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 fn failpoint(name: &str) {
     if std::env::var("INTRODUCER_FAILPOINT").as_deref() == Ok(name) {
@@ -118,6 +148,7 @@ fn init(path: &Path, expiry: i64) -> Result<Value> {
     let mut db = connect(path)?;
     db.execute_batch("
       CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY CHECK(id=1), expired INTEGER NOT NULL CHECK(expired IN (0,1)));
       CREATE TABLE IF NOT EXISTS invitations(digest TEXT PRIMARY KEY, expiry INTEGER NOT NULL, status TEXT NOT NULL CHECK(status IN ('live','spent','cancelled')));
       CREATE TABLE IF NOT EXISTS pending(commitment TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL REFERENCES invitations(digest));
       CREATE TABLE IF NOT EXISTS members(position INTEGER PRIMARY KEY, commitment TEXT UNIQUE NOT NULL);
@@ -125,6 +156,7 @@ fn init(path: &Path, expiry: i64) -> Result<Value> {
       CREATE TABLE IF NOT EXISTS issuance(operation TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
     ")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("INSERT OR IGNORE INTO state VALUES(1,0)", [])?;
     if tx.query_row("SELECT count(*) FROM config", [], |r| r.get::<_, i64>(0))? == 0 {
         ensure!(expiry > 0 && expiry < i64::MAX - 86400, "invalid expiry");
         let configured = |name: &str, default: i64| -> Result<i64> {
@@ -226,6 +258,8 @@ fn mint(path: &Path, operation: &str, count: usize) -> Result<Value> {
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let c = config(&tx)?;
+    let expiry = c["expiry"].as_i64().context("missing expiry")?;
+    let current = now()?;
     let card_path = path.join("operator").join(format!("{operation}.json"));
     // SQLite serializes concurrent operator commands as well as API operations.
     // Persist operator secrets before attempting issuance. Retry reads this file.
@@ -247,7 +281,10 @@ fn mint(path: &Path, operation: &str, count: usize) -> Result<Value> {
             !recorded,
             "operator issuance file missing; restore it, do not remint"
         );
-        ensure!(now() < c["expiry"].as_i64().unwrap(), "event expired");
+        if expired(&tx, expiry, current)? {
+            tx.commit()?;
+            bail!("event expired");
+        }
         ensure!(
             minted(&tx)? + count as i64 <= c["issuanceBudget"].as_i64().unwrap(),
             "issuance budget exceeded"
@@ -291,7 +328,10 @@ fn mint(path: &Path, operation: &str, count: usize) -> Result<Value> {
         ensure!(old == request_hash, "issuance secrets changed");
         return Ok(issued(card));
     }
-    ensure!(now() < c["expiry"].as_i64().unwrap(), "event expired");
+    if expired(&tx, expiry, current)? {
+        tx.commit()?;
+        bail!("event expired");
+    }
     ensure!(
         minted(&tx)? + count as i64 <= c["issuanceBudget"].as_i64().unwrap(),
         "issuance budget exceeded"
@@ -321,6 +361,13 @@ fn redeem(path: &Path, code: &str, value: &str) -> Result<Value> {
     commitment(value)?;
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let c = config(&tx)?;
+    let current = now()?;
+    let is_expired = expired(
+        &tx,
+        c["expiry"].as_i64().context("missing expiry")?,
+        current,
+    )?;
     let pair: Option<String> = tx
         .query_row(
             "SELECT digest FROM pending WHERE commitment=?1",
@@ -340,17 +387,17 @@ fn redeem(path: &Path, code: &str, value: &str) -> Result<Value> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    let live = invitation
+        .as_ref()
+        .map(|v| v.0 == "live" && !is_expired && current < v.1)
+        .unwrap_or(false);
     let result = if pair.as_deref() == Some(&digest) {
         "accepted"
     } else if pair.is_some() || sealed {
         "already-enrolled"
     } else if invitation.as_ref().map(|v| v.0.as_str()) == Some("spent") {
         "used"
-    } else if !invitation
-        .as_ref()
-        .map(|v| v.0 == "live" && now() < v.1)
-        .unwrap_or(false)
-    {
+    } else if !live {
         "invalid"
     } else {
         tx.execute(
@@ -380,6 +427,12 @@ fn seal(path: &Path) -> Result<Value> {
     let mut db = connect(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let c = config(&tx)?;
+    let current = now()?;
+    let _ = expired(
+        &tx,
+        c["expiry"].as_i64().context("missing expiry")?,
+        current,
+    )?;
     let mut batch: Vec<String> = {
         let mut q = tx.prepare("SELECT commitment FROM pending")?;
         let values = q
@@ -388,6 +441,7 @@ fn seal(path: &Path) -> Result<Value> {
         values
     };
     if batch.is_empty() {
+        tx.commit()?;
         return Ok(json!({"sealed":0}));
     }
     batch.shuffle(&mut OsRng);
@@ -405,14 +459,17 @@ fn seal(path: &Path) -> Result<Value> {
     failpoint("seal-after-commit");
     Ok(json!({"sealed":batch.len()}))
 }
-fn snapshot(path: &Path) -> Result<Value> {
-    let mut db = connect(path)?;
-    let tx = db.transaction()?;
-    let c = config(&tx)?;
-    let history = entries(&tx)?;
-    let leaves = members(&tx)?;
-    tx.commit()?; // All public inputs come from one committed read snapshot.
-    let m = manifest(&c);
+#[derive(Clone, PartialEq, Eq)]
+struct SnapshotKey {
+    config: String,
+    log_count: i64,
+    last_entry: Option<String>,
+    member_count: i64,
+}
+type SnapshotCache = Mutex<Option<(SnapshotKey, Vec<u8>)>>;
+
+fn build_snapshot(c: &Value, history: &[Value], leaves: &[String]) -> Result<Value> {
+    let m = manifest(c);
     let f = hash(&bytes(&m));
     let last = history.last();
     let payload = json!([
@@ -421,67 +478,256 @@ fn snapshot(path: &Path) -> Result<Value> {
         c["deployment"],
         PROFILE,
         history.len().to_string(),
-        last.map(|e| hash(&bytes(e))).unwrap_or_else(|| genesis(&c)),
+        last.map(|e| hash(&bytes(e))).unwrap_or_else(|| genesis(c)),
         last.map(|e| e[11].as_str().unwrap()).unwrap_or("0"),
         leaves.len().to_string(),
         last.map(|e| e[8].as_str().unwrap()).unwrap_or("0"),
         leaves.len().to_string()
     ]);
     let signature = hex::encode(key().sign(&bytes(&payload)).to_bytes());
-    Ok(
-        json!({"manifest":String::from_utf8(bytes(&m))?,"fingerprint":f,
-      "history":String::from_utf8(bytes(&json!(history)))?,
-      "checkpoint":String::from_utf8(bytes(&json!([payload,signature])))?,
-      "checkpointId":hash(&bytes(&payload)), "members":leaves,"config":c}),
-    )
+    Ok(json!({
+        "manifest": String::from_utf8(bytes(&m))?,
+        "fingerprint": f,
+        "history": String::from_utf8(bytes(&json!(history)))?,
+        "checkpoint": String::from_utf8(bytes(&json!([payload, signature])))?,
+        "checkpointId": hash(&bytes(&payload)),
+        "members": leaves,
+        "config": c
+    }))
+}
+fn snapshot(path: &Path) -> Result<Value> {
+    let mut db = connect(path)?;
+    let tx = db.transaction()?;
+    let c = config(&tx)?;
+    let history = entries(&tx)?;
+    let leaves = members(&tx)?;
+    tx.commit()?; // All public inputs come from one committed read snapshot.
+    build_snapshot(&c, &history, &leaves)
+}
+fn cached_snapshot_bytes(path: &Path, cache: &SnapshotCache) -> Result<Vec<u8>> {
+    let mut db = connect(path)?;
+    let tx = db.transaction()?;
+    let config_text: String =
+        tx.query_row("SELECT value FROM config WHERE id=1", [], |r| r.get(0))?;
+    let log_count: i64 = tx.query_row("SELECT count(*) FROM log", [], |r| r.get(0))?;
+    let last_entry: Option<String> = tx
+        .query_row(
+            "SELECT entry FROM log ORDER BY sequence DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let member_count: i64 = tx.query_row("SELECT count(*) FROM members", [], |r| r.get(0))?;
+    let key = SnapshotKey {
+        config: config_text.clone(),
+        log_count,
+        last_entry,
+        member_count,
+    };
+    if let Some((cached_key, cached_bytes)) =
+        cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        if *cached_key == key {
+            tx.commit()?;
+            return Ok(cached_bytes.clone());
+        }
+    }
+    let c: Value = serde_json::from_str(&config_text)?;
+    let history = entries(&tx)?;
+    let leaves = members(&tx)?;
+    tx.commit()?; // All public inputs come from one committed read snapshot.
+    let encoded = bytes(&build_snapshot(&c, &history, &leaves)?);
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, encoded.clone()));
+    Ok(encoded)
+}
+struct ServerState {
+    path: PathBuf,
+    dist: PathBuf,
+    expected_origin: String,
+    cache: SnapshotCache,
+    io_timeout: Duration,
+}
+fn http_response(status: StatusCode, body: Vec<u8>, content_type: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+async fn handle_request(
+    request: Request<Incoming>,
+    state: Arc<ServerState>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let method = request.method().clone();
+    let url = request.uri().path().to_owned();
+    let api = url.starts_with("/api/");
+    let mut failure_status = StatusCode::SERVICE_UNAVAILABLE;
+    let outcome: Result<(StatusCode, Vec<u8>, &'static str)> = async {
+        if method == Method::GET && url == "/api/history" {
+            let state = Arc::clone(&state);
+            let data =
+                task::spawn_blocking(move || cached_snapshot_bytes(&state.path, &state.cache))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))??;
+            return Ok((StatusCode::OK, data, "application/json"));
+        }
+        if method == Method::POST && (url == "/api/redeem" || url == "/api/cancel") {
+            failure_status = StatusCode::BAD_REQUEST;
+            let origins: Vec<&[u8]> = request
+                .headers()
+                .get_all(header::ORIGIN)
+                .iter()
+                .map(|v| v.as_bytes())
+                .collect();
+            ensure!(
+                origins.len() == 1 && origins[0] == state.expected_origin.as_bytes(),
+                "origin rejected"
+            );
+            if let Some(len) = request.body().size_hint().exact() {
+                ensure!(len <= 4096, "request too large");
+            }
+            let collected = match time::timeout(
+                state.io_timeout,
+                Limited::new(request.into_body(), 4096).collect(),
+            )
+            .await
+            {
+                Ok(Ok(body)) => body.to_bytes(),
+                Ok(Err(_)) => bail!("invalid body"),
+                Err(_) => {
+                    failure_status = StatusCode::REQUEST_TIMEOUT;
+                    bail!("body read timeout");
+                }
+            };
+            ensure!(collected.len() <= 4096, "request too large");
+            let v: Value = serde_json::from_slice(&collected)?;
+            let code = v["code"].as_str().context("missing code")?.to_owned();
+            code_hash(&code)?;
+            let value = if url == "/api/redeem" {
+                let c = v["commitment"]
+                    .as_str()
+                    .context("missing commitment")?
+                    .to_owned();
+                commitment(&c)?;
+                Some(c)
+            } else {
+                None
+            };
+            failure_status = StatusCode::SERVICE_UNAVAILABLE;
+            let path = state.path.clone();
+            let result = task::spawn_blocking(move || match value {
+                Some(c) => redeem(&path, &code, &c),
+                None => cancel(&path, &code),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))??;
+            return Ok((StatusCode::OK, bytes(&result), "application/json"));
+        }
+        failure_status = StatusCode::NOT_FOUND;
+        ensure!(method == Method::GET && !api, "not found");
+        let relative = if url == "/" {
+            "index.html"
+        } else {
+            url.trim_start_matches('/')
+        };
+        ensure!(
+            !relative.contains("..") && !relative.contains('\\') && !relative.contains('%'),
+            "invalid path"
+        );
+        let file = state.dist.join(relative);
+        let mime = if relative.ends_with(".js") {
+            "text/javascript"
+        } else if relative.ends_with(".css") {
+            "text/css"
+        } else if relative.ends_with(".json") || relative.ends_with(".map") {
+            "application/json"
+        } else if relative.ends_with(".svg") {
+            "image/svg+xml"
+        } else if relative.ends_with(".wasm") {
+            "application/wasm"
+        } else if relative.ends_with(".html") {
+            "text/html"
+        } else {
+            "application/octet-stream"
+        };
+        let content = task::spawn_blocking(move || fs::read(file))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))??;
+        Ok((StatusCode::OK, content, mime))
+    }
+    .await;
+    let (status, body, content_type) = outcome.unwrap_or_else(|_| {
+        let message = match failure_status {
+            StatusCode::SERVICE_UNAVAILABLE => "temporarily unavailable; retry the same request",
+            StatusCode::REQUEST_TIMEOUT => "request timeout",
+            _ => "invalid request",
+        };
+        (
+            failure_status,
+            bytes(&json!({"error": message})),
+            "application/json",
+        )
+    });
+    Ok(http_response(status, body, content_type))
 }
 fn serve(path: &Path, port: u16, dist: &Path) -> Result<()> {
     let address = format!("127.0.0.1:{port}");
-    let server = tiny_http::Server::http(&address).map_err(|e| anyhow::anyhow!("{e}"))?;
-    println!("Local demo: http://{address} (public fixture key; never deploy)");
-    for mut request in server.incoming_requests() {
-        let method = request.method().as_str().to_owned();
-        let url = request.url().split('?').next().unwrap_or("/").to_owned();
-        let api = url.starts_with("/api/");
-        let mut failure_status = 503;
-        let result:(u16,Vec<u8>,&str) = (|| -> Result<_> {
-            if method=="GET" && url=="/api/history" { return Ok((200,bytes(&snapshot(path)?),"application/json")); }
-            if method=="POST" && (url=="/api/redeem" || url=="/api/cancel") {
-                failure_status = 400;
-                let origin=request.headers().iter().find(|h|h.field.equiv("Origin")).map(|h|h.value.as_str());
-                let expected=format!("http://{address}");
-                ensure!(origin==Some(expected.as_str()),"origin rejected");
-                let mut body=Vec::new(); request.as_reader().take(4097).read_to_end(&mut body)?;
-                ensure!(body.len()<=4096,"request too large");
-                let v:Value=serde_json::from_slice(&body)?;
-                let code=v["code"].as_str().context("missing code")?;
-                code_hash(code)?;
-                if url=="/api/redeem" { commitment(v["commitment"].as_str().context("missing commitment")?)?; }
-                failure_status = 503;
-                let result=if url=="/api/redeem" { redeem(path,code,v["commitment"].as_str().context("missing commitment")?)? }
-                  else { cancel(path,code)? };
-                return Ok((200,bytes(&result),"application/json"));
-            }
-            failure_status = 404;
-            ensure!(method=="GET" && !api,"not found");
-            let relative=if url=="/" { "index.html" } else { url.trim_start_matches('/') };
-            ensure!(!relative.contains("..") && !relative.contains('\\') && !relative.contains('%'),"invalid path");
-            let file=dist.join(relative);
-            let mime=if relative.ends_with(".js") {"text/javascript"} else if relative.ends_with(".css") {"text/css"}
-              else if relative.ends_with(".json") || relative.ends_with(".map") {"application/json"}
-              else if relative.ends_with(".svg") {"image/svg+xml"} else if relative.ends_with(".wasm") {"application/wasm"}
-              else if relative.ends_with(".html") {"text/html"} else {"application/octet-stream"};
-            Ok((200,fs::read(file)?,mime))
-        })().unwrap_or_else(|_|(failure_status,bytes(&json!({"error":if failure_status==503 {"temporarily unavailable; retry the same request"} else {"invalid request"}})),"application/json"));
-        let mut response = tiny_http::Response::from_data(result.1).with_status_code(result.0);
-        for (name,value) in [("Content-Type",result.2),("Cache-Control","no-store"),
-          ("X-Content-Type-Options","nosniff"),("Referrer-Policy","no-referrer"),
-          ("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")] {
-            response.add_header(tiny_http::Header::from_bytes(name,value).unwrap());
+    let io_timeout = Duration::from_millis(
+        std::env::var("INTRODUCER_HTTP_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ms| ms >= 50)
+            .unwrap_or(10_000),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let state = Arc::new(ServerState {
+        path: path.to_path_buf(),
+        dist: dist.to_path_buf(),
+        expected_origin: format!("http://{address}"),
+        cache: Mutex::new(None),
+        io_timeout,
+    });
+    runtime.block_on(async move {
+        let listener = TcpListener::bind(&address).await?;
+        let connections = Arc::new(Semaphore::new(256));
+        println!("Local demo: http://{address} (public fixture key; never deploy)");
+        let _ = std::io::stdout().flush();
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                drop(stream);
+                continue;
+            };
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let io = TokioIo::new(stream);
+                let mut builder = http1::Builder::new();
+                builder
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(state.io_timeout)
+                    .keep_alive(true);
+                let conn_state = Arc::clone(&state);
+                let conn = builder.serve_connection(
+                    io,
+                    service_fn(move |req| handle_request(req, Arc::clone(&conn_state))),
+                );
+                let _ = time::timeout(state.io_timeout.saturating_mul(6), conn).await;
+            });
         }
-        let _ = request.respond(response); // Lost responses never undo committed work.
-    }
-    Ok(())
+    })
 }
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -493,7 +739,11 @@ fn main() -> Result<()> {
     let result=match command {
       "init"=>{
         let specified: Option<i64> = args.get(1).map(|s|s.parse()).transpose()?;
-        let c = init(&state,specified.unwrap_or_else(||now()+3600))?;
+        let expiry = match specified {
+          Some(e) => e,
+          None => now()? + 3600,
+        };
+        let c = init(&state, expiry)?;
         if let Some(expiry) = specified { ensure!(c["expiry"].as_i64()==Some(expiry), "existing state has a different expiry; use a fresh state directory"); }
         c
       },

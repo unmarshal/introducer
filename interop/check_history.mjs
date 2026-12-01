@@ -67,6 +67,16 @@ assert(afterDisplay.included && afterDisplay.displayedConfirmed && !afterDisplay
 assert(run("recovery", null, displayed, "1").includedAtDisplay);
 expect("display rollback", "stale", run("one", null, displayed));
 expect("display fork", "fork", run("longerFork", null, displayed));
+const stalePinDisplayFork = expect("fork against display not masked by longer pin", "fork",
+  run("fork", bytes("recovery"), displayed));
+assert(stalePinDisplayFork.evidence.prior.equals(bytes("two")));
+assert(stalePinDisplayFork.evidence.candidate.equals(bytes("fork")));
+assert(stalePinDisplayFork.evidence.history.equals(canonical(fork)));
+const displayedFork = { id: digest(canonical(snapshots.fork.checkpoint[0])), bytes: bytes("fork") };
+const pinDisplayFork = expect("same-length pin/display conflict not masked by shorter candidate", "fork",
+  run("one", bytes("two"), displayedFork));
+assert(pinDisplayFork.evidence.prior.equals(bytes("two")));
+assert(pinDisplayFork.evidence.candidate.equals(bytes("fork")));
 expect("wrong display digest", "display-invalid", run("two", null, { ...displayed, id: "0".repeat(64) }));
 expect("cache exact", "advanced", run("two", null, null, "1", canonical(["1", "2", "3"])));
 expect("cache reorder", "malformed", run("two", null, null, "1", canonical(["2", "1", "3"])));

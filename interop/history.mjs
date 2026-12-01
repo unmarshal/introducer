@@ -142,20 +142,23 @@ export function evaluate(ctx, historyBytes, checkpointBytes, pinBytes = null,
     assert(matches(candidate, history.states.at(-1)));
     if (cache !== null) assert.deepEqual(parse(cache, 8 * 1024 * 1024), history.leaves);
     let status = "advanced";
-    if (pin !== null) {
-      if (candidate.length < pin.length) return { status: "stale" };
-      if (!matches(pin, history.states[pin.length])) return fork(pinBytes);
-      if (candidate.length === pin.length) {
-        assert(canonical(candidate.payload).equals(canonical(pin.payload)));
-        status = "same";
-      }
+    for (const [prior, priorBytes] of [[pin, pinBytes], [anchor, displayed?.bytes]]) {
+      if (prior !== null && candidate.length >= prior.length &&
+          !matches(prior, history.states[prior.length])) return fork(priorBytes);
     }
-    let displayedLength = null;
-    if (anchor !== null) {
-      if (candidate.length < anchor.length) return { status: "stale" };
-      if (!matches(anchor, history.states[anchor.length])) return fork(displayed.bytes);
-      displayedLength = Number(anchor.state.members);
+    if (pin !== null && anchor !== null && pin.length === anchor.length &&
+        !canonical(pin.payload).equals(canonical(anchor.payload))) {
+      return { status: "fork", evidence: {
+        prior: Buffer.from(pinBytes), candidate: Buffer.from(displayed.bytes)
+      } };
     }
+    if ((pin !== null && candidate.length < pin.length) ||
+        (anchor !== null && candidate.length < anchor.length)) return { status: "stale" };
+    if (pin !== null && candidate.length === pin.length) {
+      assert(canonical(candidate.payload).equals(canonical(pin.payload)));
+      status = "same";
+    }
+    const displayedLength = anchor === null ? null : Number(anchor.state.members);
     if (member !== null) assert(integer(member, FIELD - 1n) > 0n);
     const index = history.leaves.indexOf(member);
     return { status, authentic: true, included: index >= 0,
