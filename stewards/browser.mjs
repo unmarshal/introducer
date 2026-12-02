@@ -3,7 +3,10 @@ import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRe
 import { validPublicKey } from '../sdk/crypto.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 
-const get = (path, body) => api('', '/api/stewards/' + path, body);
+// Steward console endpoints sit behind same-origin reverse-proxy auth (Basic Auth / Access).
+// Member SDK calls keep credentials: 'omit'; only same-origin steward calls opt in.
+const stewardFetch = (url, options) => fetch(url, { ...options, credentials: 'same-origin' });
+const get = (path, body) => api('', '/api/stewards/' + path, body, stewardFetch);
 let setup;
 let selected = new Set();
 let opened = [];

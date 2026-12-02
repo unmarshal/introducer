@@ -57,7 +57,14 @@ export async function api(base, path, body, fetcher = fetch) {
     }),
     cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000),
   });
-  const result = await response.json();
+  const text = await response.text();
+  let result;
+  try {
+    result = JSON.parse(text);
+  } catch {
+    if (!response.ok) throw new ApiError('Request failed (' + response.status + ')', response.status);
+    throw new ApiError('Unexpected non-JSON response', response.status);
+  }
   if (!response.ok) throw new ApiError(result.error ?? 'Request failed', response.status);
   return result;
 }
