@@ -7,7 +7,15 @@ bash poc/demo.sh
 node poc/check.mjs
 ```
 
-The demo builds both browser bundles with the app’s Rolldown, opens Epoch 1 and starts three loopback servers. The default creates a fresh deployment and removes its databases on shutdown. Use `bash poc/demo.sh --reuse` to keep the same keys, epoch, roster and databases in `poc/.demo-data/reuse/`. Ctrl-C stops all three processes. The test suite uses ephemeral ports and separate disposable state.
+The demo installs locked Semaphore v4 proving dependencies (`poc/package-lock.json`) and fetches the SHA-256-pinned depth-16 Semaphore `.wasm`/`.zkey` artifacts once into `poc/artifacts/` (served locally from the static PWA origin so the browser never hits an external CDN), builds both browser bundles with Rolldown, opens Epoch 1, and starts three loopback servers. The default creates a fresh deployment and removes its databases on shutdown. Use `bash poc/demo.sh --reuse` to keep the same keys, epoch, roster and databases in `poc/.demo-data/reuse/`. Ctrl-C stops all three processes. The test suite uses ephemeral ports and separate disposable state.
+
+### Community features included in the PoC
+
+- **Membership & Zero-Tap Renewal:** 12-word phrase, RFC 9474 blind-signed epoch tokens, rolling `Append` seals, and 3-of-5 Baby Jubjub DLEQ escrow + Schnorr quorum revocation.
+- **E2EE Board (`K_board_e`) + Local Category Filtering:** Per-epoch symmetric board key delivered only to active members by the Standing Directory (never sent to Coordinator; withheld from revoked members next epoch). Posts are padded 4 KiB AES-256-GCM ciphertexts authorized by real Semaphore v4 depth-16 Groth16 proofs with scoped nullifiers.
+- **E2EE Responses:** Padded 1 KiB ephemeral X25519 + AES-256-GCM replies encrypted directly to the requester's key (zero `post_id` in cleartext; requesters trial-decrypt locally).
+- **Fair Double-Opt-In Introductions:** Deposit → Mutual Accept → Atomic Joint Release → Signed Acknowledge/Delete.
+- **Anonymous 1-Member-1-Vote Polls:** E2EE poll definitions under `K_board_e` with one Semaphore nullifier per `(epoch, poll_id)` and live tallies.
 
 If a default port is taken, set `DEMO_CLIENT_PORT`, `DEMO_COORDINATOR_PORT`, or `DEMO_STEWARD_PORT` before launching. For example, `DEMO_COORDINATOR_PORT=8788 bash poc/demo.sh` updates both CORS and the generated community config.
 

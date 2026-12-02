@@ -29,7 +29,7 @@ const schema = `
   ) STRICT;
   CREATE TABLE IF NOT EXISTS epoch_keys (
     epoch INTEGER PRIMARY KEY, spki TEXT UNIQUE NOT NULL, private_key TEXT NOT NULL,
-    key_id TEXT UNIQUE NOT NULL, opens INTEGER NOT NULL, closes INTEGER NOT NULL
+    key_id TEXT UNIQUE NOT NULL, opens INTEGER NOT NULL, closes INTEGER NOT NULL, board_key TEXT NOT NULL
   ) STRICT;
   CREATE TABLE IF NOT EXISTS challenges (
     nonce TEXT PRIMARY KEY, auth_pubkey TEXT NOT NULL, expires INTEGER NOT NULL
@@ -76,6 +76,11 @@ export async function startStewards({
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const setup = demoShares(dataDir);
   const db = openDb(join(dataDir, 'directory.sqlite'), schema);
+  transaction(db, () => {
+    if (db.prepare("SELECT 1 FROM pragma_table_info('epoch_keys') WHERE name = 'board_key'").get()) return;
+    db.exec("ALTER TABLE epoch_keys ADD COLUMN board_key TEXT NOT NULL DEFAULT ''");
+    db.exec('UPDATE epoch_keys SET board_key = lower(hex(randomblob(32)))');
+  });
   db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)').run('deployment', D);
   demand(db.prepare('SELECT value FROM settings WHERE name = ?').get('deployment').value === D,
     'Directory database belongs to a different deployment');
@@ -110,7 +115,8 @@ export async function startStewards({
       const { spki, privateKey, key_id } = generateEpochKey();
       const opens = seconds();
       const closes = opens + 365 * 24 * 60 * 60;
-      db.prepare('INSERT INTO epoch_keys VALUES (?, ?, ?, ?, ?, ?)').run(epoch, spki, privateKey, key_id, opens, closes);
+      db.prepare('INSERT INTO epoch_keys VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(epoch, spki, privateKey, key_id, opens, closes, hex(randomBytes(32)));
       keys = epochKey(epoch);
     }
     const { spki, opens, closes } = keys;
@@ -164,13 +170,13 @@ export async function startStewards({
         .get(pseudonym, epoch);
       if (saved) {
         demand(saved.blinded_msg_hash === hash, 'A different blind was already issued this epoch', 409);
-        return { blind_sig: saved.blind_sig };
+        return { blind_sig: saved.blind_sig, board_key: key.board_key };
       }
       demand(db.prepare('SELECT COUNT(*) AS n FROM issuance_ledger WHERE epoch = ?').get(epoch).n < MAX_LEAVES,
         'Epoch issuance budget exhausted', 409);
       const blind_sig = validated(() => blindSign(blinded, parseEpochKey(key.spki), key.private_key));
       db.prepare('INSERT INTO issuance_ledger VALUES (?, ?, ?, ?)').run(pseudonym, epoch, hash, blind_sig);
-      return { blind_sig };
+      return { blind_sig, board_key: key.board_key };
     });
   }
   function onboard(body) {

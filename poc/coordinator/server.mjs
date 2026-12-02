@@ -14,6 +14,8 @@ import {
   STEWARD_ORIGIN, transaction, validated,
 } from '../lib/http.mjs';
 import { parseEpochKey, verifyRenewal } from '../lib/rsa-server.mjs';
+import { terminateZk } from '../lib/zk.mjs';
+import { communityRoutes, communitySchema } from './community.mjs';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -42,6 +44,7 @@ const schema = `
     epoch INTEGER NOT NULL REFERENCES epochs, sequence INTEGER NOT NULL, envelope TEXT NOT NULL,
     PRIMARY KEY (epoch, sequence)
   ) STRICT;
+${communitySchema}
 `;
 const now = () => Math.floor(Date.now() / 1000);
 function shuffle(values) {
@@ -81,6 +84,9 @@ export async function startCoordinator({
   const logFor = epoch => db.prepare('SELECT entry FROM history WHERE epoch = ? ORDER BY sequence').all(epoch)
     .map(({ entry }) => JSON.parse(entry));
   const addEntry = (epoch, seq, entry) => db.prepare('INSERT INTO history VALUES (?, ?, ?)').run(epoch, seq, JSON.stringify(entry));
+  const latestEntry = db.prepare('SELECT entry FROM history WHERE epoch = ? ORDER BY sequence DESC LIMIT 1');
+  const sealedRoot = epoch => JSON.parse(latestEntry.get(epoch).entry)[11];
+  const routeCommunity = communityRoutes({ db, D, clientOrigin, activeEpoch, epochRow, sealedRoot, now });
 
   function signedCheckpoint(epoch, payload) {
     const sequence = Number(payload[4]);
@@ -177,6 +183,7 @@ export async function startCoordinator({
   try {
     const service = await listen(port, async (req, res, path) => {
       if (path === '/api/health') return send(res, { service: 'coordinator', ok: true });
+      if (await routeCommunity(req, res, path)) return;
       const admin = path === '/api/admin/epochs' || path === '/api/admin/seal';
       const redeemPath = path === '/api/redeem';
       const match = path.match(/^\/api\/epochs\/([1-9][0-9]*)\/snapshot$/u);
@@ -218,4 +225,4 @@ export async function startCoordinator({
   }
 }
 
-if (import.meta.main) announce('Coordinator', await startCoordinator());
+if (import.meta.main) announce('Coordinator', await startCoordinator(), terminateZk);

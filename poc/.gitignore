@@ -2,3 +2,5 @@
 /.check-*/
 /pwa/dist/
 /stewards/dist/
+/node_modules/
+/artifacts/

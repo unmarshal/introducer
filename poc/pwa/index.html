@@ -22,7 +22,14 @@
       <span id="badge" class="badge" role="status">Locked</span>
     </div>
     <p id="message" class="notice" role="status" hidden></p>
-    <div class="layout">
+    <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
+      <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true">Membership</button>
+      <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1">Board</button>
+      <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1">Introductions</button>
+      <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1">Polls</button>
+    </nav>
+    <button id="lock" type="button" class="secondary compact member-lock" hidden>Lock</button>
+    <div class="layout" id="membership-panel" role="tabpanel" aria-labelledby="tab-membership">
       <section class="card" id="access">
         <h2>Unlock membership</h2>
         <form id="restore">
@@ -42,7 +49,7 @@
         </form>
       </section>
       <section class="card" id="identity" hidden>
-        <div class="section-heading"><h2>Directory identity</h2><button id="lock" type="button" class="secondary compact">Lock</button></div>
+        <h2>Directory identity</h2>
         <label for="auth-key">Onboarding public key</label>
         <div class="input-action"><input id="auth-key" class="mono" readonly><button id="copy" type="button" class="secondary">Copy</button></div>
         <p class="hint">Share this public key with a registrar to join.</p>
@@ -59,6 +66,49 @@
         <ul id="history" class="history"></ul>
         <div class="actions"><button type="button" id="renew" disabled>Enroll or renew</button></div>
         <p id="pin-note" class="hint" hidden></p>
+      </section>
+    </div>
+    <p id="community-status" class="notice" role="status" hidden></p>
+    <div class="layout" id="board-panel" role="tabpanel" aria-labelledby="tab-board" hidden>
+      <section class="card community-feed">
+        <div class="section-heading"><h2>Community board</h2><button id="refresh-board" type="button" class="secondary compact">Refresh</button></div>
+        <div id="category-filters" class="filters" aria-label="Filter by category"></div>
+        <div id="board-posts" class="feed"></div>
+      </section>
+      <div class="feed">
+        <section class="card">
+          <h2>New post</h2>
+          <form id="new-post" class="stack">
+            <label>Category <select name="category" required></select></label>
+            <label>Title <input name="title" maxlength="160" required></label>
+            <label>Post <textarea name="body" rows="4" required></textarea></label>
+            <button type="submit" disabled>Publish encrypted post</button>
+          </form>
+        </section>
+        <section class="card">
+          <h2>Responses to your posts</h2>
+          <div id="board-responses" class="feed"></div>
+        </section>
+      </div>
+    </div>
+    <div class="layout" id="introductions-panel" role="tabpanel" aria-labelledby="tab-introductions" hidden>
+      <section class="card wide">
+        <div class="section-heading"><h2>Introductions</h2><button id="refresh-intro" type="button" class="secondary compact" hidden>Refresh status</button></div>
+        <div id="intro-detail"></div>
+      </section>
+    </div>
+    <div class="layout" id="polls-panel" role="tabpanel" aria-labelledby="tab-polls" hidden>
+      <section class="card community-feed">
+        <div class="section-heading"><h2>Community polls</h2><button id="refresh-polls" type="button" class="secondary compact">Refresh</button></div>
+        <div id="poll-list" class="feed"></div>
+      </section>
+      <section class="card">
+        <h2>New poll</h2>
+        <form id="new-poll" class="stack">
+          <label>Question <input name="question" required></label>
+          <label>Options <textarea name="options" rows="5" placeholder="One option per line" required></textarea></label>
+          <button type="submit" disabled>Publish encrypted poll</button>
+        </form>
       </section>
     </div>
   </main>

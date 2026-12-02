@@ -1,5 +1,5 @@
 import {
-  blindRenewal, directoryIdentity, importEpochKey, issueRequest, lookupRequest, membershipCommitment, signValue,
+  blindRenewal, directoryIdentity, importEpochKey, isHex, issueRequest, lookupRequest, membershipCommitment, requireValue, signValue,
   unblindRenewal,
 } from './crypto.mjs';
 import { trustManifest, verifySnapshot } from './history.mjs';
@@ -34,7 +34,7 @@ export async function lookupMember(config, entropy, fetcher) {
     seed.fill(0);
   }
 }
-export async function enrollMember(config, manifest, entropy, pseudonym, fetcher) {
+export async function issueMember(config, manifest, entropy, pseudonym, fetcher) {
   const { active_epoch: epoch, D } = manifest;
   const { spki, key_id } = manifest.epochs[epoch - 1];
   const key = await importEpochKey(spki, key_id);
@@ -43,13 +43,21 @@ export async function enrollMember(config, manifest, entropy, pseudonym, fetcher
   const { seed } = directoryIdentity(entropy, D);
   const auth_sig = signValue(seed, request);
   seed.fill(0);
-  const { blind_sig } = await api(config.directoryUrl, '/api/directory/issue', { request, auth_sig }, fetcher);
+  const { blind_sig, board_key } = await api(config.directoryUrl, '/api/directory/issue', { request, auth_sig }, fetcher);
+  requireValue(isHex(board_key, 32), 'Invalid epoch board key');
   const token_sig = await unblindRenewal(blinded, blind_sig, key);
-  return api(config.coordinatorUrl, '/api/redeem', {
-    epoch, token_msg: blinded.token_msg, token_sig, commitment: membershipCommitment(entropy, D, epoch),
+  return { token_msg: blinded.token_msg, token_sig, board_key };
+}
+export async function enrollMember(config, manifest, entropy, pseudonym, fetcher) {
+  const { active_epoch: epoch, D } = manifest;
+  const { token_msg, token_sig, board_key } = await issueMember(config, manifest, entropy, pseudonym, fetcher);
+  const result = await api(config.coordinatorUrl, '/api/redeem', {
+    epoch, token_msg, token_sig, commitment: membershipCommitment(entropy, D, epoch),
   }, fetcher);
+  return { ...result, board_key };
 }
 export async function checkMembership(config, manifest, entropy, epoch, pin, fetcher) {
   const snapshot = await api(config.coordinatorUrl, '/api/epochs/' + epoch + '/snapshot', undefined, fetcher);
-  return verifySnapshot(manifest, epoch, snapshot, membershipCommitment(entropy, manifest.D, epoch), pin);
+  return { ...verifySnapshot(manifest, epoch, snapshot, membershipCommitment(entropy, manifest.D, epoch), pin),
+    members: snapshot.members };
 }

@@ -8,6 +8,7 @@ const staticTypes = new Map([
   ['member.js', 'text/javascript; charset=utf-8'], ['community.json', 'application/json; charset=utf-8'],
   ['sw.js', 'text/javascript; charset=utf-8'], ['manifest.webmanifest', 'application/manifest+json'],
   ['icon-192.png', 'image/png'], ['icon-512.png', 'image/png'],
+  ['artifacts/semaphore-16.wasm', 'application/wasm'], ['artifacts/semaphore-16.zkey', 'application/octet-stream'],
 ]);
 
 export async function startPwa({

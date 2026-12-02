@@ -39,6 +39,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [[ ! -d node_modules ]]; then
+  npm ci --ignore-scripts
+fi
+mkdir -p artifacts
+for ext in wasm zkey; do
+  if [[ ! -f "artifacts/semaphore-16.$ext" ]]; then
+    curl -fsSL "https://snark-artifacts.pse.dev/semaphore/4.13.0/semaphore-16.$ext" -o "artifacts/semaphore-16.$ext"
+  fi
+done
 node build.mjs
 DATA_DIR="$run_dir/coordinator" PORT="$coordinator_port" node coordinator/server.mjs & pids+=("$!")
 DATA_DIR="$run_dir/stewards" PORT="$steward_port" node stewards/server.mjs & pids+=("$!")

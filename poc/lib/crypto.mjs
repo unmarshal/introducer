@@ -53,9 +53,9 @@ export function directoryIdentity(entropy, D) {
   const seed = memberKey(entropy, D, 'directory-auth', 32);
   return { seed, auth_pubkey: publicKey(seed) };
 }
-export function membershipCommitment(entropy, D, epoch) {
-  return new Identity(memberKey(entropy, D, 'membership-epoch', 32, epoch)).commitment.toString();
-}
+export const membershipIdentity = (entropy, D, epoch) =>
+  new Identity(memberKey(entropy, D, 'membership-epoch', 32, epoch));
+export const membershipCommitment = (entropy, D, epoch) => membershipIdentity(entropy, D, epoch).commitment.toString();
 export const publicKey = seed => bytesToHex(ed25519.getPublicKey(seed));
 export const signValue = (seed, value) => bytesToHex(ed25519.sign(canonical(value), seed));
 function strictPoint(bytes) {

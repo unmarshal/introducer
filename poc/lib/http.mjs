@@ -114,9 +114,12 @@ export function transaction(db, callback) {
     throw error;
   }
 }
-export function announce(service, { url, server, db }) {
+export function announce(service, { url, server, db }, cleanup) {
   console.log(service + ' ready at ' + url);
-  const close = () => server.close(() => db?.close());
+  const close = () => server.close(async () => {
+    db?.close();
+    await cleanup?.();
+  });
   process.once('SIGINT', close);
   process.once('SIGTERM', close);
 }

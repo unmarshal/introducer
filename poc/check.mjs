@@ -14,7 +14,9 @@ import {
 } from './lib/crypto.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from './lib/escrow.mjs';
 import { trustManifest, verifySnapshot } from './lib/history.mjs';
-import { api, checkMembership, enrollMember, getManifest, lookupMember } from './lib/member.mjs';
+import { api, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from './lib/member.mjs';
+import { communityClient } from './lib/community.mjs';
+import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from './lib/zk.mjs';
 
 assert.equal(process.versions.node.split('.')[0], '24', 'Use Node 24');
 for (const [name, version] of Object.entries({
@@ -23,6 +25,10 @@ for (const [name, version] of Object.entries({
 })) {
   const file = new URL('../interop/node_modules/' + name + '/package.json', import.meta.url);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, version, name);
+}
+for (const name of ['proof', 'group']) {
+  const file = new URL('./node_modules/@semaphore-protocol/' + name + '/package.json', import.meta.url);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, '4.14.0');
 }
 const root = mkdtempSync(fileURLToPath(new URL('./.check-', import.meta.url)));
 process.on('exit', () => rmSync(root, { recursive: true, force: true }));
@@ -125,6 +131,17 @@ try {
     assert(content.length > 100);
     if (text) assert(content.includes(text));
   }
+  for (const [file, mime, size, hash] of [
+    ['semaphore-16.wasm', 'application/wasm', 1843806, '06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c'],
+    ['semaphore-16.zkey', 'application/octet-stream', 3408199, '948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5'],
+  ]) {
+    const response = await fetch(pwa.url + '/artifacts/' + file);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Content-Type'), mime);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    assert.equal(bytes.length, size);
+    assert.equal(digest(bytes), hash);
+  }
   for (const [url, method, origin, status] of [
     [directory.url + '/api/directory/issue', 'POST', pwa.url, 204],
     [directory.url + '/api/directory/issue', 'POST', coord.url, 403],
@@ -133,6 +150,10 @@ try {
     [coord.url + '/api/redeem', 'POST', directory.url, 403],
     [coord.url + '/api/admin/seal', 'POST', directory.url, 204],
     [coord.url + '/api/admin/seal', 'POST', pwa.url, 403],
+    [coord.url + '/api/board/posts', 'POST', pwa.url, 204],
+    [coord.url + '/api/board/posts', 'POST', directory.url, 403],
+    [coord.url + '/api/epochs/1/polls', 'GET', pwa.url, 204],
+    [coord.url + '/api/epochs/1/polls', 'GET', directory.url, 403],
   ]) {
     const response = await fetch(url, {
       method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': method },
@@ -152,6 +173,7 @@ try {
   const directoryPath = join(root, 'directory', 'directory.sqlite');
   const coordinatorPath = join(root, 'coordinator', 'coordinator.sqlite');
   const people = [];
+  const communitySecrets = [];
   async function onboard(person_ref) {
     const phrase = generatePhrase();
     const entropy = decodePhrase(phrase);
@@ -189,15 +211,25 @@ try {
       settings: ['name', 'value'], members: ['pseudonym_id', 'auth_pubkey', 'standing', 'created_at'],
       issuance_ledger: ['pseudonym_id', 'epoch', 'blinded_msg_hash', 'blind_sig'],
       escrow_blobs: ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex', 'created_at'],
-      epoch_keys: ['epoch', 'spki', 'private_key', 'key_id', 'opens', 'closes'],
+      epoch_keys: ['epoch', 'spki', 'private_key', 'key_id', 'opens', 'closes', 'board_key'],
       challenges: ['nonce', 'auth_pubkey', 'expires'],
     }, directoryForbidden);
+    const boardKeys = directory.db.prepare('SELECT board_key FROM epoch_keys').all().map(row => row.board_key);
     inspectDb(coord, coordinatorPath, {
       settings: ['name', 'value'], epochs: ['epoch', 'spki', 'key_id', 'opens', 'closes', 'fingerprint'],
       spent: ['epoch', 'token_hash'], pending: ['epoch', 'token_hash', 'commitment'],
       members: ['epoch', 'position', 'commitment'], history: ['epoch', 'sequence', 'entry'],
       checkpoints: ['epoch', 'sequence', 'envelope'],
-    }, [...names, ...fingerprints, ...people.flatMap(person => [person.pseudonym_id, person.auth_pubkey])]);
+      nullifiers: ['epoch', 'scope_hash', 'nullifier'],
+      board_posts: ['post_id', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      intros: ['hid', 'epoch', 'req_sig_pub', 'resp_sig_pub', 'req_ephem_pub', 'req_iv_hex', 'req_ciphertext_hex',
+        'req_pkg_hash', 'resp_ephem_pub', 'resp_iv_hex', 'resp_ciphertext_hex', 'resp_pkg_hash', 'req_accepted',
+        'resp_accepted', 'committed', 'req_acked', 'resp_acked', 'created_at'],
+      polls: ['poll_id', 'epoch', 'option_count', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      votes: ['epoch', 'poll_id', 'nullifier', 'option_index'],
+    }, [...names, ...fingerprints, ...people.flatMap(person => [person.pseudonym_id, person.auth_pubkey]),
+      ...communitySecrets, ...boardKeys]);
   }
   privacy();
   console.log('Onboarded Alice and Bob. Database schemas, rows and WAL files preserve the role boundaries');
@@ -235,6 +267,8 @@ try {
   const bobIssue = await issuance(bob, epoch1);
   await assert.rejects(sendIssue({ ...bobIssue, auth_sig: aliceIssue.auth_sig }), expectHttp(401, /signature/u));
   const bobSigned = await sendIssue(bobIssue);
+  assert.match(retry.board_key, /^[a-f0-9]{64}$/u);
+  assert.equal(bobSigned.board_key, retry.board_key);
   await assert.rejects(unblindRenewal(aliceIssue.blind, bobSigned.blind_sig, aliceIssue.key), /verification/u);
   const alice1 = await redemption(alice, aliceIssue, retry.blind_sig);
   const bob1 = await redemption(bob, bobIssue, bobSigned.blind_sig);
@@ -286,6 +320,145 @@ try {
   forgedCheckpoint.checkpoint[1] = '00'.repeat(64);
   assert.throws(() => verifySnapshot(epoch1, 1, forgedCheckpoint, carol1), /signed checkpoint/u);
   console.log('Carol enrolled mid-epoch. Rolling Append, signed prefix, rollback and tamper checks passed');
+
+  const requests = new Map();
+  const communityFetch = async (url, options) => {
+    if (options.body) {
+      const body = JSON.parse(options.body);
+      assert(!Object.hasOwn(body, 'board_key'));
+      requests.set(new URL(url).pathname, body);
+    }
+    return memberFetch(url, options);
+  };
+  const boardKey1 = retry.board_key;
+  const aliceCommunity = communityClient(config, epoch1, alice.entropy, boardKey1, communityFetch);
+  const bobCommunity = communityClient(config, epoch1, bob.entropy, bobSigned.board_key, communityFetch);
+  const carolBoardKey = (await issueMember(config, epoch1, carol.entropy, carol.pseudonym_id, memberFetch)).board_key;
+  const carolCommunity = communityClient(config, epoch1, carol.entropy, carolBoardKey, communityFetch);
+  const coordinator = (route, body) => memberAPI(coord.url, '/api/' + route, body);
+  const postFields = { category: 'Mentorship', title: 'Portfolio critique circle', body: 'Trade feedback on three draft case studies.' };
+  communitySecrets.push(...Object.values(postFields));
+  const { post_id } = await aliceCommunity.postBoard(postFields);
+  const postRequest = requests.get('/api/board/posts');
+  assert(await verifyProof(postRequest.proof));
+  const [alicePost] = await aliceCommunity.board();
+  const [bobPost] = await bobCommunity.board();
+  assert.deepEqual(alicePost, { ...bobPost, own: true });
+  assert.equal(bobPost.own, false);
+  assert.equal(alicePost.post_id, post_id);
+  for (const [key, value] of Object.entries(postFields)) assert.equal(alicePost[key], value);
+
+  const rejectPost = (changes, status, message) =>
+    assert.rejects(coordinator('board/posts', { ...postRequest, ...changes }), expectHttp(status, message));
+  await rejectPost({ proof: { ...postRequest.proof, points: Array(8).fill('0') } }, 403, /Invalid Semaphore proof/u);
+  await rejectPost({ proof: { ...postRequest.proof, scope: '1' } }, 403, /scope or message/u);
+  await rejectPost({ proof: { ...postRequest.proof, message: '1' } }, 403, /scope or message/u);
+  await rejectPost({ slot: 4 }, 400, /slot/u);
+  await rejectPost({ period: '2000-01-01' }, 400, /period/u);
+  await rejectPost({ ciphertext_hex: (postRequest.ciphertext_hex[0] === '0' ? '1' : '0') + postRequest.ciphertext_hex.slice(1) },
+    403, /scope or message/u);
+  const staleProof = await proveMembership(alice.entropy, D, 1, first.members, postRequest.proof.message, postRequest.proof.scope);
+  assert(await verifyProof(staleProof));
+  await rejectPost({ proof: staleProof }, 403, /latest sealed root/u);
+  await rejectPost({}, 409, /^Already spent$/u);
+  assert.equal((await coordinator('epochs/1/board')).length, 1);
+
+  // A duplicate object ID rolls back the nullifier claimed for the unused slot.
+  const nextScope = scopeHash(D, 1, 'request', postRequest.period, 1);
+  const nextProof = await proveMembership(alice.entropy, D, 1, rolling.members, postRequest.proof.message, nextScope);
+  await rejectPost({ slot: 1, proof: nextProof }, 409, /Object ID/u);
+  assert.equal(coord.db.prepare('SELECT COUNT(*) AS n FROM nullifiers').get().n, 1);
+  console.log('Real Groth16 board proof, encrypted reads, forged signals, stale roots and atomic nullifier rollback passed');
+
+  const responseText = 'I can review the interaction design case study Wednesday.';
+  communitySecrets.push(responseText);
+  const { response_id } = await bobCommunity.respond(bobPost, responseText);
+  const responseRequest = requests.get('/api/responses');
+  assert(await verifyProof(responseRequest.proof));
+  assert(!Object.hasOwn(responseRequest, 'post_id'));
+  const [responseRow] = await coordinator('epochs/1/responses');
+  assert.equal(responseRow.response_id, response_id);
+  assert(!Object.hasOwn(responseRow, 'post_id'));
+  assert(!JSON.stringify(responseRow).includes(post_id));
+  assert(!Object.hasOwn(coord.db.prepare('SELECT * FROM responses').get(), 'post_id'));
+  const [response] = await aliceCommunity.responses([alicePost]);
+  assert.equal(response.post_id, post_id);
+  assert.equal(response.response_id, response_id);
+  assert.equal(response.text, responseText);
+  assert.deepEqual(await carolCommunity.responses([{ ...alicePost, own: true }]), []);
+
+  const requester = aliceCommunity.introduction(alicePost, response);
+  const responder = bobCommunity.introduction(bobPost);
+  assert.equal(requester.hid, responder.hid);
+  const contacts = ['alice@example.com', 'bob@example.com'];
+  communitySecrets.push(...contacts);
+  const noPackages = async (expected) => {
+    const status = await aliceCommunity.status(requester);
+    assert.equal(status.committed, 0);
+    assert(!Object.hasOwn(status, 'req_package'));
+    assert(!Object.hasOwn(status, 'resp_package'));
+    for (const [field, value] of Object.entries(expected)) assert.equal(status[field], value);
+    return status;
+  };
+  assert.equal((await aliceCommunity.deposit(requester, contacts[0])).committed, 0);
+  const halfDeposit = await noPackages({ has_req_deposit: true, has_resp_deposit: false });
+  await assert.rejects(aliceCommunity.accept(requester, halfDeposit), expectHttp(409, /must deposit/u));
+  assert.equal((await bobCommunity.deposit(responder, contacts[1])).committed, 0);
+  const enter = requests.get('/api/intros/deposit');
+  assert(await verifyProof(enter.proof));
+  assert(!Object.hasOwn(enter, 'post_id'));
+  const bothDeposited = await noPackages({ has_req_deposit: true, has_resp_deposit: true });
+  await assert.rejects(bobCommunity.ack(responder), expectHttp(409, /must accept/u));
+  assert.equal((await aliceCommunity.accept(requester, bothDeposited)).committed, 0);
+  const halfAccept = await noPackages({ req_accepted: 1, resp_accepted: 0 });
+  await assert.rejects(coordinator('intros/accept', { ...requests.get('/api/intros/accept'), role: 'responder' }),
+    expectHttp(403, /signature/u));
+  assert.equal((await bobCommunity.accept(responder, halfAccept)).committed, 1);
+  const committed = await aliceCommunity.status(requester);
+  assert.equal(committed.committed, 1);
+  assert.equal(await aliceCommunity.reveal(requester, committed), contacts[1]);
+  assert.equal(await bobCommunity.reveal(responder, committed), contacts[0]);
+  privacy();
+  await aliceCommunity.ack(requester);
+  const ackedOnce = await bobCommunity.status(responder);
+  assert.equal(ackedOnce.req_acked, 1);
+  assert(ackedOnce.req_package);
+  assert(!Object.hasOwn(ackedOnce, 'resp_package'));
+  await bobCommunity.ack(responder);
+  const acked = await aliceCommunity.status(requester);
+  assert.equal(acked.resp_acked, 1);
+  assert(!Object.hasOwn(acked, 'req_package'));
+  assert(!Object.hasOwn(acked, 'resp_package'));
+  const escrowed = coord.db.prepare('SELECT * FROM intros WHERE hid = ?').get(requester.hid);
+  for (const role of ['req', 'resp']) {
+    for (const field of ['ephem_pub', 'iv_hex', 'ciphertext_hex']) assert.equal(escrowed[role + '_' + field], null);
+  }
+  console.log('Anonymous response, trial decryption, mutual introduction commitment and signed package deletion passed');
+
+  const question = 'Which space should host our next meetup?';
+  const options = ['Rooftop greenhouse', 'Library makerspace'];
+  communitySecrets.push(question, ...options);
+  const { poll_id } = await aliceCommunity.createPoll(question, options);
+  assert(await verifyProof(requests.get('/api/polls').proof));
+  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, tallies: [0, 0], total_votes: 0 }]);
+  await aliceCommunity.vote(poll_id, 0);
+  const aliceVote = requests.get('/api/polls/vote');
+  assert(await verifyProof(aliceVote.proof));
+  await assert.rejects(coordinator('polls/vote', { ...aliceVote, option_index: 1 }), expectHttp(403, /scope or message/u));
+  await assert.rejects(coordinator('polls/vote', { ...aliceVote, option_index: 2 }), expectHttp(400, /out of range/u));
+  const bobVote = { epoch: 1, poll_id, option_index: 1, proof: await proveMembership(bob.entropy, D, 1, rolling.members,
+    voteMessage(D, 1, poll_id, 1), pollScope(D, 1, poll_id)) };
+  const bobVotes = await Promise.allSettled([coordinator('polls/vote', bobVote), coordinator('polls/vote', bobVote)]);
+  assert.equal(bobVotes.filter(result => result.status === 'fulfilled').length, 1);
+  expectHttp(409, /^Already spent$/u)(bobVotes.find(result => result.status === 'rejected').reason);
+  assert(await verifyProof(bobVote.proof));
+  assert.notEqual(aliceVote.proof.nullifier, bobVote.proof.nullifier);
+  await assert.rejects(aliceCommunity.vote(poll_id, 1), expectHttp(409, /^Already spent$/u));
+  assert.equal(requests.get('/api/polls/vote').proof.nullifier, aliceVote.proof.nullifier);
+  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, tallies: [1, 1], total_votes: 2 }]);
+  assert.equal(coord.db.prepare('SELECT COUNT(*) AS n FROM votes').get().n, 2);
+  privacy();
+  console.log('Encrypted poll definitions, anonymous votes, stable per-poll nullifiers and live tallies passed');
 
   const escrow = (await steward('escrow')).find(blob => blob.blob_id === bob.escrow.blob_id);
   const proofs = setup.shares.map(share => makeDecryptionShare(D, escrow, share));
@@ -346,6 +519,22 @@ try {
   const excluded = await checkMembership(config, epoch2, bob.entropy, 2, null, memberFetch);
   assert.equal(excluded.included, false);
   assert.equal(excluded.count, 2);
+  const boardKey2 = (await issueMember(config, epoch2, alice.entropy, alice.pseudonym_id, memberFetch)).board_key;
+  assert.notEqual(boardKey2, boardKey1);
+  await assert.rejects(issueMember(config, epoch2, bob.entropy, bob.pseudonym_id, memberFetch), expectHttp(403, /^revoked$/u));
+  const alice2Community = communityClient(config, epoch2, alice.entropy, boardKey2, communityFetch);
+  const bob2Community = communityClient(config, epoch2, bob.entropy, boardKey1, communityFetch);
+  const nextPost = { category: 'Housing', title: 'October short-term sublet', body: 'A quiet furnished room near the green line.' };
+  communitySecrets.push(...Object.values(nextPost));
+  await alice2Community.postBoard(nextPost);
+  assert.equal((await alice2Community.board())[0].title, nextPost.title);
+  assert.deepEqual(await bob2Community.board(), []);
+  await assert.rejects(bob2Community.postBoard(nextPost), /absent from the sealed epoch/u);
+  const { members: members2 } = await snapshot(2);
+  const period2 = utcPeriod();
+  await assert.rejects(proveMembership(bob.entropy, D, 2, members2, messageHash(D, 2, 'request', 'x'),
+    scopeHash(D, 2, 'request', period2, 0)), /absent from the sealed epoch/u);
+  await rejectPost({}, 409, /Epoch is not active/u);
   const directoryRows = await steward('members');
   assert.deepEqual(directoryRows.find(person => person.pseudonym_id === bob.pseudonym_id).issued_epochs, [1]);
   assert.deepEqual(directoryRows.find(person => person.pseudonym_id === carol.pseudonym_id).issued_epochs, [1, 2]);
@@ -356,15 +545,23 @@ try {
   assert.equal((await lookupMember(config, restored, memberFetch)).pseudonym_id, alice.pseudonym_id);
   for (const epoch of [1, 2]) assert((await checkMembership(config, epoch2, restored, epoch, null, memberFetch)).included);
   assert.equal((await issuance({ ...alice, entropy: restored }, epoch1)).blind.blinded_msg, aliceIssue.blind.blinded_msg);
+  const restoredKey = (await issueMember(config, epoch2, restored, alice.pseudonym_id, memberFetch)).board_key;
+  assert.equal(restoredKey, boardKey2);
+  const restoredCommunity = communityClient(config, epoch2, restored, restoredKey, communityFetch);
+  assert.equal((await restoredCommunity.board())[0].own, true);
   privacy();
   console.log('Phrase-only restore verified Alice in both epochs. Final schema, row and WAL privacy checks passed');
   console.log('All end-to-end assertions passed');
 } finally {
-  await Promise.all(services.map(service => new Promise(resolve => {
-    service.server.close(() => {
-      service.db?.close();
-      resolve();
-    });
-    service.server.closeAllConnections();
-  })));
+  try {
+    await Promise.all(services.map(service => new Promise(resolve => {
+      service.server.close(() => {
+        service.db?.close();
+        resolve();
+      });
+      service.server.closeAllConnections();
+    })));
+  } finally {
+    await terminateZk();
+  }
 }
