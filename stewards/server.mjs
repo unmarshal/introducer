@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  digest, hex, isHex, lookupRequest, randomBytes, RSA_BYTES, unhex, validDeployment, validEpoch,
+  claimRequest, inviteCodeHash, digest, hex, isHex, lookupRequest, randomBytes, RSA_BYTES, unhex, validDeployment, validEpoch,
   signAdminRequest, validPublicKey, verifyValue,
 } from '../sdk/crypto.mjs';
 import { createStewards, parseQuorumPolicy, parseStewardQuorum, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
@@ -11,7 +11,8 @@ import {
   listen, openDb, readJson, send, sendFile, transaction, validated,
 } from '../sdk/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
-import { decideIssuance, decideLookup, decideOnboard, decideOpenEpoch } from './core.mjs';
+import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
+  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 
@@ -38,6 +39,18 @@ const DIRECTORY_SCHEMA = `
     ciphertext_hex TEXT NOT NULL,
     created_at INTEGER NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS invites (
+    code_hash TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open', 'claimed', 'revoked')),
+    pseudonym_id TEXT UNIQUE,
+    escrow_blob_id TEXT REFERENCES escrow_blobs(blob_id),
+    claimed_auth_pubkey TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    claimed_at INTEGER
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS invites_by_batch ON invites (batch_id, created_at);
   CREATE TABLE IF NOT EXISTS epoch_keys (
     epoch INTEGER PRIMARY KEY,
     spki TEXT UNIQUE NOT NULL,
@@ -62,6 +75,7 @@ const STATIC_ASSETS = new Map([
 ]);
 
 const PUBLIC_DIRECTORY_ROUTES = new Map([
+  ['/api/directory/claim', 'POST'],
   ['/api/directory/challenge', 'POST'],
   ['/api/directory/lookup', 'POST'],
   ['/api/directory/issue', 'POST'],
@@ -69,6 +83,8 @@ const PUBLIC_DIRECTORY_ROUTES = new Map([
 ]);
 
 const STEWARD_ADMIN_ROUTES = new Map([
+  ['/api/stewards/invites', ['GET', 'POST']],
+  ['/api/stewards/invites/revoke-batch', 'POST'],
   ['/api/stewards/setup', 'GET'],
   ['/api/stewards/members', 'GET'],
   ['/api/stewards/escrow', 'GET'],
@@ -129,9 +145,11 @@ export async function startStewards({
   adminSeed = process.env.STEWARD_ADMIN_SEED ?? process.env.STEWARD_ADMIN_SEED_HEX,
   threshold,
   total,
+  autoSealIntervalSeconds = process.env.AUTO_SEAL_INTERVAL_SECONDS,
   bundleFile = fileURLToPath(new URL('./dist/stewards.js', import.meta.url)),
 } = {}) {
   demand(validDeployment(D), 'Invalid deployment ID');
+  const sealInterval = parseAutoSealInterval(autoSealIntervalSeconds);
   const configured = {
     threshold: configuredInteger(threshold, process.env.STEWARD_THRESHOLD, 'STEWARD_THRESHOLD'),
     total: configuredInteger(total, process.env.STEWARD_COUNT, 'STEWARD_COUNT'),
@@ -193,6 +211,36 @@ export async function startStewards({
   }
 
   // --- Public Standing Directory handlers ---
+
+  const pseudonymExists = id => Boolean(
+    db.prepare('SELECT 1 FROM members WHERE pseudonym_id = ? UNION ALL SELECT 1 FROM invites WHERE pseudonym_id = ?').get(id, id),
+  );
+
+  function handleClaim(body) {
+    const { invite_code, auth_pubkey, auth_sig } = fields(body, ['invite_code', 'auth_pubkey', 'auth_sig']);
+    const codeHash = validated(() => inviteCodeHash(D, invite_code));
+    const signatureValid = validPublicKey(auth_pubkey)
+      && verifyValue(auth_pubkey, claimRequest(D, codeHash, auth_pubkey), auth_sig);
+    if (!signatureValid) decideClaim({ authPubkey: auth_pubkey, signatureValid });
+    return transaction(db, () => {
+      const invite = db.prepare('SELECT * FROM invites WHERE code_hash = ?').get(codeHash);
+      const existingMember = db.prepare('SELECT pseudonym_id, standing FROM members WHERE auth_pubkey = ?').get(auth_pubkey);
+      const now = nowSeconds();
+      const decision = decideClaim({ invite, authPubkey: auth_pubkey, existingMember, signatureValid, now });
+      if (decision.action === 'retry') {
+        return { pseudonym_id: decision.pseudonym_id, standing: decision.standing };
+      }
+      let pseudonym = decision.pseudonym_id;
+      if (decision.kind === 'bearer') {
+        do { pseudonym = hex(randomBytes(16)); } while (pseudonymExists(pseudonym));
+      }
+      // The member insert and invite consumption commit together under the write lock.
+      db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)').run(pseudonym, auth_pubkey, 'active', now);
+      db.prepare("UPDATE invites SET status = 'claimed', pseudonym_id = ?, claimed_auth_pubkey = ?, claimed_at = ? WHERE code_hash = ?")
+        .run(pseudonym, auth_pubkey, now, codeHash);
+      return { pseudonym_id: pseudonym, standing: 'active' };
+    });
+  }
 
   function handleChallenge(body) {
     const { auth_pubkey } = fields(body, ['auth_pubkey']);
@@ -273,6 +321,60 @@ export async function startStewards({
 
   // --- Steward & Onboarding Admin handlers ---
 
+  function saveEscrow(escrow, created) {
+    const { blob_id, c1_x, c1_y, iv_hex, ciphertext_hex } = escrow;
+    db.prepare('INSERT INTO escrow_blobs VALUES (?, ?, ?, ?, ?, ?)').run(blob_id, c1_x, c1_y, iv_hex, ciphertext_hex, created);
+  }
+
+  function handleMintInvites(body) {
+    const plan = parseMintInvitesRequest(body);
+    return transaction(db, () => {
+      const created_at = nowSeconds();
+      const expires_at = created_at + plan.expiresInHours * 3600;
+      let batch_id;
+      do { batch_id = hex(randomBytes(16)); }
+      while (db.prepare('SELECT 1 FROM invites WHERE batch_id = ?').get(batch_id));
+      const entries = plan.kind === 'named' ? plan.named : Array.from({ length: plan.count }, () => ({}));
+      const invites = entries.map(entry => {
+        if (plan.kind === 'named') {
+          requireInviteSlotsAvailable({
+            pseudonymExists: pseudonymExists(entry.pseudonym_id),
+            blobIdExists: Boolean(db.prepare('SELECT 1 FROM escrow_blobs WHERE blob_id = ?').get(entry.escrow.blob_id)),
+          });
+          saveEscrow(entry.escrow, created_at);
+        }
+        let code;
+        let codeHash;
+        do {
+          code = hex(randomBytes(16));
+          codeHash = inviteCodeHash(D, code);
+        } while (db.prepare('SELECT 1 FROM invites WHERE code_hash = ?').get(codeHash));
+        // Persist only the domain-separated hash; raw bearer secrets exist only in this response.
+        db.prepare(`INSERT INTO invites
+          (code_hash, batch_id, status, pseudonym_id, escrow_blob_id, created_at, expires_at)
+          VALUES (?, ?, 'open', ?, ?, ?, ?)`).run(
+          codeHash, batch_id, entry.pseudonym_id ?? null, entry.escrow?.blob_id ?? null, created_at, expires_at,
+        );
+        return { code, url: clientOrigin + '/#invite=' + code };
+      });
+      return { batch_id, created_at, expires_at, invites };
+    });
+  }
+
+  function handleListInvites() {
+    return db.prepare(`SELECT batch_id, created_at, expires_at, COUNT(*) AS total,
+      SUM(status = 'open') AS open, SUM(status = 'claimed') AS claimed, SUM(status = 'revoked') AS revoked
+      FROM invites GROUP BY batch_id ORDER BY created_at DESC, batch_id DESC`).all();
+  }
+
+  function handleRevokeBatch(body) {
+    const batch_id = parseRevokeBatchRequest(body);
+    return transaction(db, () => {
+      const result = db.prepare("UPDATE invites SET status = 'revoked' WHERE batch_id = ? AND status = 'open'").run(batch_id);
+      return { batch_id, revoked: result.changes };
+    });
+  }
+
   async function handleOpenEpoch(body) {
     const { epoch } = fields(body, ['epoch']);
     const remote = await callCoordinator('/manifest');
@@ -320,7 +422,7 @@ export async function startStewards({
         pseudonymId: pseudonym_id,
         authPubkey: auth_pubkey,
         authKeyExists: Boolean(db.prepare('SELECT 1 FROM members WHERE auth_pubkey = ?').get(auth_pubkey)),
-        pseudonymExists: Boolean(db.prepare('SELECT 1 FROM members WHERE pseudonym_id = ?').get(pseudonym_id)),
+        pseudonymExists: pseudonymExists(pseudonym_id),
         blobIdExists: Boolean(db.prepare('SELECT 1 FROM escrow_blobs WHERE blob_id = ?').get(escrow.blob_id)),
       });
 
@@ -377,13 +479,15 @@ export async function startStewards({
         }
         if (path === '/api/directory/status') return send(res, { active_epoch: getActiveEpoch() });
         const body = await readJson(req);
+        if (path === '/api/directory/claim') return send(res, handleClaim(body));
         if (path === '/api/directory/challenge') return send(res, handleChallenge(body));
         if (path === '/api/directory/lookup') return send(res, handleLookup(body));
         return send(res, handleIssue(body));
       }
 
       demand(STEWARD_ADMIN_ROUTES.has(path), 'Route not found', 404);
-      demand(req.method === STEWARD_ADMIN_ROUTES.get(path), 'Method is not allowed', 405);
+      const methods = [STEWARD_ADMIN_ROUTES.get(path)].flat();
+      demand(methods.includes(req.method), 'Method is not allowed', 405);
 
       const { origin, 'sec-fetch-site': fetchSite } = req.headers;
       const allowedStewardOrigin = origin === undefined
@@ -403,7 +507,10 @@ export async function startStewards({
         return send(res, db.prepare('SELECT * FROM escrow_blobs ORDER BY created_at, blob_id').all());
       }
 
-      const body = await readJson(req);
+      if (path === '/api/stewards/invites' && req.method === 'GET') return send(res, handleListInvites());
+      const body = await readJson(req, path === '/api/stewards/invites' ? 2 * 1024 * 1024 : 24 * 1024);
+      if (path === '/api/stewards/invites') return send(res, handleMintInvites(body), 201);
+      if (path === '/api/stewards/invites/revoke-batch') return send(res, handleRevokeBatch(body));
       if (path === '/api/stewards/open-epoch') return send(res, await handleOpenEpoch(body));
       if (path === '/api/stewards/seal') {
         const { epoch } = fields(body, ['epoch']);
@@ -418,7 +525,28 @@ export async function startStewards({
       return send(res, handleRevoke(body));
     });
 
-    service.server.once('close', () => adminKey.seed.fill(0));
+    let sealInFlight = false;
+    let sealTimer;
+    if (sealInterval > 0) {
+      sealTimer = setInterval(async () => {
+        if (sealInFlight) return;
+        sealInFlight = true;
+        try {
+          const epoch = getActiveEpoch();
+          if (!epoch) return;
+          await callCoordinator('/admin/seal', { epoch });
+        } catch (error) {
+          console.error('Auto-seal failed: ' + error.message);
+        } finally {
+          sealInFlight = false;
+        }
+      }, sealInterval * 1000);
+      sealTimer.unref();
+    }
+    service.server.once('close', () => {
+      clearInterval(sealTimer);
+      adminKey.seed.fill(0);
+    });
     return { ...service, db, adminPublicKey: adminKey.publicKey };
   } catch (error) {
     db.close();

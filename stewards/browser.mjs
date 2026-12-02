@@ -1,3 +1,4 @@
+import { inviteQrSvg } from '../sdk/qr.mjs';
 import { api, ApiError } from '../sdk/member.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { validPublicKey } from '../sdk/crypto.mjs';
@@ -8,6 +9,7 @@ import { byId, message, node } from '../sdk/ui.mjs';
 const stewardFetch = (url, options) => fetch(url, { ...options, credentials: 'same-origin' });
 const get = (path, body) => api('', '/api/stewards/' + path, body, stewardFetch);
 let setup;
+let mintedBatch;
 let selected = new Set();
 let opened = [];
 let busy = false;
@@ -18,6 +20,8 @@ function updateControls() {
   byId('epoch-badge').textContent = active ? 'Epoch ' + active + ' active' : 'No active epoch';
   byId('open').textContent = outOfSync ? 'Resync Active Epoch Key' : 'Open Next Epoch & Sync Key to Coordinator';
   byId('open').disabled = busy || !setup;
+  byId('mint-invites').querySelector('button').disabled = busy || !setup;
+  for (const button of byId('invite-batches').querySelectorAll('button')) button.disabled = busy;
   byId('seal').disabled = busy || !active;
   byId('onboard').querySelector('button').disabled = busy || !setup;
   byId('decrypt').disabled = busy || !setup || selected.size !== setup.threshold;
@@ -112,6 +116,70 @@ function renderRevealed() {
   }));
 }
 
+async function loadInvites() {
+  const batches = await get('invites');
+  byId('invite-batches').replaceChildren(...batches.map(batch => {
+    const row = node('tr');
+    for (const value of [batch.batch_id.slice(0, 12), new Date(batch.expires_at * 1000).toLocaleString(),
+      batch.open, batch.claimed, batch.revoked]) row.append(node('td', String(value)));
+    row.firstChild.title = batch.batch_id;
+    const cell = node('td');
+    if (batch.open > 0) {
+      const revoke = node('button', 'Revoke unused', 'secondary compact');
+      revoke.disabled = busy;
+      revoke.addEventListener('click', () => action(async () => {
+        const result = await get('invites/revoke-batch', { batch_id: batch.batch_id });
+        if (mintedBatch?.batch_id === batch.batch_id) clearMintedCodes();
+        await loadInvites();
+        message('Revoked ' + result.revoked + ' unused invitation(s).');
+      }));
+      cell.append(revoke);
+    }
+    row.append(cell);
+    return row;
+  }));
+}
+function clearMintedCodes() {
+  mintedBatch = undefined;
+  byId('qr-cards').replaceChildren();
+  byId('minted-batch').hidden = true;
+}
+function renderMintedCards() {
+  byId('qr-cards').replaceChildren(...mintedBatch.invites.map(({ url }, index) => {
+    const card = node('article', undefined, 'qr-card');
+    const qr = node('div', undefined, 'invite-qr');
+    qr.innerHTML = inviteQrSvg(url);
+    card.append(node('strong', setup.deploymentId, 'wrap'), qr,
+      node('p', 'Scan to join. Save your 12-word recovery phrase.'),
+      node('small', 'Card ' + mintedBatch.batch_id.slice(0, 8) + ' · ' + (index + 1)),
+      node('small', 'Expires ' + new Date(mintedBatch.expires_at * 1000).toLocaleDateString()));
+    return card;
+  }));
+  byId('minted-batch').hidden = false;
+}
+byId('mint-invites').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    mintedBatch = await get('invites', {
+      count: Number(byId('invite-count').value), expires_in_hours: Number(byId('invite-expiry').value),
+    });
+    renderMintedCards();
+    await loadInvites();
+  });
+});
+byId('print-invites').addEventListener('click', () => window.print());
+byId('clear-invites').addEventListener('click', clearMintedCodes);
+byId('download-invites').addEventListener('click', () => {
+  if (!mintedBatch) return;
+  const blob = new Blob([mintedBatch.invites.map(invite => invite.url).join('\n') + '\n'], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const link = node('a');
+  link.href = url;
+  link.download = 'invites-' + mintedBatch.batch_id.slice(0, 12) + '.txt';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
 byId('open').addEventListener('click', () => action(async () => {
   const active = setup.active_epoch;
   const epoch = active && active !== setup.directory_epoch ? active : (active ?? 0) + 1;
@@ -164,8 +232,8 @@ byId('clear').addEventListener('click', () => {
   updateControls();
   message('');
 });
-byId('refresh').addEventListener('click', () => action(() => Promise.all([loadSetup(), loadMembers()])));
-await action(() => Promise.all([loadSetup(), loadMembers()]));
+byId('refresh').addEventListener('click', () => action(() => Promise.all([loadSetup(), loadMembers(), loadInvites()])));
+await action(() => Promise.all([loadSetup(), loadMembers(), loadInvites()]));
 setInterval(() => {
-  if (!busy) loadMembers().catch(() => {}); // Explicit refresh reports service errors.
+  if (!busy) Promise.all([loadMembers(), loadInvites()]).catch(() => {}); // Explicit refresh reports service errors.
 }, 5000);

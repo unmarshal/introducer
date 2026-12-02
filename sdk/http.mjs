@@ -26,13 +26,13 @@ export function fields(value, required, optional = []) {
 export function validated(fn) {
   try { return fn(); } catch (error) { throw new HttpError(400, error.message); }
 }
-export async function readJson(req) {
+export async function readJson(req, maxBytes = 24 * 1024) {
   demand(/^application\/json(?:\s*;|$)/iu.test(req.headers['content-type'] ?? ''), 'Expected application/json', 415);
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 24 * 1024) {
+    if (size > maxBytes) {
       req.destroy();
       throw new HttpError(413, 'Request is too large');
     }

@@ -11,13 +11,13 @@ import { startCoordinator } from './coordinator-process.mjs';
 import { startStewards } from '../stewards/server.mjs';
 import { startPwa } from '../pwa/serve.mjs';
 import {
-  blindRenewal, decodePhrase, digest, directoryIdentity, generatePhrase, hex, importEpochKey,
+  blindRenewal, inviteCodeHash, decodePhrase, digest, directoryIdentity, generatePhrase, hex, importEpochKey,
   issueRequest, lookupRequest, membershipCommitment, publicKey, randomBytes, signAdminRequest, signValue, unblindRenewal, unhex, verifyValue,
 } from '../sdk/crypto.mjs';
 import { listen, send } from '../sdk/http.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
-import { api, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import { api, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
 import { communityClient } from '../sdk/community.mjs';
 import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from '../sdk/zk.mjs';
 
@@ -183,6 +183,8 @@ try {
     assert.equal(digest(bytes), hash);
   }
   for (const [url, method, origin, status] of [
+    [directory.url + '/api/directory/claim', 'POST', pwa.url, 204],
+    [directory.url + '/api/directory/claim', 'POST', coord.url, 403],
     [directory.url + '/api/directory/issue', 'POST', pwa.url, 204],
     [directory.url + '/api/directory/issue', 'POST', coord.url, 403],
     [directory.url + '/api/stewards/setup', 'GET', pwa.url, 405],
@@ -235,7 +237,39 @@ try {
   const coordinatorPath = join(root, 'coordinator', 'coordinator.sqlite');
   const people = [];
   const communitySecrets = [];
-  async function onboard(person_ref) {
+  const inviteCodes = [];
+  async function mint(body) {
+    const result = await steward('invites', body);
+    inviteCodes.push(...result.invites.map(invite => invite.code));
+    for (const invite of result.invites) {
+      assert.match(invite.code, /^[0-9a-f]{32}$/u);
+      assert.equal(invite.url, pwa.url + '/#invite=' + invite.code);
+    }
+    return result;
+  }
+  const batch = await mint({ count: 3 });
+  assert.equal(batch.expires_at - batch.created_at, 168 * 3600);
+  const revokedBatch = await mint({ count: 2, expires_in_hours: 1 });
+  assert.deepEqual(await steward('invites/revoke-batch', { batch_id: revokedBatch.batch_id }),
+    { batch_id: revokedBatch.batch_id, revoked: 2 });
+  assert.deepEqual(await steward('invites/revoke-batch', { batch_id: revokedBatch.batch_id }),
+    { batch_id: revokedBatch.batch_id, revoked: 0 });
+  await assert.rejects(claimInvite(config, randomBytes(16), revokedBatch.invites[0].code, memberFetch),
+    expectHttp(403, /^Invite invalid or expired$/u));
+  await assert.rejects(claimInvite(config, randomBytes(16), '00'.repeat(16), memberFetch),
+    expectHttp(403, /^Invite invalid or expired$/u));
+  const unsignedKey = publicKey(randomBytes(32));
+  await assert.rejects(dir('claim', { invite_code: batch.invites[0].code, auth_pubkey: unsignedKey, auth_sig: '00'.repeat(64) }),
+    expectHttp(401, /signature/u));
+  await assert.rejects(dir('claim', { invite_code: batch.invites[0].code, auth_pubkey: {}, auth_sig: null }),
+    expectHttp(401, /signature/u));
+  await assert.rejects(api(directory.url, '/api/stewards/invites', { count: 1 },
+    (url, options) => fetch(url, { ...options, headers: { ...options.headers, Origin: pwa.url } })), expectHttp(403, /Steward origin/u));
+  for (const body of [{ count: 0 }, { count: 201 }, { count: 1, named: [] }]) {
+    await assert.rejects(steward('invites', body), expectHttp(400, /count|both/u));
+  }
+
+  async function onboard(person_ref, kind = 'manual') {
     const phrase = generatePhrase();
     const entropy = decodePhrase(phrase);
     assert.equal(entropy.length, 16);
@@ -244,16 +278,27 @@ try {
     const escrow = await encryptEscrow(D, setup.PK_stewards, { person_ref, pseudonym_id });
     assert(!escrow.ciphertext_hex.includes(Buffer.from(person_ref).toString('hex')));
     await assert.rejects(steward('onboard', { pseudonym_id, auth_pubkey, escrow, person_ref }), expectHttp(400, /fields/u));
-    assert.deepEqual(await steward('onboard', { pseudonym_id, auth_pubkey, escrow }), { pseudonym_id, standing: 'active' });
+    if (kind === 'named') {
+      const named = await mint({ named: [{ pseudonym_id, escrow }] });
+      await assert.rejects(steward('onboard', { pseudonym_id, auth_pubkey, escrow }), expectHttp(409, /Pseudonym collision/u));
+      assert.deepEqual(await claimInvite(config, entropy, named.invites[0].code, memberFetch), { pseudonym_id, standing: 'active' });
+    } else {
+      assert.deepEqual(await steward('onboard', { pseudonym_id, auth_pubkey, escrow }), { pseudonym_id, standing: 'active' });
+    }
     const person = { person_ref, phrase, entropy, seed, auth_pubkey, pseudonym_id, escrow };
     people.push(person);
     assert.deepEqual(await lookupMember(config, entropy, memberFetch), { pseudonym_id, standing: 'active' });
     return person;
   }
   const alice = await onboard('Alice Example');
-  const bob = await onboard('Bob Example');
+  const bob = await onboard('Bob Example', 'named');
   assert.equal((await steward('escrow')).length, 2);
   assert.equal(directory.db.prepare('SELECT COUNT(*) AS n FROM members').get().n, 2);
+  const unusedCode = batch.invites[1].code;
+  directory.db.prepare('UPDATE invites SET expires_at = 0 WHERE code_hash = ?').run(inviteCodeHash(D, unusedCode));
+  await assert.rejects(claimInvite(config, randomBytes(16), unusedCode, memberFetch), expectHttp(403, /^Invite invalid or expired$/u));
+  directory.db.prepare('UPDATE invites SET expires_at = ? WHERE code_hash = ?').run(batch.expires_at, inviteCodeHash(D, unusedCode));
+
 
   const { nonce } = await dir('challenge', { auth_pubkey: alice.auth_pubkey });
   const lookup = { auth_pubkey: alice.auth_pubkey, nonce };
@@ -266,7 +311,7 @@ try {
   function privacy() {
     const names = people.map(person => person.person_ref);
     const fingerprints = people.flatMap(person => [person.phrase, hex(person.entropy)]);
-    const directoryForbidden = [...names, ...fingerprints,
+    const directoryForbidden = [...inviteCodes, ...names, ...fingerprints,
       ...people.flatMap(person => [1, 2].map(epoch => membershipCommitment(person.entropy, D, epoch)))];
     inspectDb(directoryPath, {
       settings: ['name', 'value'], members: ['pseudonym_id', 'auth_pubkey', 'standing', 'created_at'],
@@ -274,6 +319,7 @@ try {
       escrow_blobs: ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex', 'created_at'],
       epoch_keys: ['epoch', 'spki', 'private_key', 'key_id', 'opens', 'closes', 'board_key'],
       challenges: ['nonce', 'auth_pubkey', 'expires'],
+      invites: ['code_hash', 'batch_id', 'status', 'pseudonym_id', 'escrow_blob_id', 'claimed_auth_pubkey', 'created_at', 'expires_at', 'claimed_at'],
     }, directoryForbidden);
     const boardKeys = directory.db.prepare('SELECT board_key FROM epoch_keys').all().map(row => row.board_key);
     inspectDb(coordinatorPath, {
@@ -291,7 +337,7 @@ try {
         'resp_accepted', 'committed', 'req_acked', 'resp_acked', 'created_at'],
       polls: ['poll_id', 'epoch', 'option_count', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       votes: ['epoch', 'poll_id', 'nullifier', 'option_index'],
-    }, [...names, ...fingerprints, ...people.flatMap(person => [person.pseudonym_id, person.auth_pubkey]),
+    }, [...inviteCodes, ...names, ...fingerprints, ...people.flatMap(person => [person.pseudonym_id, person.auth_pubkey]),
       ...communitySecrets, ...boardKeys]);
   }
   privacy();
@@ -367,7 +413,46 @@ try {
   assert.deepEqual((await snapshot(1)).checkpoint, first.checkpoint);
   console.log('Epoch 1 RSA-PSS blind issuance, lost reply, retry priority, shuffled seal and committed checkpoint passed');
 
-  const carol = await onboard('Carol Example');
+  const carolPhrase = generatePhrase();
+  const carolEntropy = decodePhrase(carolPhrase);
+  const carolIdentity = directoryIdentity(carolEntropy, D);
+  const carolInvite = batch.invites[0].code;
+  const [claimed, retried] = await Promise.all([
+    claimInvite(config, carolEntropy, carolInvite, memberFetch),
+    claimInvite(config, carolEntropy, carolInvite, memberFetch),
+  ]);
+  assert.deepEqual(retried, claimed);
+  assert.equal(claimed.standing, 'active');
+  assert.match(claimed.pseudonym_id, /^[0-9a-f]{32}$/u);
+  const carol = { person_ref: 'Carol Example', phrase: carolPhrase, entropy: carolEntropy,
+    ...carolIdentity, pseudonym_id: claimed.pseudonym_id };
+  people.push(carol);
+  await assert.rejects(claimInvite(config, randomBytes(16), carolInvite, memberFetch), expectHttp(409, /^Invite already used$/u));
+  await assert.rejects(claimInvite(config, carolEntropy, batch.invites[1].code, memberFetch), expectHttp(409, /already registered/u));
+  // Retry remains valid after invite expiry and reflects current standing.
+  directory.db.prepare('UPDATE invites SET expires_at = 0 WHERE code_hash = ?').run(inviteCodeHash(D, carolInvite));
+  assert.deepEqual(await claimInvite(config, carolEntropy, carolInvite, memberFetch), claimed);
+  directory.db.prepare('UPDATE invites SET expires_at = ? WHERE code_hash = ?').run(batch.expires_at, inviteCodeHash(D, carolInvite));
+  const batches = await steward('invites');
+  assert.deepEqual(batches.find(row => row.batch_id === batch.batch_id), {
+    batch_id: batch.batch_id, created_at: batch.created_at, expires_at: batch.expires_at,
+    total: 3, open: 2, claimed: 1, revoked: 0,
+  });
+  assert.equal(batches.find(row => row.batch_id === revokedBatch.batch_id).revoked, 2);
+  for (const code of inviteCodes) assert(!JSON.stringify(batches).includes(code));
+  assert(batches.every((row, index) => index === 0 || batches[index - 1].created_at >= row.created_at));
+  assert.deepEqual(await steward('invites/revoke-batch', { batch_id: batch.batch_id }), { batch_id: batch.batch_id, revoked: 2 });
+  assert.deepEqual(await claimInvite(config, carolEntropy, carolInvite, memberFetch), claimed);
+
+  // A conflict in the second named entry rolls back the first invite and escrow too.
+  const reserved = { pseudonym_id: newPseudonym() };
+  reserved.escrow = await encryptEscrow(D, setup.PK_stewards, { ...reserved, person_ref: 'Reserved member' });
+  const before = directory.db.prepare('SELECT COUNT(*) AS n FROM invites').get().n;
+  await assert.rejects(steward('invites', { named: [reserved, { pseudonym_id: bob.pseudonym_id, escrow: bob.escrow }] }),
+    expectHttp(409, /Pseudonym collision/u));
+  assert.equal(directory.db.prepare('SELECT COUNT(*) AS n FROM invites').get().n, before);
+  assert.equal(directory.db.prepare('SELECT 1 FROM escrow_blobs WHERE blob_id = ?').get(reserved.escrow.blob_id), undefined);
+  console.log('Bearer and named invites, revocation, atomic rollback, concurrent retry, expiry and double-spend checks passed');
   assert.equal((await enrollMember(config, epoch1, carol.entropy, carol.pseudonym_id, memberFetch)).status, 'accepted');
   assert.equal((await seal(1)).added, 1);
   const rolling = await snapshot(1);
@@ -629,6 +714,13 @@ try {
     assert.equal(hidden.hidden, true);
     assert.deepEqual(await coordinator('epochs/1/' + route), []);
   }
+  const invitedCommunity = communityClient(config, epoch2, carol.entropy, boardKey2, communityFetch);
+  const invitedPost = { category: 'Mentorship', title: 'Invited member offering feedback', body: 'Bring a draft to discuss.' };
+  communitySecrets.push(...Object.values(invitedPost));
+  const invitedResult = await invitedCommunity.postBoard(invitedPost);
+  assert(await verifyProof(requests.get('/v1/board/posts').proof));
+  assert((await invitedCommunity.board()).some(post => post.post_id === invitedResult.post_id && post.own));
+  console.log('Bearer invite to blind issuance, redemption, seal and real Groth16 board post passed');
   privacy();
   console.log('Coordinator restart, phrase-only restore, signed moderation and final schema, row and WAL privacy checks passed');
   console.log('All end-to-end assertions passed');

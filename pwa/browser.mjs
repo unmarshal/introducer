@@ -1,7 +1,7 @@
 import {
   canonical, decodePhrase, derive, directoryIdentity, generatePhrase, hex, isHex, randomBytes, unhex, utf8ToBytes,
 } from '../sdk/crypto.mjs';
-import { api, ApiError, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import { api, ApiError, claimInvite, extractInviteCode, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
 import { trustManifest } from '../sdk/history.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
@@ -9,6 +9,8 @@ import { openPins, readPin, savePin } from './pins.mjs';
 import { communityUi } from './community-ui.mjs';
 
 let config;
+let pendingInvite;
+let inviteNotice;
 let pins;
 let entropy;
 let confirmation;
@@ -51,10 +53,12 @@ function resetPhraseForm() {
 function activate(material, saved = false) {
   entropy = material;
   keepOnDevice = saved;
+  inviteNotice = undefined;
   resetPhraseForm();
   const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
   seed.fill(0);
   byId('auth-key').value = auth_pubkey;
+  byId('manual-onboarding').hidden = Boolean(pendingInvite);
   byId('access').hidden = true;
   byId('identity').hidden = false;
   byId('renew').disabled = false;
@@ -155,6 +159,9 @@ function renderHistory(results, active) {
     return row;
   }));
 }
+function membershipMessage(text, error = false) {
+  message([inviteNotice, text].filter(Boolean).join(' '), error || Boolean(inviteNotice));
+}
 async function refresh(manual = false) {
   if (locked() || busy) return;
   busy = true;
@@ -175,8 +182,33 @@ async function refresh(manual = false) {
     byId('pin-note').textContent = persisted ? 'Verified checkpoints are pinned on this device.' :
       'Local pin storage is unavailable. Verification applies to the history just fetched.';
     byId('pin-note').hidden = false;
+    let member = await lookupMember(config, entropy);
+    if (pendingInvite) {
+      try {
+        member = await claimInvite(config, entropy, pendingInvite);
+        pendingInvite = undefined;
+        byId('invite-banner').hidden = true;
+      } catch (error) {
+        const terminal = error instanceof ApiError && (error.status === 403 ||
+          (error.status === 409 && ['Directory public key already registered', 'Invite already used'].includes(error.message)));
+        if (terminal) {
+          pendingInvite = undefined;
+          if (error.status === 409 && error.message === 'Directory public key already registered') {
+            member = await lookupMember(config, entropy);
+          }
+          inviteNotice = error.message + '. ' + (member.standing === 'unregistered'
+            ? 'Ask a steward for a new invitation.' : 'Continuing with your existing membership.');
+          byId('invite-banner').hidden = true;
+        } else {
+          throw error;
+        }
+      }
+    }
+    byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
+    byId('manual-onboarding').hidden = member.standing !== 'unregistered';
     if (!active) {
       badge('Waiting for an epoch');
+      membershipMessage('Registration checked. Waiting for a steward to open an epoch.');
       return;
     }
 
@@ -185,11 +217,9 @@ async function refresh(manual = false) {
     const status = included
       ? (results.slice(0, -1).some(result => result.included) ? 'Renewed in Epoch ' : 'Enrolled in Epoch ') + active
       : null;
-    const member = await lookupMember(config, entropy);
-    byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
     if (included) {
       badge(status);
-      message(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
+      membershipMessage(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
       if (!boardKeys.has(active)) {
         let key = await cachedBoardKey(active);
         if (!key && member.standing === 'active') {
@@ -206,10 +236,10 @@ async function refresh(manual = false) {
       }
     } else if (member.standing === 'unregistered') {
       badge('Awaiting onboarding');
-      message('Share your public key with the registrar to activate enrollment.');
+      membershipMessage(inviteNotice ? '' : 'Share your public key with the registrar to activate enrollment.');
     } else if (member.standing === 'revoked') {
       badge('Revoked — excluded from Epoch ' + active, true);
-      message('');
+      membershipMessage('');
     } else {
       let redemption = 'accepted';
       if (manual || redeemedEpoch !== active) {
@@ -230,11 +260,11 @@ async function refresh(manual = false) {
       if (redemption !== 'accepted' && redemption !== 'already-enrolled') throw new Error('Redemption returned ' + redemption);
       redeemedEpoch = active;
       badge('Awaiting seal · Epoch ' + active);
-      message('Redemption received. Membership will appear after the next Coordinator seal.');
+      membershipMessage('Redemption received. Membership will appear after the next Coordinator seal.');
     }
   } catch (error) {
     badge('Membership check interrupted', true);
-    message(error.message, true);
+    membershipMessage(error.message, true);
   } finally {
     busy = false;
     byId('renew').disabled = locked();
@@ -333,6 +363,11 @@ byId('copy').addEventListener('click', async () => {
   }
 });
 async function initialize() {
+  pendingInvite = extractInviteCode(window.location.hash);
+  if (pendingInvite) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    byId('invite-banner').hidden = false;
+  }
   config = await api('', './community.json');
   byId('community').textContent = config.communityName;
   document.title = config.communityName + ' · Introducer';

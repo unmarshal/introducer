@@ -2,15 +2,16 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { digest, hex, publicKey, randomBytes, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
-import { coordinatorEndpoint } from '../sdk/member.mjs';
+import { claimRequest, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
+import { claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
 import { loadAdminKey } from '../stewards/admin-key.mjs';
-import { decideIssuance, decideLookup, decideOpenEpoch } from '../stewards/core.mjs';
+import { decideClaim, parseMintInvitesRequest, parseAutoSealInterval, decideIssuance, decideLookup, decideOpenEpoch } from '../stewards/core.mjs';
 import {
   createStewards, decryptEscrow, encryptEscrow, makeDecryptionShare, MAX_STEWARDS,
   parseQuorumPolicy, signRevocation, verifyRevocationQuorum,
 } from '../sdk/escrow.mjs';
 import { listen, send } from '../sdk/http.mjs';
+import { inviteQrSvg } from '../sdk/qr.mjs';
 import { startStewards } from '../stewards/server.mjs';
 
 // Coordinator routes preserve the base path and the exact escaped signing path.
@@ -369,3 +370,213 @@ console.log('Configurable quorum encryption, DLEQ, revocation, and boundary test
 }
 console.log('Steward startup, persistence, environment parsing, and policy mismatch tests passed');
 console.log('Coordinator endpoints, administrator keys, and pure functional core unit tests passed');
+
+// Invite domains, strict fragment parsing, signing and claim precedence.
+{
+  const code = 'ab'.repeat(16);
+  const entropy = new Uint8Array(16).fill(9);
+  const pub = publicKey(new Uint8Array(32).fill(1));
+  const other = publicKey(new Uint8Array(32).fill(2));
+  const codeHash = inviteCodeHash(D, code);
+  assert.equal(codeHash, hashValue(['proxeny-invite-v1', D, code]));
+  assert.notEqual(codeHash, inviteCodeHash(D + '-other', code));
+  assert.deepEqual(claimRequest(D, codeHash, pub), ['proxeny-invite-claim-v1', D, codeHash, pub]);
+  for (const invalid of ['', null, code.toUpperCase(), code + 'a', 'gg'.repeat(16)]) {
+    assert.throws(() => inviteCodeHash(D, invalid));
+  }
+  assert.throws(() => inviteCodeHash('', code));
+  for (const args of [['', codeHash, pub], [D, code, pub], [D, codeHash, '00'.repeat(32)]]) {
+    assert.throws(() => claimRequest(...args));
+  }
+  assert.equal(extractInviteCode('#invite=' + code), code);
+  for (const hash of [undefined, null, '', '#other=' + code, '#invite=' + code.toUpperCase(),
+    '#invite=', '#invite=bad', '#invite=' + code + '\n', '#invite=' + code + '&x=1', '#invite=%61' + code.slice(1)]) {
+    assert.equal(extractInviteCode(hash), null);
+  }
+  const result = { pseudonym_id: 'cd'.repeat(16), standing: 'active' };
+  assert.deepEqual(await claimInvite({ deploymentId: D, directoryUrl: 'https://directory.example' }, entropy, code,
+    async (url, options) => {
+      assert.equal(url, 'https://directory.example/api/directory/claim');
+      assert.equal(options.credentials, 'omit');
+      const body = JSON.parse(options.body);
+      assert.deepEqual(Object.keys(body).sort(), ['auth_pubkey', 'auth_sig', 'invite_code']);
+      assert.equal(body.invite_code, code);
+      assert(verifyValue(body.auth_pubkey, claimRequest(D, codeHash, body.auth_pubkey), body.auth_sig));
+      assert(!verifyValue(body.auth_pubkey, claimRequest(D + '-other', codeHash, body.auth_pubkey), body.auth_sig));
+      return new Response(JSON.stringify(result));
+    }), result);
+
+  const open = { status: 'open', pseudonym_id: null, expires_at: 200 };
+  const state = { invite: open, authPubkey: pub, existingMember: null, signatureValid: true, now: 100 };
+  assert.deepEqual(decideClaim(state), { action: 'claim', kind: 'bearer', pseudonym_id: null });
+  assert.deepEqual(decideClaim({ ...state, invite: { ...open, pseudonym_id: result.pseudonym_id } }),
+    { action: 'claim', kind: 'named', pseudonym_id: result.pseudonym_id });
+  const claimed = { ...open, status: 'claimed', claimed_auth_pubkey: pub, pseudonym_id: result.pseudonym_id };
+  for (const standing of ['active', 'revoked']) {
+    assert.deepEqual(decideClaim({ ...state, invite: claimed, existingMember: { standing }, now: 300 }),
+      { action: 'retry', pseudonym_id: result.pseudonym_id, standing });
+  }
+  assert.throws(() => decideClaim({ ...state, invite: claimed }), { status: 409, message: 'Claimed invite has no member' });
+  for (const invite of [open, null, { ...open, status: 'revoked' }, claimed]) {
+    assert.throws(() => decideClaim({ ...state, invite, authPubkey: other, existingMember: result }),
+      { status: 409, message: 'Directory public key already registered' });
+  }
+  for (const invite of [null, { ...open, status: 'revoked' }, { ...open, expires_at: 100 },
+    { ...open, expires_at: 99 }, { ...claimed, expires_at: 100 }]) {
+    assert.throws(() => decideClaim({ ...state, invite, authPubkey: other }), { status: 403, message: 'Invite invalid or expired' });
+  }
+  assert.throws(() => decideClaim({ ...state, invite: claimed, authPubkey: other }), { status: 409, message: 'Invite already used' });
+  for (const overrides of [{ signatureValid: false }, { signatureValid: 'true' }, { authPubkey: '00'.repeat(32) }]) {
+    assert.throws(() => decideClaim({ ...state, invite: claimed, existingMember: result, ...overrides }),
+      { status: 401, message: 'Directory signature is invalid' });
+  }
+  const svg = inviteQrSvg('https://example.org/#invite=' + code);
+  assert.match(svg, /^<svg xmlns="http:\/\/www.w3.org\/2000\/svg" viewBox="0 0 ([0-9]+) \1"/u);
+  assert.match(svg, /shape-rendering="crispEdges"/u);
+  assert.match(svg, /<path d="(?:M[0-9]+ [0-9]+h1v1h-1z)+" fill="black"\/><\/svg>$/u);
+  assert(!/script|href|style|image/u.test(svg));
+  assert(!svg.includes(code));
+}
+
+// Both batch variants enforce bounds, distinct identities and escrow validity.
+{
+  for (const count of [1, 200]) {
+    assert.deepEqual(parseMintInvitesRequest({ count }), { kind: 'bearer', count, expiresInHours: 168 });
+  }
+  for (const hours of [1, 8760]) assert.equal(parseMintInvitesRequest({ count: 1, expires_in_hours: hours }).expiresInHours, hours);
+  for (const body of [null, [], {}, { count: 0 }, { count: 201 }, { count: 1.5 }, { count: '1' },
+    { count: 1, named: [] }, { named: [] }, { named: null }, { named: [{}] }, { count: 1, extra: 1 },
+    ...[0, 8761, 1.5, '168', null].map(expires_in_hours => ({ count: 1, expires_in_hours }))]) {
+    assert.throws(() => parseMintInvitesRequest(body), { status: 400 });
+  }
+  const setup = createStewards({ threshold: 1, total: 1 });
+  const entry = { pseudonym_id: 'ab'.repeat(16) };
+  entry.escrow = await encryptEscrow(D, setup.PK_stewards, { ...entry, person_ref: 'Example member' });
+  assert.deepEqual(parseMintInvitesRequest({ named: [entry] }), { kind: 'named', named: [entry], expiresInHours: 168 });
+  const named = Array.from({ length: 200 }, (_, i) => ({
+    pseudonym_id: i.toString(16).padStart(32, '0'),
+    escrow: { ...entry.escrow, blob_id: i.toString(16).padStart(32, '0') },
+  }));
+  assert.equal(parseMintInvitesRequest({ named }).named.length, 200);
+  for (const entries of [[entry, entry], [...named, entry],
+    [entry, { ...entry, pseudonym_id: 'cd'.repeat(16) }],
+    [{ ...entry, pseudonym_id: 'bad' }], [{ ...entry, escrow: {} }],
+    [{ ...entry, escrow: { ...entry.escrow, iv_hex: 'bad' } }]]) {
+    assert.throws(() => parseMintInvitesRequest({ named: entries }), { status: 400 });
+  }
+}
+
+// Exercise timer lifecycle without wall-clock sleeps, including overlapping ticks.
+{
+  for (const [input, expected] of [[undefined, 0], ['0', 0], [0, 0], ['5', 5], [5, 5], ['168', 168]]) {
+    assert.equal(parseAutoSealInterval(input), expected);
+  }
+  for (const input of [null, true, '', '00', '05', '+5', '-5', '5.0', '5e0', ' 5', '5 ', '5\n',
+    1, 4, 5.1, Infinity, NaN, '9007199254740993', '2147484']) {
+    assert.throws(() => parseAutoSealInterval(input), /AUTO_SEAL_INTERVAL_SECONDS/u);
+  }
+  const root = mkdtempSync(join(tmpdir(), 'proxeny-auto-seal-'));
+  const originalSet = globalThis.setInterval;
+  const originalClear = globalThis.clearInterval;
+  const originalEnv = process.env.AUTO_SEAL_INTERVAL_SECONDS;
+  const originalError = console.error;
+  const timers = [];
+  const calls = [];
+  const errors = [];
+  let finish;
+  let started;
+  let responseMode = 'hold';
+  const probe = await listen(0, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push({ path: req.url, body: JSON.parse(Buffer.concat(chunks)) });
+    started?.();
+    if (responseMode === 'hold') await new Promise(resolve => { finish = resolve; });
+    send(res, responseMode === 'error' ? { error: 'test seal failure' } : { added: 0 }, responseMode === 'error' ? 503 : 200);
+  });
+  const services = [];
+  globalThis.setInterval = (callback, delay) => {
+    const timer = { callback, delay, referenced: true, cleared: false, unref() { this.referenced = false; } };
+    timers.push(timer);
+    return timer;
+  };
+  globalThis.clearInterval = timer => { if (timer) timer.cleared = true; };
+  console.error = value => errors.push(value);
+  try {
+    process.env.AUTO_SEAL_INTERVAL_SECONDS = '05';
+    await assert.rejects(startStewards({ port: 0, dataDir: root }), /AUTO_SEAL_INTERVAL_SECONDS/u);
+    assert(!existsSync(join(root, 'directory.sqlite')));
+    const disabled = await startStewards({ port: 0, dataDir: join(root, 'off'), autoSealIntervalSeconds: 0 });
+    services.push(disabled);
+    assert.equal(timers.length, 0);
+    process.env.AUTO_SEAL_INTERVAL_SECONDS = '5';
+    const service = await startStewards({ port: 0, dataDir: join(root, 'on'), coordinatorUrl: probe.url });
+    services.push(service);
+    const [timer] = timers;
+    assert.equal(timer.delay, 5000);
+    assert.equal(timer.referenced, false);
+    await timer.callback();
+    assert.equal(calls.length, 0);
+    service.db.prepare('INSERT INTO settings VALUES (?, ?)').run('active_epoch', '1');
+    const requestStarted = new Promise(resolve => { started = resolve; });
+    const inFlight = timer.callback();
+    await requestStarted;
+    await timer.callback();
+    assert.equal(calls.length, 1);
+    finish();
+    await inFlight;
+    assert.deepEqual(calls[0], { path: '/v1/admin/seal', body: { epoch: 1 } });
+    responseMode = 'error';
+    await timer.callback();
+    assert.match(errors[0], /Auto-seal failed: test seal failure/u);
+    responseMode = 'ok';
+    await timer.callback();
+    assert.equal(calls.length, 3);
+    await new Promise(resolve => service.server.close(resolve));
+    assert.equal(timer.cleared, true);
+    service.db.close();
+    services.pop();
+  } finally {
+    finish?.();
+    globalThis.setInterval = originalSet;
+    globalThis.clearInterval = originalClear;
+    console.error = originalError;
+    if (originalEnv === undefined) delete process.env.AUTO_SEAL_INTERVAL_SECONDS;
+    else process.env.AUTO_SEAL_INTERVAL_SECONDS = originalEnv;
+    for (const service of services) {
+      await new Promise(resolve => service.server.close(resolve));
+      service.db.close();
+    }
+    await new Promise(resolve => probe.server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+console.log('Invite crypto, claim precedence, batch parsing, QR SVG and auto-seal lifecycle tests passed');
+
+// An existing directory gains the STRICT invite table without changing its members.
+{
+  const dataDir = mkdtempSync(join(tmpdir(), 'proxeny-invite-migration-'));
+  let service;
+  try {
+    const options = { port: 0, dataDir, D, autoSealIntervalSeconds: 0 };
+    service = await startStewards(options);
+    service.db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)')
+      .run('ef'.repeat(16), publicKey(new Uint8Array(32).fill(7)), 'active', 100);
+    service.db.exec('DROP TABLE invites');
+    const original = service.db.prepare('SELECT * FROM members').all();
+    await new Promise(resolve => service.server.close(resolve));
+    service.db.close();
+    service = await startStewards(options);
+    assert.deepEqual(service.db.prepare('SELECT * FROM members').all(), original);
+    assert.equal(service.db.prepare("SELECT strict FROM pragma_table_list WHERE name = 'invites'").get().strict, 1);
+    assert.equal(service.db.prepare('SELECT COUNT(*) AS n FROM invites').get().n, 0);
+    assert(service.db.prepare("SELECT name FROM sqlite_schema WHERE name = 'invites_by_batch'").get());
+  } finally {
+    if (service) {
+      await new Promise(resolve => service.server.close(resolve));
+      service.db.close();
+    }
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+console.log('Existing directory invite-schema migration passed');

@@ -31,6 +31,7 @@
     <button id="lock" type="button" class="secondary compact member-lock" hidden>Lock</button>
     <div class="layout" id="membership-panel" role="tabpanel" aria-labelledby="tab-membership">
       <section class="card" id="access">
+          <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
         <h2>Unlock membership</h2>
         <form id="restore">
           <label for="phrase">12-word recovery phrase</label>
@@ -50,9 +51,11 @@
       </section>
       <section class="card" id="identity" hidden>
         <h2>Directory identity</h2>
-        <label for="auth-key">Onboarding public key</label>
-        <div class="input-action"><input id="auth-key" class="mono" readonly><button id="copy" type="button" class="secondary">Copy</button></div>
-        <p class="hint">Share this public key with a registrar to join.</p>
+        <div id="manual-onboarding">
+          <label for="auth-key">Onboarding public key</label>
+          <div class="input-action"><input id="auth-key" class="mono" readonly><button id="copy" type="button" class="secondary">Copy</button></div>
+          <p class="hint">For manual registration, share this public key with a registrar.</p>
+        </div>
         <div class="field-row"><span>Directory pseudonym</span><code id="pseudonym">Awaiting registration</code></div>
         <form id="save" class="divider">
           <label for="save-passphrase">Save on this device <span class="muted">(optional)</span></label>

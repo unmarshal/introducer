@@ -11,6 +11,7 @@
     "@semaphore-protocol/proof": "4.14.0",
     "@zk-kit/baby-jubjub": "1.0.3",
     "@zk-kit/lean-imt": "2.2.5",
-    "poseidon-lite": "0.3.0"
+    "poseidon-lite": "0.3.0",
+    "qrcode-generator": "2.0.4"
   }
 }

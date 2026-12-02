@@ -1,5 +1,5 @@
 import {
-  blindRenewal, directoryIdentity, importEpochKey, isHex, issueRequest, lookupRequest, membershipCommitment, requireValue, signValue,
+  blindRenewal, claimRequest, inviteCodeHash, directoryIdentity, importEpochKey, isHex, issueRequest, lookupRequest, membershipCommitment, requireValue, signValue,
   unblindRenewal,
 } from './crypto.mjs';
 import { trustManifest, verifySnapshot } from './history.mjs';
@@ -107,4 +107,21 @@ export async function checkMembership(config, manifest, entropy, epoch, pin, fet
   const snapshot = await api(coordinatorEndpoint(config.coordinatorUrl, '/epochs/' + epoch + '/snapshot'), '', undefined, fetcher);
   return { ...verifySnapshot(manifest, epoch, snapshot, membershipCommitment(entropy, manifest.D, epoch), pin),
     members: snapshot.members };
+}
+
+export function extractInviteCode(hash) {
+  if (typeof hash !== 'string') return null;
+  const code = hash.startsWith('#invite=') ? hash.slice(8) : null;
+  return isHex(code, 16) ? code : null;
+}
+
+export async function claimInvite(config, entropy, inviteCode, fetcher) {
+  const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
+  try {
+    const codeHash = inviteCodeHash(config.deploymentId, inviteCode);
+    const auth_sig = signValue(seed, claimRequest(config.deploymentId, codeHash, auth_pubkey));
+    return await api(config.directoryUrl, '/api/directory/claim', { invite_code: inviteCode, auth_pubkey, auth_sig }, fetcher);
+  } finally {
+    seed.fill(0);
+  }
 }

@@ -40,6 +40,12 @@ The demo builds `target/debug/proxeny-coordinator` and starts the Member PWA at 
 3. Seal the Coordinator's pending admissions and verify inclusion in the PWA.
 4. To exercise exclusion, recover the member's escrow with three steward shares, revoke standing, and open the next epoch.
 
+For QR onboarding, mint a bearer batch in **Bearer invites & QR cards**, then print the cut-out sheet or download its URLs. The default is 20 cards expiring in 168 hours. Opening a card's URL removes its secret fragment from browser history immediately; after phrase confirmation, the PWA claims the invitation and proceeds through blind issuance and redemption to **Awaiting seal**. Codes remain only in the current console session and are returned once; **Clear minted codes** removes them from the console, while **Revoke unused** invalidates unclaimed cards in a batch.
+
+`POST /api/stewards/invites` also accepts `{ named: [{ pseudonym_id, escrow }], expires_in_hours }` instead of `count` to reserve pseudonyms with encrypted escrow. Bearer invitations create pseudonyms at claim time and have no person-reference escrow. The Directory stores only deployment-bound invite hashes; retries by the claiming key remain valid after expiry and return current standing.
+
+Auto-seal is opt-in: set `AUTO_SEAL_INTERVAL_SECONDS=30` on the Steward service (or pass `autoSealIntervalSeconds: 30` to `startStewards`). Unset or `0` disables it. Enabled intervals must be canonical integers from 5 through 2147483 seconds. The timer seals the active epoch, skips overlapping timer requests, logs failures, and stops when the server closes. Invite URLs use `COORDINATOR_CLIENT_ORIGIN`; redemption uses the PWA's configured `coordinatorUrl`, including tenant paths.
+
 `just demo --reuse` retains state under `.demo-data/reuse`; the default fresh run removes its temporary state on exit. The demo persists the Coordinator administration key in the Steward data directory and pins its public key at Coordinator startup. `STEWARD_ADMIN_SEED` can supply a 32-byte lowercase hex seed; it must match any previously persisted key.
 
 The demo stores all five disposable steward shares together. Independent steward custody is required outside this local demonstration. The current PWA supports local password wrapping; recovery requires the phrase and an authenticated deployment configuration.

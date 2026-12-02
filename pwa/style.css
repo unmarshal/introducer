@@ -107,3 +107,22 @@ td code { font-size: .75rem; }
 .poll-option { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px 12px; align-items: center; margin-top: 5px; }
 .poll-option button { justify-self: start; overflow-wrap: anywhere; text-align: start; }
 .poll-option progress { grid-column: 1 / -1; width: 100%; height: 8px; accent-color: var(--accent); }
+.qr-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-block: 20px; }
+.qr-card { display: flex; flex-direction: column; align-items: center; gap: 8px; border: 1px dashed #777; padding: 14px; text-align: center; color: #000; background: #fff; break-inside: avoid; }
+.qr-card p { font-size: 14px; }
+.qr-card small { font-size: 11px; }
+.invite-qr { width: 180px; max-width: 100%; }
+.invite-qr svg { display: block; width: 100%; height: auto; }
+@media print {
+  @page { margin: 12mm; }
+  body.steward-console { background: white; min-width: 0; }
+  .steward-console > :not(main),
+  .steward-console main > :not(.layout),
+  .steward-console .layout > :not(#invite-section),
+  #invite-section > :not(#minted-batch),
+  #minted-batch > :not(#qr-cards) { display: none !important; }
+  .steward-console :is(main, .layout, #invite-section, #minted-batch) { display: block; margin: 0; padding: 0; border: 0; max-width: none; }
+  .qr-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0; }
+  .qr-card { padding: 4mm; break-inside: avoid-page; }
+  .invite-qr { width: 42mm; }
+}

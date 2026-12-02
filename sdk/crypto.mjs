@@ -168,6 +168,19 @@ export function verifyValue(key, value, signature) {
   }
 }
 
+export function inviteCodeHash(D, code) {
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(isHex(code, 16), 'Invalid invite code');
+  return hashValue(['proxeny-invite-v1', D, code]);
+}
+
+export function claimRequest(D, codeHash, authPubkey) {
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(isHex(codeHash, 32), 'Invalid invite hash');
+  requireValue(validPublicKey(authPubkey), 'Invalid directory public key');
+  return ['proxeny-invite-claim-v1', D, codeHash, authPubkey];
+}
+
 export const lookupRequest = (D, authPubkey, nonce) =>
   ['renewal-lookup-v1', D, authPubkey, nonce];
 
