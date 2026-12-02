@@ -32,7 +32,7 @@
     {
       packages = forAll (
         _: p: {
-          inherit (p) proxeny-coordinator pwa;
+          inherit (p) proxeny-coordinator proxeny-stewards pwa;
           default = p.proxeny-coordinator;
         }
       );

@@ -85,6 +85,33 @@ let
       await build({ pwaDir: process.env.out, stewardDir: process.env.TMPDIR + "/stewards-ui" });
     '
   '';
+
+  proxeny-stewards =
+    pkgs.runCommand "proxeny-stewards"
+      (
+        webInputs
+        // {
+          meta.mainProgram = "proxeny-stewards";
+        }
+      )
+      ''
+        ${prepareWeb}
+        app="$out/share/proxeny-stewards"
+        mkdir -p "$app/pwa" "$app/stewards/dist" "$out/bin"
+        cp package.json "$app/package.json"
+        cp -r sdk "$app/sdk"
+        cp -r stewards/* "$app/stewards/"
+        cp pwa/style.css "$app/pwa/style.css"
+        ln -s ${nodeModules}/node_modules "$app/node_modules"
+        "$ROLLDOWN_BIN" stewards/browser.mjs \
+          --platform browser --format esm --minify \
+          --file "$app/stewards/dist/stewards.js"
+        cat > "$out/bin/proxeny-stewards" <<EOF
+        #!${pkgs.runtimeShell}
+        exec ${pkgs.nodejs_24}/bin/node "$app/stewards/server.mjs" "\$@"
+        EOF
+        chmod +x "$out/bin/proxeny-stewards"
+      '';
 in
 {
   inherit
@@ -92,10 +119,11 @@ in
     nodeModules
     rolldown
     pwa
+    proxeny-stewards
     ;
 
   checks = {
-    inherit pwa;
+    inherit pwa proxeny-stewards;
     stewards-test =
       pkgs.runCommand "proxeny-stewards-test"
         (
