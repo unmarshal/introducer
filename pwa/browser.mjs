@@ -23,6 +23,7 @@ let pendingRefresh;
 let refreshDelay = 10_000;
 let redeemedEpoch = null;
 let storageKey;
+let sessionKey;
 let community;
 let communityEpoch;
 let keepOnDevice = false;
@@ -56,9 +57,39 @@ function resetPhraseForm() {
   byId('unlock').hidden = true;
   restoreButton.textContent = 'Restore phrase';
 }
-function activate(material, saved = false) {
+function parseTabSession(raw, expectedManifest) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.manifest !== expectedManifest) return null;
+    if (!isHex(parsed.entropy, 16) || typeof parsed.saved !== 'boolean') return null;
+    return {
+      entropy: unhex(parsed.entropy, 16),
+      persistence: parsed.saved ? 'saved' : 'ephemeral',
+    };
+  } catch {
+    return null;
+  }
+}
+function saveTabSession(material, persistence) {
+  try {
+    sessionStorage.setItem(sessionKey, JSON.stringify({
+      manifest: config.manifestFingerprint,
+      entropy: hex(material),
+      saved: persistence === 'saved',
+    }));
+  } catch { /* Restricted storage falls back to in-memory unlock only. */ }
+}
+function clearTabSession() {
+  try {
+    sessionStorage.removeItem(sessionKey);
+  } catch { /* Ignore unavailable sessionStorage. */ }
+}
+function activate(material, { persistence = 'ephemeral', tab = 'membership' } = {}) {
   entropy = material;
-  keepOnDevice = saved;
+  keepOnDevice = persistence === 'saved';
+  saveTabSession(material, persistence);
   inviteNotice = undefined;
   resetPhraseForm();
   const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
@@ -68,7 +99,7 @@ function activate(material, saved = false) {
   byId('access').hidden = true;
   byId('identity').hidden = false;
   byId('renew').disabled = false;
-  community.unlock(auth_pubkey);
+  community.unlock(auth_pubkey, tab);
   badge('Checking membership…');
   void refresh('background');
 }
@@ -78,6 +109,7 @@ function lock() {
   refreshTask = undefined;
   pendingRefresh = undefined;
   refreshDelay = 10_000;
+  clearTabSession();
   entropy.fill(0);
   entropy = undefined;
   keepOnDevice = false;
@@ -381,7 +413,7 @@ byId('restore').addEventListener('submit', event => {
     confirmation?.fill(0);
     confirmation = undefined;
     message('');
-    activate(material);
+    activate(material, { persistence: 'ephemeral', tab: 'membership' });
   } catch (error) {
     message(error.message, true);
   }
@@ -407,7 +439,7 @@ byId('unlock').addEventListener('submit', async event => {
   } finally {
     busy = false;
   }
-  if (material && locked()) activate(material, true);
+  if (material && locked()) activate(material, { persistence: 'saved', tab: 'membership' });
   else material?.fill(0);
 });
 byId('save').addEventListener('submit', async event => {
@@ -426,6 +458,7 @@ byId('save').addEventListener('submit', async event => {
     if (material !== entropy) return;
     localStorage.setItem(storageKey, JSON.stringify({ salt: hex(salt), iv: hex(iv), wrapped: hex(new Uint8Array(bytes)) }));
     keepOnDevice = true;
+    saveTabSession(material, 'saved');
     await Promise.all([...boardKeys].map(([epoch, key]) => cachedBoardKey(epoch, key)));
     if (handleSalt) await cachedHandleSalt(handleSalt);
     if (material !== entropy) return;
@@ -468,6 +501,7 @@ async function initialize() {
   document.title = config.communityName + ' · Proxeny';
   pins = await openPins();
   storageKey = 'introducer-wrap:' + config.deploymentId;
+  sessionKey = 'proxeny-session:' + config.deploymentId;
   community = communityUi(config, working => {
     communityBusy = working;
     byId('lock').disabled = busy || communityBusy;
@@ -476,6 +510,15 @@ async function initialize() {
   restoreButton.disabled = false;
   byId('save').hidden = !passwordUnlockEnabled();
   showUnlock();
+  if (!pendingInvite) {
+    let rawSession = null;
+    try { rawSession = sessionStorage.getItem(sessionKey); }
+    catch { /* Ignore unavailable sessionStorage. */ }
+    const restored = parseTabSession(rawSession, config.manifestFingerprint);
+    if (restored) {
+      activate(restored.entropy, { persistence: restored.persistence, tab: 'restore' });
+    }
+  }
 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 }

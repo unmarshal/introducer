@@ -49,7 +49,16 @@ export function communityUi(config, changeBusy) {
   const filters = new Set(config.categories);
   const tabs = sections.map(section => byId('tab-' + section));
   const introDetail = byId('intro-detail');
+  const tabStorageKey = 'proxeny-tab:' + config.deploymentId;
 
+  function readSavedTab() {
+    try {
+      const saved = sessionStorage.getItem(tabStorageKey);
+      return sections.includes(saved) ? saved : 'membership';
+    } catch {
+      return 'membership';
+    }
+  }
   function status(text, error = false) {
     const notice = byId('community-status');
     notice.textContent = text;
@@ -58,6 +67,10 @@ export function communityUi(config, changeBusy) {
   }
   function select(section, focus = false) {
     selected = section;
+    if (unlocked) {
+      try { sessionStorage.setItem(tabStorageKey, section); }
+      catch { /* Ignore unavailable sessionStorage. */ }
+    }
     for (const [index, item] of sections.entries()) {
       const active = item === section;
       tabs[index].tabIndex = active ? 0 : -1;
@@ -500,15 +513,17 @@ export function communityUi(config, changeBusy) {
   }, 5000);
 
   return {
-    unlock(memberAuthPubkey) {
+    unlock(memberAuthPubkey, tab = 'membership') {
       authPubkey = memberAuthPubkey;
       unlocked = true;
       byId('member-tabs').hidden = false;
       byId('lock').hidden = false;
-      select('membership');
+      select(tab === 'restore' ? readSavedTab() : 'membership');
     },
     lock() {
       unlocked = false;
+      try { sessionStorage.removeItem(tabStorageKey); }
+      catch { /* Ignore unavailable sessionStorage. */ }
       client = visibleEpoch = authPubkey = responseStorageKey = selectedIntroId = undefined;
       introductions = [];
       responded = [];

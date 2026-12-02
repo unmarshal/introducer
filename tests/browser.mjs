@@ -148,11 +148,8 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     assert(!saved[0][0].includes(alice.auth_pubkey));
     await page.screenshot({ path: join(outputDir, 'introductions.png'), fullPage: true });
     await page.reload();
-    await page.locator('#generate:enabled').waitFor();
-    await page.locator('#phrase').fill(alice.phrase);
-    await page.locator('#restore button[type=submit]').click();
     await page.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
-    await page.locator('#tab-introductions').click();
+    assert.equal(await page.locator('#tab-introductions').getAttribute('aria-selected'), 'true');
     await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 3);
     await page.locator('#intro-detail h3').waitFor();
     await page.locator('#intro-list button').filter({ hasText: 'Responder' }).click();
