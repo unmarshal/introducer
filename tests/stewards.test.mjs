@@ -3,7 +3,7 @@ import { createHmac } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claimRequest, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
+import { claimRequest, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signValue, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
 import { api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import {
@@ -13,6 +13,9 @@ import {
 } from '../sdk/persona.mjs';
 import { buildCommentTree } from '../pwa/community-ui.mjs';
 import * as boardFormats from '../sdk/community-format.mjs';
+import { modHideSigValue, modMuteSigValue } from '../sdk/index.mjs';
+import { ModRole, PersonaLifecycle, EpochActivity, decideModAction, decideModHide, decideModMute, decideModMuteTarget,
+  parseModHideRequest, parseModMuteRequest, parseModeratorGrant, parseModActor, requireModTimestamp } from '../stewards/core.mjs';
 import { parseMutePersonaRequest } from '../stewards/core.mjs';
 import { loadAdminKey } from '../stewards/admin-key.mjs';
 import { decideClaim, parseMintInvitesRequest, parseAutoSealInterval, decideIssuance, decideLookup, decideOpenEpoch } from '../stewards/core.mjs';
@@ -886,13 +889,16 @@ console.log('Invite crypto, claim precedence, batch parsing, QR SVG and auto-sea
     service = await startStewards(options);
     service.db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)')
       .run('ef'.repeat(16), publicKey(new Uint8Array(32).fill(7)), 'active', 100);
-    service.db.exec('DROP TABLE invites');
+    service.db.exec('DROP TABLE invites; DROP TABLE moderators; DROP TABLE mod_nonces;');
     const original = service.db.prepare('SELECT * FROM members').all();
     await new Promise(resolve => service.server.close(resolve));
     service.db.close();
     service = await startStewards(options);
     assert.deepEqual(service.db.prepare('SELECT * FROM members').all(), original);
     assert.equal(service.db.prepare("SELECT strict FROM pragma_table_list WHERE name = 'invites'").get().strict, 1);
+    for (const name of ['moderators', 'mod_nonces']) {
+      assert.equal(service.db.prepare('SELECT strict FROM pragma_table_list WHERE name = ?').get(name).strict, 1);
+    }
     assert.equal(service.db.prepare('SELECT COUNT(*) AS n FROM invites').get().n, 0);
     assert(service.db.prepare("SELECT name FROM sqlite_schema WHERE name = 'invites_by_batch'").get());
   } finally {
@@ -904,3 +910,241 @@ console.log('Invite crypto, claim precedence, batch parsing, QR SVG and auto-sea
   }
 }
 console.log('Existing directory invite-schema migration passed');
+
+// Moderation is bound to an active persona key in the current epoch, never a directory identity.
+{
+  const state = { actorRole: ModRole.Moderator, actorStatus: PersonaLifecycle.Active,
+    actorEpochActivity: EpochActivity.ActiveInEpoch, activeEpoch: 1, requestEpoch: 1 };
+  assert.deepEqual(decideModMuteTarget({ status: 'active' }), { action: 'mute' });
+  assert.throws(() => decideModMuteTarget(undefined), { status: 404 });
+  for (const status of ['muted', 'burned']) assert.throws(() => decideModMuteTarget({ status }), { status: 409 });
+  const target = { actorPkHash: 'aa'.repeat(32), targetPkHash: 'bb'.repeat(32), targetRole: ModRole.Member };
+  assert.deepEqual(decideModHide(state), { action: 'hide' });
+  assert.deepEqual(decideModMute({ ...state, ...target }), { action: 'mute' });
+  for (const actorRole of Object.values(ModRole)) {
+    for (const actorStatus of Object.values(PersonaLifecycle)) {
+      for (const actorEpochActivity of Object.values(EpochActivity)) {
+        for (const requestEpoch of [1, 2]) {
+          const candidate = { ...state, actorRole, actorStatus, actorEpochActivity, requestEpoch };
+          if (actorRole === ModRole.Moderator && actorStatus === PersonaLifecycle.Active
+            && actorEpochActivity === EpochActivity.ActiveInEpoch && requestEpoch === 1) continue;
+          for (const decide of [decideModAction, decideModHide, value => decideModMute({ ...value, ...target })]) {
+            assert.throws(() => decide(candidate), { status: 403 });
+          }
+        }
+      }
+    }
+  }
+  for (const activeEpoch of [null, 0, undefined]) assert.throws(() => decideModHide({ ...state, activeEpoch }), { status: 403 });
+  assert.throws(() => decideModMute({ ...state, ...target, targetPkHash: target.actorPkHash }),
+    { status: 409, message: 'Cannot mute yourself' });
+  assert.throws(() => decideModMute({ ...state, ...target, targetRole: ModRole.Moderator }),
+    { status: 403, message: 'Cannot mute another moderator' });
+  assert.throws(() => parseModActor(undefined), { status: 403 });
+  for (const active_in_epoch of [0, 1, false, true]) {
+    assert.equal(parseModActor({ status: 'active', active_in_epoch }).actorEpochActivity,
+      active_in_epoch ? EpochActivity.ActiveInEpoch : EpochActivity.InactiveInEpoch);
+  }
+  for (const row of [{ status: 'other', active_in_epoch: true }, { status: 'active', active_in_epoch: 'true' }]) {
+    assert.throws(() => parseModActor(row), { status: 502 });
+  }
+  for (const offset of [-300, 300]) requireModTimestamp(1000 + offset, 1000);
+  for (const offset of [-301, 301]) assert.throws(() => requireModTimestamp(1000 + offset, 1000), { status: 403 });
+
+  const credentials = { epoch: 1, persona_pk: publicKey(new Uint8Array(32).fill(5)), timestamp: 123,
+    nonce: 'ab'.repeat(16), signature: 'cd'.repeat(64) };
+  const hide = { ...credentials, object_type: 'board_post', object_id: 'ef'.repeat(16) };
+  const mute = { ...credentials, persona_pk_hash: target.targetPkHash };
+  for (const object_type of ['board_post', 'board_comment', 'poll']) {
+    assert.deepEqual(parseModHideRequest({ ...hide, object_type }), { ...hide, object_type });
+  }
+  assert.deepEqual(parseModMuteRequest(mute), mute);
+  assert.deepEqual(parseModeratorGrant({ persona_pk_hash: target.targetPkHash }), { persona_pk_hash: target.targetPkHash });
+  for (const [parse, request] of [[parseModHideRequest, hide], [parseModMuteRequest, mute]]) {
+    for (const key of Object.keys(request)) {
+      const missing = { ...request }; delete missing[key];
+      assert.throws(() => parse(missing), { status: 400 });
+    }
+    for (const patch of [{ extra: 1 }, { epoch: 0 }, { epoch: '1' }, { nonce: 'aa' },
+      { persona_pk: '00'.repeat(32) }, { signature: 'bb' }, { timestamp: 1.5 }, { timestamp: '123' },
+      { timestamp: Number.MAX_SAFE_INTEGER + 1 }]) assert.throws(() => parse({ ...request, ...patch }), { status: 400 });
+  }
+  for (const patch of [{ object_type: 'board' }, { object_type: 'other' }, { object_id: 'AA'.repeat(16) }]) {
+    assert.throws(() => parseModHideRequest({ ...hide, ...patch }), { status: 400 });
+  }
+  for (const raw of [{}, { persona_pk_hash: 'a' }, { persona_pk_hash: target.targetPkHash, extra: true }]) {
+    assert.throws(() => parseModeratorGrant(raw), { status: 400 });
+  }
+  assert.deepEqual(modHideSigValue('sample', 1, 'poll', hide.object_id, 123, hide.nonce),
+    ['proxeny-mod-hide-v1', 'sample', '1', 'poll', hide.object_id, '123', hide.nonce]);
+  assert.deepEqual(modMuteSigValue('sample', 1, target.targetPkHash, 123, mute.nonce),
+    ['proxeny-mod-mute-v1', 'sample', '1', target.targetPkHash, '123', mute.nonce]);
+}
+
+// Real HTTP + SQLite, with a Coordinator probe checking read tokens and server signatures.
+{
+  const dataDir = mkdtempSync(join(tmpdir(), 'proxeny-moderation-'));
+  const entropy = new Uint8Array(16).fill(15);
+  const actor = derivePersonaKey(entropy, D, 0);
+  const peer = derivePersonaKey(new Uint8Array(16).fill(16), D, 0);
+  const boardKey = '34'.repeat(32);
+  const clientOrigin = 'https://member.example';
+  let rows = [{ persona_pk_hash: actor.persona_pk_hash, status: 'active', active_in_epoch: true },
+    { persona_pk_hash: peer.persona_pk_hash, status: 'active', active_in_epoch: true }];
+  const forwarded = [];
+  let beforePersonas;
+  let service;
+  const probe = await listen(0, async (req, res, path) => {
+    if (path === '/v1/epochs/1/personas') {
+      assert.equal(req.headers['x-proxeny-read-token'], deriveReadToken(D, 1, boardKey));
+      await beforePersonas?.();
+      return send(res, rows);
+    }
+    if (/\/admin\/(hide|mute-persona)$/u.test(path)) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString();
+      assert(verifyValue(service.adminPublicKey, ['proxeny-admin-v1', 'steward:' + D, 'POST', path,
+        req.headers['x-admin-timestamp'], req.headers['x-admin-nonce'], digest(utf8ToBytes(raw))], req.headers['x-admin-sig']));
+      forwarded.push({ path, body: JSON.parse(raw) });
+      return send(res, { applied: true });
+    }
+    return send(res, [], 200);
+  });
+  const options = { port: 0, dataDir, D, clientOrigin, coordinatorUrl: probe.url, autoSealIntervalSeconds: 0 };
+  const call = (path, body) => api(service.url, path, body);
+  const role = (operation, hash = actor.persona_pk_hash) => call('/api/stewards/moderators/' + operation, { persona_pk_hash: hash });
+  function signed(kind, patch = {}, domain = D) {
+    const request = { epoch: 1, persona_pk: actor.persona_pk, timestamp: Math.floor(Date.now() / 1000), nonce: hex(randomBytes(16)),
+      ...(kind === 'hide' ? { object_type: 'board_comment', object_id: '78'.repeat(16) } : { persona_pk_hash: peer.persona_pk_hash }), ...patch };
+    const value = kind === 'hide'
+      ? modHideSigValue(domain, request.epoch, request.object_type, request.object_id, request.timestamp, request.nonce)
+      : modMuteSigValue(domain, request.epoch, request.persona_pk_hash, request.timestamp, request.nonce);
+    return { ...request, signature: signValue(actor.seed, value) };
+  }
+  try {
+    service = await startStewards(options);
+    service.db.prepare('INSERT INTO settings VALUES (?, ?)').run('active_epoch', '1');
+    service.db.prepare('INSERT INTO epoch_keys VALUES (?, ?, ?, ?, ?, ?, ?)').run(1, 'spki', 'private', 'key', 1, 2, boardKey);
+    for (const name of ['moderators', 'mod_nonces']) {
+      assert.equal(service.db.prepare('SELECT strict FROM pragma_table_list WHERE name = ?').get(name).strict, 1);
+    }
+    assert.deepEqual(await call('/api/directory/moderators'), { moderators: [] });
+    await assert.rejects(call('/api/mod/hide', signed('hide')), { status: 403 });
+    assert.deepEqual(await role('grant'), { persona_pk_hash: actor.persona_pk_hash, role: 'moderator' });
+    await role('grant');
+    assert.equal(service.db.prepare('SELECT COUNT(*) AS n FROM moderators').get().n, 1);
+    await role('grant', peer.persona_pk_hash);
+    const hashes = [actor.persona_pk_hash, peer.persona_pk_hash].sort();
+    assert.deepEqual((await call('/api/directory/moderators')).moderators, hashes);
+    assert.deepEqual((await call('/api/stewards/content')).moderators, hashes);
+    await assert.rejects(role('grant', 'ff'.repeat(32)), { status: 403 });
+    await assert.rejects(role('grant', 'bad'), { status: 400 });
+    await assert.rejects(call('/api/mod/mute-persona', signed('mute', { persona_pk_hash: actor.persona_pk_hash })),
+      { status: 409, message: 'Cannot mute yourself' });
+    await assert.rejects(call('/api/mod/mute-persona', signed('mute')), { status: 403, message: 'Cannot mute another moderator' });
+    await role('revoke', peer.persona_pk_hash);
+    for (const kind of ['hide', 'mute']) {
+      const path = '/api/mod/' + (kind === 'hide' ? 'hide' : 'mute-persona');
+      const request = signed(kind);
+      assert.deepEqual(await call(path, request), { applied: true });
+      await assert.rejects(call(path, request), { status: 403, message: 'Moderation nonce already used' });
+      await assert.rejects(call(path, { ...signed(kind), signature: '00'.repeat(64) }), { status: 403 });
+      await assert.rejects(call(path, signed(kind, {}, D + '-other')), { status: 403 });
+      for (const offset of [-600, 600]) {
+        await assert.rejects(call(path, signed(kind, { timestamp: Math.floor(Date.now() / 1000) + offset })), { status: 403 });
+      }
+      await assert.rejects(call(path, signed(kind, { epoch: 2 })), { status: 403 });
+      for (const status of ['muted', 'burned']) {
+        rows[0].status = status;
+        await assert.rejects(call(path, signed(kind)), { status: 403 });
+        await assert.rejects(role('grant'), { status: 403 });
+      }
+      rows[0].status = 'active';
+      rows[0].active_in_epoch = false;
+      await assert.rejects(call(path, signed(kind)), { status: 403 });
+      rows[0].active_in_epoch = true;
+      const saved = rows; rows = [rows[1]];
+      await assert.rejects(call(path, signed(kind)), { status: 403 });
+      rows = saved;
+    }
+    for (const status of ['muted', 'burned']) {
+      rows[1].status = status;
+      await assert.rejects(call('/api/mod/mute-persona', signed('mute')), { status: 409 });
+    }
+    rows[1].status = 'active';
+    assert.equal(forwarded.length, 2);
+    assert.deepEqual(forwarded[0], { path: '/v1/admin/hide', body: { epoch: 1, object_type: 'board_comment', object_id: '78'.repeat(16) } });
+    assert.deepEqual(forwarded[1], { path: '/v1/admin/mute-persona', body: { persona_pk_hash: peer.persona_pk_hash } });
+
+    // Same nonce on competing requests has exactly one winner, across action domains too.
+    const repeated = signed('hide');
+    const results = await Promise.allSettled([call('/api/mod/hide', repeated), call('/api/mod/hide', repeated)]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(results.find(result => result.status === 'rejected').reason.message, 'Moderation nonce already used');
+    await assert.rejects(call('/api/mod/mute-persona', signed('mute', { nonce: repeated.nonce })), { status: 403 });
+    service.db.prepare('INSERT INTO mod_nonces VALUES (?, ?)').run('expired', 0);
+    const future = signed('hide', { timestamp: Math.floor(Date.now() / 1000) + 250 });
+    await call('/api/mod/hide', future);
+    assert.equal(service.db.prepare('SELECT expires FROM mod_nonces WHERE nonce = ?').get(future.nonce).expires, future.timestamp + 300);
+    assert.equal(service.db.prepare('SELECT 1 FROM mod_nonces WHERE nonce = ?').get('expired'), undefined);
+    await new Promise(resolve => service.server.close(resolve)); service.db.close();
+    service = await startStewards(options);
+    assert.deepEqual((await call('/api/directory/moderators')).moderators, [actor.persona_pk_hash]);
+    await assert.rejects(call('/api/mod/hide', future), { status: 403, message: 'Moderation nonce already used' });
+
+    // Revoke while the Coordinator read is in flight: no action reaches the admin endpoint.
+    beforePersonas = async () => { await role('revoke'); };
+    const beforeCount = forwarded.length;
+    await assert.rejects(call('/api/mod/hide', signed('hide')), { status: 403 });
+    assert.equal(forwarded.length, beforeCount);
+    beforePersonas = undefined;
+    assert.deepEqual(await role('revoke'), { persona_pk_hash: actor.persona_pk_hash, role: 'member' });
+    await assert.rejects(call('/api/mod/mute-persona', signed('mute')), { status: 403 });
+
+    for (const [path, method] of [['/api/directory/moderators', 'GET'], ['/api/mod/hide', 'POST'], ['/api/mod/mute-persona', 'POST']]) {
+      const preflight = await fetch(service.url + path, { method: 'OPTIONS', headers: {
+        Origin: clientOrigin, 'Access-Control-Request-Method': method, 'Access-Control-Request-Headers': 'content-type',
+      } });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get('access-control-allow-origin'), clientOrigin);
+      const response = await fetch(service.url + path, { method, headers: { Origin: clientOrigin, 'Content-Type': 'application/json' },
+        ...(method === 'POST' ? { body: '{}' } : {}) });
+      assert.equal(response.headers.get('access-control-allow-origin'), clientOrigin);
+      assert.equal(response.status, method === 'GET' ? 200 : 400);
+      for (const requestMethod of ['OPTIONS', method]) {
+        const denied = await fetch(service.url + path, { method: requestMethod, headers: {
+          Origin: 'https://other.example', 'Access-Control-Request-Method': method,
+        } });
+        assert.equal(denied.status, 403);
+        assert.equal(denied.headers.get('access-control-allow-origin'), null);
+      }
+    }
+    for (const operation of ['grant', 'revoke']) {
+      const denied = await fetch(service.url + '/api/stewards/moderators/' + operation, { method: 'POST',
+        headers: { Origin: clientOrigin, 'Content-Type': 'application/json' }, body: JSON.stringify({ persona_pk_hash: actor.persona_pk_hash }) });
+      assert.equal(denied.status, 403);
+    }
+    // SDK fallback and signed wire requests use the same real HTTP boundary.
+    const manifest = { D, active_epoch: 1 };
+    const config = { directoryUrl: service.url, coordinatorUrl: probe.url };
+    const client = communityClient(config, manifest, entropy, boardKey);
+    const persona = { ...actor, generation: 0 };
+    await role('grant');
+    assert.deepEqual(await client.moderators(), [actor.persona_pk_hash]);
+    await client.modHide(persona, { objectType: 'poll', objectId: '56'.repeat(16) });
+    await client.modMutePersona(persona, peer.persona_pk_hash);
+    await assert.rejects(client.modHide({ ...persona, persona_pk_hash: peer.persona_pk_hash }, { objectType: 'poll', objectId: '56'.repeat(16) }));
+    assert.deepEqual(await communityClient({}, manifest, entropy, boardKey).moderators(), []);
+    assert.deepEqual(await communityClient(config, manifest, entropy, boardKey,
+      async () => new Response('not found', { status: 404 })).moderators(), []);
+    await assert.rejects(communityClient(config, manifest, entropy, boardKey,
+      async () => new Response('{}', { status: 500 })).moderators(), { status: 500 });
+  } finally {
+    actor.seed.fill(0); peer.seed.fill(0);
+    if (service) { await new Promise(resolve => service.server.close(resolve)); service.db.close(); }
+    await new Promise(resolve => probe.server.close(resolve));
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+console.log('Moderator decisions, signed requests, persistence, revocation, replay protection, SDK and CORS passed');

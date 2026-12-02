@@ -1,7 +1,7 @@
 import { isHex, validEpoch, validPublicKey } from '../sdk/crypto.mjs';
 import { MAX_LEAVES } from '../sdk/history.mjs';
 import { validateEscrow } from '../sdk/escrow.mjs';
-import { demand, fields, validated } from '../sdk/http.mjs';
+import { demand, fields, HttpError, validated } from '../sdk/http.mjs';
 
 export function parseHideRequest(raw) {
   const { epoch, object_type: objectType, object_id } = fields(raw, ['epoch', 'object_type', 'object_id']);
@@ -194,4 +194,84 @@ export function parseMutePersonaRequest(body) {
   const { persona_pk_hash } = fields(body, ['persona_pk_hash']);
   demand(isHex(persona_pk_hash, 32), 'Invalid persona public key hash');
   return { persona_pk_hash };
+}
+
+export const ModRole = Object.freeze({ Member: 'member', Moderator: 'moderator' });
+export const PersonaLifecycle = Object.freeze({ Active: 'active', Muted: 'muted', Burned: 'burned' });
+export const EpochActivity = Object.freeze({ ActiveInEpoch: 'active_in_epoch', InactiveInEpoch: 'inactive_in_epoch' });
+
+function parseModCredentials(raw, actionFields) {
+  fields(raw, ['epoch', 'persona_pk', 'timestamp', 'nonce', 'signature', ...actionFields]);
+  demand(validEpoch(raw.epoch), 'Invalid epoch');
+  demand(validPublicKey(raw.persona_pk), 'Invalid persona public key');
+  demand(Number.isSafeInteger(raw.timestamp), 'Invalid timestamp');
+  demand(isHex(raw.nonce, 16), 'Invalid nonce');
+  demand(isHex(raw.signature, 64), 'Invalid signature');
+}
+
+export function parseModHideRequest(raw) {
+  parseModCredentials(raw, ['object_type', 'object_id']);
+  demand(['board_post', 'board_comment', 'poll'].includes(raw.object_type), 'Invalid object type');
+  demand(isHex(raw.object_id, 16), 'Invalid object ID');
+  return { ...raw };
+}
+
+export function parseModMuteRequest(raw) {
+  parseModCredentials(raw, ['persona_pk_hash']);
+  demand(isHex(raw.persona_pk_hash, 32), 'Invalid persona public key hash');
+  return { ...raw };
+}
+
+export function parseModeratorGrant(raw) {
+  return parseMutePersonaRequest(raw);
+}
+
+// Unknown or absent persona state fails closed at this boundary.
+export function parseModActor(persona) {
+  demand(persona, 'Moderator persona not found', 403);
+  demand(Object.values(PersonaLifecycle).includes(persona.status), 'Invalid persona status', 502);
+  demand([0, 1, false, true].includes(persona.active_in_epoch), 'Invalid persona epoch activity', 502);
+  return {
+    actorStatus: persona.status,
+    actorEpochActivity: persona.active_in_epoch ? EpochActivity.ActiveInEpoch : EpochActivity.InactiveInEpoch,
+  };
+}
+
+export function decideModAction({ actorRole, actorStatus, actorEpochActivity, activeEpoch, requestEpoch }) {
+  demand(actorRole === ModRole.Moderator, 'Moderator role required', 403);
+  demand(actorStatus === PersonaLifecycle.Active, 'Moderator persona must be active', 403);
+  demand(actorEpochActivity === EpochActivity.ActiveInEpoch, 'Moderator must be active in this epoch', 403);
+  demand(validEpoch(activeEpoch), 'No active epoch', 403);
+  demand(requestEpoch === activeEpoch, 'Moderation requires the active epoch', 403);
+}
+
+export function decideModHide(state) {
+  decideModAction(state);
+  return { action: 'hide' };
+}
+
+export function decideModMute({ actorPkHash, targetPkHash, targetRole, ...state }) {
+  decideModAction(state);
+  demand(actorPkHash !== targetPkHash, 'Cannot mute yourself', 409);
+  demand(targetRole !== ModRole.Moderator, 'Cannot mute another moderator', 403);
+  demand(targetRole === ModRole.Member, 'Invalid target role', 403);
+  return { action: 'mute' };
+}
+
+export function requireModTimestamp(timestamp, now) {
+  demand(Math.abs(timestamp - now) <= 300, 'Moderation timestamp outside allowed window', 403);
+}
+
+export function decideModMuteTarget(target) {
+  demand(target, 'Persona not found', 404);
+  switch (target.status) {
+    case PersonaLifecycle.Active:
+      return { action: 'mute' };
+    case PersonaLifecycle.Muted:
+      throw new HttpError(409, 'Persona is muted');
+    case PersonaLifecycle.Burned:
+      throw new HttpError(409, 'Persona is burned');
+    default:
+      throw new HttpError(502, 'Invalid persona status');
+  }
 }

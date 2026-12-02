@@ -171,7 +171,7 @@ try {
   const initialContent = await steward('content');
   const handleSalt = initialContent.handle_salt;
   assert.match(handleSalt, /^[a-f0-9]{64}$/u);
-  assert.deepEqual(initialContent, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], comments: [], polls: [] });
+  assert.deepEqual(initialContent, { epoch: null, board_key: null, handle_salt: handleSalt, moderators: [], personas: [], posts: [], comments: [], polls: [] });
   await steward('open-epoch', { epoch: 1 });
   const manifest = await memberAPI(coord.url, '/v1/manifest');
   assert(!JSON.stringify(manifest).includes('read_token_hash'));
@@ -363,6 +363,8 @@ try {
       escrow_blobs: ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex', 'created_at'],
       epoch_keys: ['epoch', 'spki', 'private_key', 'key_id', 'opens', 'closes', 'board_key'],
       challenges: ['nonce', 'auth_pubkey', 'expires'],
+      moderators: ['persona_pk_hash', 'granted_at'],
+      mod_nonces: ['nonce', 'expires'],
       invites: ['code_hash', 'batch_id', 'status', 'pseudonym_id', 'escrow_blob_id', 'claimed_auth_pubkey', 'created_at', 'expires_at', 'claimed_at'],
     }, directoryForbidden);
     const epochKeys = directory.db.prepare('SELECT epoch, board_key FROM epoch_keys').all();
@@ -836,7 +838,30 @@ try {
   const carolOwn = (await carolPersonas.board()).find(post => post.post_id === carolPost.post_id);
   const mutedReplyResult = await carolPersonas.postComment(carolOwn, { body: personaCommentBody });
   const replyBeforeMute = (await carolPersonas.comments(carolOwn)).find(row => row.comment_id === mutedReplyResult.comment_id);
-  await steward('mute-persona', { persona_pk_hash: carolPersona.persona_pk_hash });
+  // Role changes stay entirely on the Community Server; actions use existing admin routes.
+  await steward('moderators/grant', { persona_pk_hash: rotatedPersona.persona_pk_hash });
+  assert.deepEqual(await alicePersonas.moderators(), [rotatedPersona.persona_pk_hash]);
+  await assert.rejects(alicePersonas.modMutePersona(rotatedPersona, rotatedPersona.persona_pk_hash), expectHttp(409, /yourself/u));
+  await steward('moderators/grant', { persona_pk_hash: bobPersona.persona_pk_hash });
+  await assert.rejects(alicePersonas.modMutePersona(rotatedPersona, bobPersona.persona_pk_hash), expectHttp(403, /another moderator/u));
+  await steward('moderators/revoke', { persona_pk_hash: bobPersona.persona_pk_hash });
+  const modPost = await bobPersonas.postBoard({ ...postFields, title: 'Moderator post removal' });
+  const modPostRow = (await bobPersonas.board()).find(row => row.post_id === modPost.post_id);
+  const modComment = await bobPersonas.postComment(modPostRow, { body: 'Moderator comment removal' });
+  const modPoll = await bobPersonas.createPoll('Moderator poll removal', ['One', 'Two']);
+  await alicePersonas.modHide(rotatedPersona, { objectType: 'board_comment', objectId: modComment.comment_id });
+  assert.equal((await bobPersonas.comments(modPostRow)).length, 0);
+  await alicePersonas.modHide(rotatedPersona, { objectType: 'board_post', objectId: modPost.post_id });
+  assert(!(await bobPersonas.board()).some(row => row.post_id === modPost.post_id));
+  await alicePersonas.modHide(rotatedPersona, { objectType: 'poll', objectId: modPoll.poll_id });
+  assert(!(await bobPersonas.polls()).some(row => row.poll_id === modPoll.poll_id));
+  await alicePersonas.modMutePersona(rotatedPersona, carolPersona.persona_pk_hash);
+  await assert.rejects(alicePersonas.modMutePersona(rotatedPersona, carolPersona.persona_pk_hash), expectHttp(409, /muted/u));
+  await steward('moderators/revoke', { persona_pk_hash: rotatedPersona.persona_pk_hash });
+  assert.deepEqual(await alicePersonas.moderators(), []);
+  await assert.rejects(alicePersonas.modHide(rotatedPersona, { objectType: 'board_post', objectId: rotatedPost.post_id }), expectHttp(403, /Moderator/u));
+  await assert.rejects(alicePersonas.modMutePersona(rotatedPersona, bobPersona.persona_pk_hash), expectHttp(403, /Moderator/u));
+
   await assert.rejects(carolPersonas.editBoard(carolOwn, postFields), expectHttp(403, /Persona is muted/u));
   await assert.rejects(carolPersonas.editComment(carolOwn, replyBeforeMute, { body: personaCommentBody }), expectHttp(403, /muted/u));
   const mutedReply = (await carolPersonas.comments(carolOwn)).find(row => row.comment_id === mutedReplyResult.comment_id);

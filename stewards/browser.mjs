@@ -42,7 +42,7 @@ function updateControls() {
   sealButton.disabled = busy || !active;
   byId('load-content').disabled = busy || !setup;
   byId('hide-content').querySelector('button').disabled = busy || !active;
-  for (const button of byId('moderation-content').querySelectorAll('button')) button.disabled = busy;
+  for (const button of byId('moderation-section').querySelectorAll('#moderation-content button, #moderators-list button')) button.disabled = busy;
   byId('onboard').querySelector('button').disabled = busy || !setup;
   byId('decrypt').disabled = busy || !setup || selected.size !== setup.threshold;
   byId('clear').disabled = busy || opened.length === 0;
@@ -68,6 +68,7 @@ async function loadSetup() {
   setup = await get('setup');
   if (previousEpoch !== undefined && previousEpoch !== setup.active_epoch) {
     byId('moderation-content').replaceChildren();
+    byId('moderators-list').replaceChildren();
     byId('moderation-status').textContent = 'Epoch changed. Load active content to review it locally.';
   }
   byId('deployment').textContent = setup.deploymentId;
@@ -133,6 +134,7 @@ async function hideContent(epoch, objectType, objectId) {
 async function loadContent() {
   // Clear stale previews before fetching so a failed refresh cannot target the wrong epoch.
   byId('moderation-content').replaceChildren();
+  byId('moderators-list').replaceChildren();
   byId('moderation-status').textContent = 'Loading active content…';
   let content;
   try { content = await get('content'); }
@@ -140,7 +142,7 @@ async function loadContent() {
     byId('moderation-status').textContent = 'Content could not be loaded. Try again.';
     throw error;
   }
-  const { epoch, board_key: boardKey, handle_salt: handleSalt, personas, posts, comments, polls } = content;
+  const { epoch, board_key: boardKey, handle_salt: handleSalt, personas, moderators, posts, comments, polls } = content;
   byId('load-content').textContent = 'Refresh';
   if (epoch === null) {
     byId('moderation-status').textContent = 'No active epoch.';
@@ -158,6 +160,26 @@ async function loadContent() {
       } catch { /* Invalid records cannot supply moderation identities. */ }
     }
   } finally { logKey.fill(0); }
+  const moderatorHashes = new Set(moderators);
+  function roleButton(author) {
+    const operation = moderatorHashes.has(author.persona_pk_hash) ? 'revoke' : 'grant';
+    const control = node('button', operation === 'grant' ? 'Make moderator' : 'Revoke moderator', 'secondary compact');
+    control.type = 'button';
+    control.disabled = busy;
+    control.addEventListener('click', () => action(async () => {
+      await get('moderators/' + operation, { persona_pk_hash: author.persona_pk_hash });
+      await loadContent();
+    }));
+    return control;
+  }
+  const moderatorRows = moderators.map(hash => {
+    const author = authors.get(hash);
+    const row = node('article', undefined, 'feed-item moderation-item');
+    row.append(node('span', author ? '@' + author.handle + ' · ' + author.status : hash + ' · unavailable'),
+      roleButton({ persona_pk_hash: hash }));
+    return row;
+  });
+  byId('moderators-list').replaceChildren(...(moderatorRows.length ? moderatorRows : [node('p', 'No moderators.', 'hint')]));
   const key = unhex(boardKey, 32);
   const cards = [];
   try {
@@ -206,6 +228,7 @@ async function loadContent() {
         hide.addEventListener('click', () => action(() => hideContent(epoch, objectType === 'comment' ? 'board_comment' : objectType, objectId)));
         card.append(details, hide);
         if (author?.status === 'active') {
+          card.append(roleButton(author));
           const mute = node('button', 'Mute persona', 'danger compact');
           mute.type = 'button';
           mute.disabled = busy;

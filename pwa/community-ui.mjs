@@ -84,6 +84,7 @@ export function communityUi(config, changeBusy) {
   let pendingG = false;
   let pendingGTimer;
   let persona;
+  let moderatorHashes = new Set();
   let takenHandles = new Set();
   let rerollAttempt = 0;
   let replies = [];
@@ -232,6 +233,38 @@ export function communityUi(config, changeBusy) {
     composer(host, form);
   }
 
+  function canModerate() {
+    return persona?.status === 'active' && persona.active_in_epoch
+      && moderatorHashes.has(persona.persona_pk_hash);
+  }
+
+  function moderatedAuthorLabel(author) {
+    return authorLabel(author) + (moderatorHashes.has(author?.persona_pk_hash) ? ' · Mod' : '');
+  }
+
+  function moderationControls(footer, host, { objectType, objectId, author }) {
+    if (!canModerate()) return;
+    const active = client;
+    const actor = persona;
+    const refresh = objectType === 'poll' ? loadPolls : loadBoard;
+    function confirm(label, action) {
+      const controls = node('div', undefined, 'actions inline-confirmation mod-confirmation');
+      controls.append(button('Confirm ' + label, () => void run(async () => {
+        try { await action(); }
+        finally { await refresh(); }
+      }, 'Applying moderation…', 'Moderation applied.'), 'danger compact'),
+      button('Cancel', () => host.replaceChildren()));
+      host.replaceChildren(controls);
+    }
+    footer.append(button(objectType === 'poll' ? 'Hide poll' : 'Hide', () => confirm('hide',
+      () => active.modHide(actor, { objectType, objectId })), 'secondary compact mod-control'));
+    if (author?.status !== 'active') return;
+    if (author.persona_pk_hash === actor.persona_pk_hash) return;
+    if (moderatorHashes.has(author.persona_pk_hash)) return;
+    footer.append(button('Mute @' + author.handle, () => confirm('mute',
+      () => active.modMutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
+  }
+
   function deleteConfirmation(host, action, label) {
     const form = node('div', undefined, 'actions inline-confirmation');
     form.append(node('span', 'Delete this ' + label + '?'),
@@ -348,10 +381,10 @@ export function communityUi(config, changeBusy) {
       toggle.dataset.cursorKey = itemKey;
       toggle.setAttribute('aria-expanded', String(expanded));
       if (expanded) {
-        const heading = authorLabel(comment.author) + (comment.revision > 0 ? ' · Edited' : '');
+        const heading = moderatedAuthorLabel(comment.author) + (comment.revision > 0 ? ' · Edited' : '');
         toggle.append(node('span', heading, 'comment-author'));
       } else {
-        toggle.append(node('span', authorLabel(comment.author), 'comment-author'),
+        toggle.append(node('span', moderatedAuthorLabel(comment.author), 'comment-author'),
           node('span', comment.body.replace(/\s+/gu, ' '), 'comment-preview'));
       }
       if (item.children.length > 0) toggle.append(node('span', '(' + item.children.length + ')', 'muted reply-count'));
@@ -366,6 +399,7 @@ export function communityUi(config, changeBusy) {
           await active.deleteComment(comment);
           await loadBoard();
         }, 'reply')));
+        moderationControls(footer, host, { objectType: 'board_comment', objectId: comment.comment_id, author: comment.author });
         row.append(footer, host);
       }
       rail.append(row);
@@ -408,12 +442,12 @@ export function communityUi(config, changeBusy) {
       toggle.setAttribute('aria-expanded', String(expanded));
       const title = node('span', undefined, 'post-subject');
       title.append(node('strong', post.title), node('span', ' (' + (commentCounts[active.threadTag(post.post_id)] ?? 0) + ')', 'muted reply-count'));
-      toggle.append(title, node('span', post.category + ' · ' + authorLabel(post.author), 'post-meta muted'));
+      toggle.append(title, node('span', post.category + ' · ' + moderatedAuthorLabel(post.author), 'post-meta muted'));
       card.append(toggle);
       if (expanded) {
         card.append(node('p', post.body, 'outline-body'));
         const footer = node('div', undefined, 'outline-footer');
-        footer.append(node('small', [authorLabel(post.author), post.category,
+        footer.append(node('small', [moderatedAuthorLabel(post.author), post.category,
           ...(post.revision > 0 ? ['Edited'] : []), ...(post.own ? ['Your post'] : [])].join(' · '), 'muted'));
         const host = node('div', undefined, 'inline-composer');
         footer.append(button('Reply', () => replyForm(post, null, host)),
@@ -424,6 +458,7 @@ export function communityUi(config, changeBusy) {
           await loadBoard();
         }, 'post')));
         if (!post.own && responded.includes(post.post_id)) footer.append(button('Open introduction', () => openIntro(post)));
+        moderationControls(footer, host, { objectType: 'board_post', objectId: post.post_id, author: post.author });
         card.append(footer, host);
         if (storageNotice) card.append(node('p', storageNotice, 'hint'));
         card.append(renderThread(post));
@@ -496,6 +531,7 @@ export function communityUi(config, changeBusy) {
     } else {
       bar.append(node('span', available ? 'Posting as @' + current.handle : '@' + current.handle + ' (muted)', 'badge'));
     }
+    if (moderatorHashes.has(current.persona_pk_hash)) bar.append(node('span', 'Mod', 'mod-tag'));
     const details = node('details');
     details.append(node('summary', 'Burn & rotate handle'));
     const body = node('div', undefined, 'stack details-body');
@@ -524,13 +560,19 @@ export function communityUi(config, changeBusy) {
     if (!active) { renderPersona(); return []; }
     const personas = await active.personas();
     const nextPersona = await active.myPersona(personas);
+    const moderators = await active.moderators().catch(() => []);
     if (client !== active) return [];
+    moderatorHashes = new Set(moderators);
     takenHandles = new Set(personas.map(item => item.handle));
     persona = nextPersona;
     if (persona.status === 'unclaimed') {
       persona = personas.findLast(item => item.own && item.status === 'muted') ?? persona;
     }
     renderPersona();
+    if (!canModerate()) {
+      // Remove controls from inactive tabs too, including any pending confirmation.
+      for (const control of document.querySelectorAll('.mod-control, .mod-confirmation')) control.remove();
+    }
     return personas;
   }
 
@@ -658,14 +700,19 @@ export function communityUi(config, changeBusy) {
 
   async function loadPolls() {
     const active = client;
+    if (active) await loadPersonas();
     const polls = active ? await active.polls() : [];
     if (client !== active) return;
-    const version = JSON.stringify(polls);
+    const version = JSON.stringify([polls, canModerate(), persona?.persona_pk_hash]);
     if (version === pollVersion) return;
     pollVersion = version;
     const cards = polls.map(poll => {
       const card = node('article', undefined, 'feed-item');
       card.append(node('h3', poll.question), node('p', poll.total_votes + ' total votes', 'muted'));
+      const footer = node('div', undefined, 'outline-footer');
+      const host = node('div', undefined, 'inline-composer');
+      moderationControls(footer, host, { objectType: 'poll', objectId: poll.poll_id });
+      card.append(footer, host);
       poll.options.forEach((option, index) => {
         const row = node('div', undefined, 'poll-option');
         const vote = button(option, () => void run(async () => {
@@ -928,6 +975,7 @@ export function communityUi(config, changeBusy) {
       enable('new-post', false);
       enable('new-poll', false);
       persona = undefined;
+      moderatorHashes = new Set();
       takenHandles = new Set();
       rerollAttempt = 0;
       renderPersona();
@@ -940,6 +988,7 @@ export function communityUi(config, changeBusy) {
       if (client === next && visibleEpoch === epoch) return;
       client = next;
       persona = undefined;
+      moderatorHashes = new Set();
       takenHandles = new Set();
       rerollAttempt = 0;
       renderPersona();

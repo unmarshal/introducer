@@ -86,3 +86,8 @@ export function parsePersonaRecord(D, handleSalt, row, payload) {
   return { persona_pk_hash: row.persona_pk_hash, persona_pk: payload.persona_pk, handle,
     status: row.status, active_in_epoch: Boolean(row.active_in_epoch) };
 }
+
+export const modHideSigValue = (D, epoch, objectType, objectId, timestamp, nonce) =>
+  ['proxeny-mod-hide-v1', D, String(epoch), objectType, objectId, String(timestamp), nonce];
+export const modMuteSigValue = (D, epoch, targetPersonaPkHash, timestamp, nonce) =>
+  ['proxeny-mod-mute-v1', D, String(epoch), targetPersonaPkHash, String(timestamp), nonce];

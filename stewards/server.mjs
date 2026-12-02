@@ -13,11 +13,16 @@ import {
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
   decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest, parseMutePersonaRequest, summarizeEpochSeal } from './core.mjs';
+import { ModRole, PersonaLifecycle, parseModActor, parseModHideRequest, parseModMuteRequest,
+  parseModeratorGrant, decideModHide, decideModMute, decideModMuteTarget, requireModTimestamp } from './core.mjs';
+import { modHideSigValue, modMuteSigValue } from '../sdk/persona.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 import { deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
 
 const DIRECTORY_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS moderators (persona_pk_hash TEXT PRIMARY KEY, granted_at INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS mod_nonces (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS members (
     pseudonym_id TEXT PRIMARY KEY,
@@ -81,6 +86,9 @@ const PUBLIC_DIRECTORY_ROUTES = new Map([
   ['/api/directory/lookup', 'POST'],
   ['/api/directory/issue', 'POST'],
   ['/api/directory/status', 'GET'],
+  ['/api/directory/moderators', 'GET'],
+  ['/api/mod/hide', 'POST'],
+  ['/api/mod/mute-persona', 'POST'],
 ]);
 
 const STEWARD_ADMIN_ROUTES = new Map([
@@ -96,6 +104,8 @@ const STEWARD_ADMIN_ROUTES = new Map([
   ['/api/stewards/seal', 'POST'],
   ['/api/stewards/hide', 'POST'],
   ['/api/stewards/mute-persona', 'POST'],
+  ['/api/stewards/moderators/grant', 'POST'],
+  ['/api/stewards/moderators/revoke', 'POST'],
 ]);
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -215,6 +225,84 @@ export async function startStewards({
     const result = await response.json();
     demand(response.ok, result.error ?? 'Coordinator request failed', response.status);
     return result;
+  }
+
+  const listModerators = () => db.prepare('SELECT persona_pk_hash FROM moderators ORDER BY persona_pk_hash')
+    .all().map(row => row.persona_pk_hash);
+  const moderatorRole = hash => db.prepare('SELECT 1 FROM moderators WHERE persona_pk_hash = ?').get(hash)
+    ? ModRole.Moderator : ModRole.Member;
+
+  async function activePersonas() {
+    const epoch = getActiveEpoch();
+    demand(epoch !== null, 'No active epoch', 403);
+    const key = getEpochKey(epoch);
+    demand(key, 'Active epoch key is unavailable', 409);
+    const personas = await callCoordinator('/epochs/' + epoch + '/personas', undefined,
+      { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, key.board_key) });
+    demand(Array.isArray(personas), 'Invalid Coordinator personas', 502);
+    return { epoch, personas };
+  }
+
+  async function handleGrantModerator(body) {
+    const { persona_pk_hash } = parseModeratorGrant(body);
+    const { epoch, personas } = await activePersonas();
+    demand(epoch === getActiveEpoch(), 'Active epoch changed', 409);
+    const persona = personas.find(row => row.persona_pk_hash === persona_pk_hash);
+    demand(persona?.status === PersonaLifecycle.Active, 'Moderator persona must be active', 403);
+    db.prepare('INSERT OR IGNORE INTO moderators VALUES (?, ?)').run(persona_pk_hash, nowSeconds());
+    return { persona_pk_hash, role: ModRole.Moderator };
+  }
+
+  function handleRevokeModerator(body) {
+    const { persona_pk_hash } = parseModeratorGrant(body);
+    db.prepare('DELETE FROM moderators WHERE persona_pk_hash = ?').run(persona_pk_hash);
+    return { persona_pk_hash, role: ModRole.Member };
+  }
+
+  function consumeModCredentials(request, value) {
+    const now = nowSeconds();
+    requireModTimestamp(request.timestamp, now);
+    demand(verifyValue(request.persona_pk, value, request.signature), 'Invalid moderation signature', 403);
+    transaction(db, () => {
+      // The inclusive timestamp window requires retaining a nonce through timestamp + 300.
+      db.prepare('DELETE FROM mod_nonces WHERE expires < ?').run(now);
+      const inserted = db.prepare('INSERT OR IGNORE INTO mod_nonces VALUES (?, ?)')
+        .run(request.nonce, request.timestamp + 300);
+      demand(inserted.changes === 1, 'Moderation nonce already used', 403);
+    });
+  }
+
+  async function modContext(request) {
+    const actorPkHash = digest(unhex(request.persona_pk, 32));
+    const { epoch, personas } = await activePersonas();
+    demand(epoch === getActiveEpoch(), 'Active epoch changed', 403);
+    // Read roles after the network await: an intervening revocation must take effect.
+    return {
+      personas,
+      actor: {
+        actorPkHash, actorRole: moderatorRole(actorPkHash), activeEpoch: epoch, requestEpoch: request.epoch,
+        ...parseModActor(personas.find(row => row.persona_pk_hash === actorPkHash)),
+      },
+    };
+  }
+
+  async function handleModHide(body) {
+    const request = parseModHideRequest(body);
+    const { epoch, object_type, object_id, timestamp, nonce } = request;
+    consumeModCredentials(request, modHideSigValue(D, epoch, object_type, object_id, timestamp, nonce));
+    const { actor } = await modContext(request);
+    decideModHide(actor);
+    return callCoordinator('/admin/hide', { epoch, object_type, object_id });
+  }
+
+  async function handleModMute(body) {
+    const request = parseModMuteRequest(body);
+    const { epoch, persona_pk_hash, timestamp, nonce } = request;
+    consumeModCredentials(request, modMuteSigValue(D, epoch, persona_pk_hash, timestamp, nonce));
+    const { actor, personas } = await modContext(request);
+    decideModMute({ ...actor, targetPkHash: persona_pk_hash, targetRole: moderatorRole(persona_pk_hash) });
+    decideModMuteTarget(personas.find(row => row.persona_pk_hash === persona_pk_hash));
+    return callCoordinator('/admin/mute-persona', { persona_pk_hash });
   }
 
   // --- Public Standing Directory handlers ---
@@ -486,7 +574,10 @@ export async function startStewards({
           return;
         }
         if (path === '/api/directory/status') return send(res, { active_epoch: getActiveEpoch() });
+        if (path === '/api/directory/moderators') return send(res, { moderators: listModerators() });
         const body = await readJson(req);
+        if (path === '/api/mod/hide') return send(res, await handleModHide(body));
+        if (path === '/api/mod/mute-persona') return send(res, await handleModMute(body));
         if (path === '/api/directory/claim') return send(res, handleClaim(body));
         if (path === '/api/directory/challenge') return send(res, handleChallenge(body));
         if (path === '/api/directory/lookup') return send(res, handleLookup(body));
@@ -530,7 +621,7 @@ export async function startStewards({
       }
       if (path === '/api/stewards/content') {
         const epoch = getActiveEpoch();
-        if (epoch === null) return send(res, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], comments: [], polls: [] });
+        if (epoch === null) return send(res, { epoch: null, board_key: null, handle_salt: handleSalt, moderators: listModerators(), personas: [], posts: [], comments: [], polls: [] });
         const epochKey = getEpochKey(epoch);
         demand(epochKey, 'Active epoch key is unavailable', 409);
         const headers = { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, epochKey.board_key) };
@@ -540,7 +631,7 @@ export async function startStewards({
           callCoordinator('/epochs/' + epoch + '/personas', undefined, headers),
           callCoordinator('/epochs/' + epoch + '/comments', undefined, headers),
         ]);
-        return send(res, { epoch, board_key: epochKey.board_key, handle_salt: handleSalt, personas, posts, comments, polls });
+        return send(res, { epoch, board_key: epochKey.board_key, handle_salt: handleSalt, moderators: listModerators(), personas, posts, comments, polls });
       }
 
       if (path === '/api/stewards/invites' && req.method === 'GET') return send(res, handleListInvites());
@@ -553,6 +644,8 @@ export async function startStewards({
         demand(validEpoch(epoch), 'Invalid epoch');
         return send(res, await callCoordinator('/admin/seal', { epoch }));
       }
+      if (path === '/api/stewards/moderators/grant') return send(res, await handleGrantModerator(body));
+      if (path === '/api/stewards/moderators/revoke') return send(res, handleRevokeModerator(body));
       if (path === '/api/stewards/onboard') return send(res, handleOnboard(body), 201);
       if (path === '/api/stewards/mute-persona') {
         return send(res, await callCoordinator('/admin/mute-persona', parseMutePersonaRequest(body)));

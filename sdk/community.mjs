@@ -5,7 +5,7 @@ import {
 import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
-  personaBurnSigValue, parsePersonaRecord,
+  personaBurnSigValue, parsePersonaRecord, modHideSigValue, modMuteSigValue,
 } from './persona.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
@@ -332,6 +332,45 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     } finally {
       key.seed.fill(0);
     }
+  }
+
+  async function moderators() {
+    if (!config.directoryUrl) return [];
+    try {
+      const result = await api(config.directoryUrl, '/api/directory/moderators', undefined, fetcher);
+      requireValue(Array.isArray(result.moderators), 'Invalid moderators');
+      requireValue(result.moderators.every(hash => isHex(hash, 32)), 'Invalid moderator hash');
+      return result.moderators;
+    } catch (error) {
+      if (error.status === 404) return [];
+      throw error;
+    }
+  }
+
+  async function modHide(persona, { objectType, objectId }) {
+    requireValue(config.directoryUrl, 'Community server is not configured');
+    const key = ownPersonaKey(persona);
+    try {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const nonce = hex(randomBytes(16));
+      const signature = signValue(key.seed, modHideSigValue(D, epoch, objectType, objectId, timestamp, nonce));
+      return await api(config.directoryUrl, '/api/mod/hide', {
+        epoch, object_type: objectType, object_id: objectId, persona_pk: key.persona_pk, timestamp, nonce, signature,
+      }, fetcher);
+    } finally { key.seed.fill(0); }
+  }
+
+  async function modMutePersona(persona, targetPersonaPkHash) {
+    requireValue(config.directoryUrl, 'Community server is not configured');
+    const key = ownPersonaKey(persona);
+    try {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const nonce = hex(randomBytes(16));
+      const signature = signValue(key.seed, modMuteSigValue(D, epoch, targetPersonaPkHash, timestamp, nonce));
+      return await api(config.directoryUrl, '/api/mod/mute-persona', {
+        epoch, persona_pk_hash: targetPersonaPkHash, persona_pk: key.persona_pk, timestamp, nonce, signature,
+      }, fetcher);
+    } finally { key.seed.fill(0); }
   }
 
   async function resolveAttribution(attribution) {
@@ -730,6 +769,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   return {
     personas,
+    moderators,
+    modHide,
+    modMutePersona,
     myPersona,
     claimPersona,
     activatePersona,

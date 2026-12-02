@@ -218,3 +218,13 @@ button.comment-toggle { padding: 7px 6px; font-size: .82rem; }
   .comment-item { margin-left: calc(var(--mobile-depth) * 12px); }
   .thread-rail { margin-inline: 6px; padding-left: 5px; }
 }
+
+.mod-tag {
+  display: inline-block;
+  border: 1px solid currentColor;
+  border-radius: .25rem;
+  padding: .05rem .35rem;
+  font-size: .75rem;
+  color: var(--muted);
+}
+.mod-control { font-size: .75rem; }

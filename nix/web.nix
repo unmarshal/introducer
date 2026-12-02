@@ -224,5 +224,19 @@ in
           tlc -workers 1 -metadir "$TMPDIR/tlc" specs/BoardComments.tla
           touch "$out"
         '';
+    moderation-roles-spec =
+      pkgs.runCommand "proxeny-moderation-roles-spec"
+        {
+          nativeBuildInputs = [ pkgs.tlaplus ];
+          strictDeps = true;
+          __darwinAllowLocalNetworking = true;
+        }
+        ''
+          mkdir specs
+          cp ${../specs/ModerationRoles.tla} specs/ModerationRoles.tla
+          cp ${../specs/ModerationRoles.cfg} specs/ModerationRoles.cfg
+          tlc -workers 1 -metadir "$TMPDIR/tlc" specs/ModerationRoles.tla
+          touch "$out"
+        '';
   };
 }
