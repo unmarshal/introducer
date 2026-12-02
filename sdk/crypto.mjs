@@ -111,7 +111,12 @@ export const signValue = (seed, value) => bytesToHex(ed25519.sign(canonical(valu
 export function signAdminRequest(seed, { deploymentId, method, path, timestamp, nonce, body }) {
   requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
   requireValue(method === 'POST', 'Invalid administrator method');
-  requireValue(['/v1/admin/epochs', '/v1/admin/seal', '/v1/admin/hide'].includes(path), 'Invalid administrator path');
+  requireValue(typeof path === 'string', 'Invalid administrator path');
+  const adminPath = path.match(/^\/v1(?:\/c\/((?:[a-zA-Z0-9._~-]|%[0-9a-fA-F]{2})+))?\/admin\/(?:epochs|seal|hide)$/u);
+  requireValue(adminPath, 'Invalid administrator path');
+  if (adminPath[1] !== undefined) {
+    requireValue(decodeURIComponent(adminPath[1]) === deploymentId, 'Administrator path belongs to a different deployment');
+  }
   requireValue(validEpoch(timestamp), 'Invalid administrator timestamp');
   requireValue(isHex(nonce, 16), 'Invalid administrator nonce');
   requireValue(typeof body === 'string', 'Expected serialized request body');

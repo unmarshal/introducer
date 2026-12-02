@@ -12,8 +12,9 @@ import { startStewards } from '../stewards/server.mjs';
 import { startPwa } from '../pwa/serve.mjs';
 import {
   blindRenewal, decodePhrase, digest, directoryIdentity, generatePhrase, hex, importEpochKey,
-  issueRequest, lookupRequest, membershipCommitment, publicKey, randomBytes, signAdminRequest, signValue, unblindRenewal, unhex,
+  issueRequest, lookupRequest, membershipCommitment, publicKey, randomBytes, signAdminRequest, signValue, unblindRenewal, unhex, verifyValue,
 } from '../sdk/crypto.mjs';
+import { listen, send } from '../sdk/http.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
 import { api, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
@@ -100,6 +101,28 @@ try {
   });
   services.push(directory);
   assert.equal(new Set(services.map(service => service.url)).size, 3);
+
+  // Verify the actual request target and body, including a percent-escaped tenant.
+  const signingProbe = await listen(0, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const payload = ['proxeny-admin-v1', 'steward:' + D, req.method, req.url,
+      req.headers['x-admin-timestamp'], req.headers['x-admin-nonce'], digest(body)];
+    send(res, { path: req.url, body: JSON.parse(body), valid: verifyValue(publicKey(adminSeed), payload, req.headers['x-admin-sig']) });
+  });
+  services.push(signingProbe);
+  for (const [index, prefix] of ['/v1', '/v1/c/introducer-e2e', '/v1/c/introducer%2De2e'].entries()) {
+    const scopedDirectory = await startStewards({
+      port: 0, dataDir: join(root, 'signing-probe-' + index), D,
+      coordinatorUrl: signingProbe.url + prefix + '/', adminSeed: hex(adminSeed),
+    });
+    services.push(scopedDirectory);
+    const result = await api(scopedDirectory.url, '/api/stewards/seal', { epoch: 1 });
+    assert.deepEqual(result, { path: prefix + '/admin/seal', body: { epoch: 1 }, valid: true });
+  }
+  console.log('Versioned and tenant coordinator URLs preserve signed HTTP paths');
+
   const steward = (path, body) => api(directory.url, '/api/stewards/' + path, body);
   const memberFetch = async (url, options) => {
     const response = await fetch(url, { ...options, headers: { ...options.headers, Origin: pwa.url } });

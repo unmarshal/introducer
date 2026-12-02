@@ -2,7 +2,7 @@ import { x25519 } from '@noble/curves/ed25519.js';
 import {
   canonical, derive, digest, hashValue, hex, isHex, publicKey, randomBytes, requireValue, signValue, unhex, validPublicKey,
 } from './crypto.mjs';
-import { api, checkMembership } from './member.mjs';
+import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes } from './community-format.mjs';
 import { messageHash, pollScope, proveMembership, scopeHash, slotLimits, utcPeriod, voteMessage } from './zk.mjs';
 
@@ -111,8 +111,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   membership = () => checkMembership(config, manifest, entropy, epoch, null, fetcher),
 } = {}) {
   const { D } = manifest;
-  const epochPrefix = '/v1/epochs/' + epoch + '/';
-  const callCoordinator = (route, body) => api(config.coordinatorUrl, route, body, fetcher);
+  const epochPrefix = '/epochs/' + epoch + '/';
+  const callCoordinator = (route, body) => api(coordinatorEndpoint(config.coordinatorUrl, route), '', body, fetcher);
   const domainTag = (tag, ...values) => [tag, D, String(epoch), ...values];
 
   const requestKeys = postId => deriveRoleKeys(entropy, D, epoch, 'request', postId);
@@ -197,7 +197,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const box = await withBoardKey(key =>
       encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post_id)),
     );
-    return submitRateLimited('/v1/board/posts', { post_id, ...box }, 'request', ciphertextDigest(box, paddedSizes.board));
+    return submitRateLimited('/board/posts', { post_id, ...box }, 'request', ciphertextDigest(box, paddedSizes.board));
   }
 
   async function board() {
@@ -252,7 +252,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     zeroizeKeys(intro);
 
     const box = await sealBox(request_kem_pub, payload, paddedSizes.response, domainTag('proxeny-response-v1', response_id));
-    return submitRateLimited('/v1/responses', { response_id, ...box }, 'respond', ciphertextDigest(box, paddedSizes.response));
+    return submitRateLimited('/responses', { response_id, ...box }, 'respond', ciphertextDigest(box, paddedSizes.response));
   }
 
   async function responses(posts) {
@@ -322,9 +322,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
     const body = { epoch, hid, role, req_sig_pub, resp_sig_pub, pkg_hash, signature, ...box };
     if (role === 'responder') {
-      return submitRateLimited('/v1/intros/deposit', body, 'enter', hashValue([hid, pkg_hash]));
+      return submitRateLimited('/intros/deposit', body, 'enter', hashValue([hid, pkg_hash]));
     }
-    return callCoordinator('/v1/intros/deposit', body);
+    return callCoordinator('/intros/deposit', body);
   }
 
   function signIntroAction(intro, action, payload) {
@@ -332,7 +332,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const keys = introKeys(post_id, role);
     const signature = signValue(keys.sig, payload);
     zeroizeKeys(keys);
-    return callCoordinator('/v1/intros/' + action, { epoch, hid, role, signature });
+    return callCoordinator('/intros/' + action, { epoch, hid, role, signature });
   }
 
   async function reveal({ hid, role, post_id }, status) {
@@ -364,7 +364,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       encryptPadded(key, { poll_id, question, options }, paddedSizes.poll, domainTag('proxeny-poll-v1', poll_id)),
     );
     return submitRateLimited(
-      '/v1/polls',
+      '/polls',
       { poll_id, option_count: options.length, ...box },
       'poll_create',
       ciphertextDigest(box, paddedSizes.poll),
@@ -391,7 +391,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   async function vote(poll_id, option_index) {
     return submitWithProof(
-      '/v1/polls/vote',
+      '/polls/vote',
       { poll_id, option_index },
       voteMessage(D, epoch, poll_id, option_index),
       pollScope(D, epoch, poll_id),

@@ -2,7 +2,7 @@ import { writeFileSync } from 'node:fs';
 import { setTimeout } from 'node:timers/promises';
 import { communityConfig } from './build.mjs';
 import { CLIENT_ORIGIN, COORDINATOR_ORIGIN, STEWARD_ORIGIN } from '../sdk/http.mjs';
-import { api } from '../sdk/member.mjs';
+import { api, coordinatorEndpoint } from '../sdk/member.mjs';
 
 const client = process.env.COORDINATOR_CLIENT_ORIGIN ?? CLIENT_ORIGIN;
 const coordinator = process.env.COORDINATOR_URL ?? COORDINATOR_ORIGIN;
@@ -24,15 +24,15 @@ if (process.argv[2] === '--pwa') {
   await waitFor(client, 'text/html');
 } else {
   await Promise.all([
-    waitFor(coordinator + '/v1/health', 'application/json'),
+    waitFor(coordinatorEndpoint(coordinator, '/health'), 'application/json'),
     waitFor(stewards + '/api/health', 'application/json'),
   ]);
-  let manifest = await api(coordinator, '/v1/manifest');
+  let manifest = await api(coordinatorEndpoint(coordinator, '/manifest'), '');
   if (manifest.D !== process.env.DEPLOYMENT_ID) throw new Error('Unexpected Coordinator deployment');
   const directory = await api(stewards, '/api/directory/status');
   if (!manifest.active_epoch || manifest.active_epoch !== directory.active_epoch) {
     await api(stewards, '/api/stewards/open-epoch', { epoch: manifest.active_epoch ?? 1 });
-    manifest = await api(coordinator, '/v1/manifest');
+    manifest = await api(coordinatorEndpoint(coordinator, '/manifest'), '');
   }
   const config = communityConfig(manifest, coordinator, stewards);
   writeFileSync(new URL('../pwa/dist/community.json', import.meta.url), JSON.stringify(config, null, 2) + '\n');

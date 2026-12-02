@@ -13,6 +13,7 @@ import {
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideIssuance, decideLookup, decideOnboard, decideOpenEpoch } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
+import { coordinatorEndpoint } from '../sdk/member.mjs';
 
 const DIRECTORY_SCHEMA = `
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -98,7 +99,7 @@ export async function startStewards({
   D = process.env.DEPLOYMENT_ID ?? DEPLOYMENT,
   clientOrigin = process.env.COORDINATOR_CLIENT_ORIGIN ?? CLIENT_ORIGIN,
   coordinatorUrl = process.env.COORDINATOR_URL ?? COORDINATOR_ORIGIN,
-  adminSeed = process.env.STEWARD_ADMIN_SEED,
+  adminSeed = process.env.STEWARD_ADMIN_SEED ?? process.env.STEWARD_ADMIN_SEED_HEX,
   bundleFile = fileURLToPath(new URL('./dist/stewards.js', import.meta.url)),
 } = {}) {
   demand(validDeployment(D), 'Invalid deployment ID');
@@ -126,18 +127,19 @@ export async function startStewards({
   const getActiveEpoch = () => Number(db.prepare('SELECT value FROM settings WHERE name = ?').get('active_epoch')?.value ?? 0) || null;
   const getEpochKey = epoch => db.prepare('SELECT * FROM epoch_keys WHERE epoch = ?').get(epoch);
 
-  async function callCoordinator(path, body) {
+  async function callCoordinator(route, body) {
+    const endpointUrl = coordinatorEndpoint(coordinatorUrl, route);
     const rawBody = body === undefined ? undefined : JSON.stringify(body);
     const headers = rawBody === undefined ? {} : {
       'Content-Type': 'application/json',
       ...signAdminRequest(adminKey.seed, {
-        deploymentId: D, method: 'POST', path, body: rawBody,
+        deploymentId: D, method: 'POST', path: new URL(endpointUrl).pathname, body: rawBody,
         timestamp: nowSeconds(), nonce: hex(randomBytes(16)),
       }),
     };
     let response;
     try {
-      response = await fetch(coordinatorUrl + path, {
+      response = await fetch(endpointUrl, {
         ...(body === undefined ? {} : {
           method: 'POST',
           headers,
@@ -237,7 +239,7 @@ export async function startStewards({
 
   async function handleOpenEpoch(body) {
     const { epoch } = fields(body, ['epoch']);
-    const remote = await callCoordinator('/v1/manifest');
+    const remote = await callCoordinator('/manifest');
 
     const plan = decideOpenEpoch({
       remoteD: remote.D,
@@ -257,7 +259,7 @@ export async function startStewards({
     }
 
     const keys = getEpochKey(epoch);
-    const synced = await callCoordinator('/v1/admin/epochs', {
+    const synced = await callCoordinator('/admin/epochs', {
       epoch,
       spki: keys.spki,
       opens: keys.opens,
@@ -353,7 +355,7 @@ export async function startStewards({
       demand(sameOrigin, 'Steward origin required', 403);
 
       if (path === '/api/stewards/setup') {
-        const remote = await callCoordinator('/v1/manifest');
+        const remote = await callCoordinator('/manifest');
         return send(res, { deploymentId: D, admin_pubkey: adminKey.publicKey, ...setup,
           active_epoch: remote.active_epoch, directory_epoch: getActiveEpoch() });
       }
@@ -367,12 +369,12 @@ export async function startStewards({
       if (path === '/api/stewards/seal') {
         const { epoch } = fields(body, ['epoch']);
         demand(validEpoch(epoch), 'Invalid epoch');
-        return send(res, await callCoordinator('/v1/admin/seal', { epoch }));
+        return send(res, await callCoordinator('/admin/seal', { epoch }));
       }
       if (path === '/api/stewards/onboard') return send(res, handleOnboard(body), 201);
       if (path === '/api/stewards/hide') {
         fields(body, ['epoch', 'object_type', 'object_id']);
-        return send(res, await callCoordinator('/v1/admin/hide', body));
+        return send(res, await callCoordinator('/admin/hide', body));
       }
       return send(res, handleRevoke(body));
     });
