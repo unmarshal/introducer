@@ -6,7 +6,7 @@ use super::{Community, PendingWrite, enrollment, immediate, utc_date};
 use proxeny_core::{
     Rejection,
     protocol::{
-        self, Deposit, Envelope, Intro, IntroAction, IntroParty, Role,
+        self, Deposit, Envelope, Intro, IntroAction, IntroParty, ReadTokenHeader, Role,
         community::{
             EncryptedWrite, IntroDeposit, ObjectKind, PollVote, ProofWrite, SignedIntroAction,
             hex_field,
@@ -175,7 +175,14 @@ impl Community<'_> {
         Ok(protocol::format_intro_status(&row))
     }
 
-    pub fn intro_status(&self, epoch: i64, hid: &str) -> Result<Value> {
+    pub fn intro_status(
+        &self,
+        epoch: i64,
+        hid: &str,
+        header: ReadTokenHeader<'_>,
+    ) -> Result<Value> {
+        // Authenticate before looking up the introduction to avoid an existence oracle.
+        authorize_read(self.db, epoch, header)?;
         enrollment::get_epoch(self.db, epoch)?;
         let row =
             get_intro(self.db, epoch, hid)?.ok_or(Rejection::new(404, "Introduction not found"))?;
@@ -187,8 +194,10 @@ impl Community<'_> {
         kind: ReadKind,
         epoch: i64,
         tag: Option<&str>,
+        header: ReadTokenHeader<'_>,
     ) -> Result<Value> {
         let tx = self.db.transaction()?;
+        authorize_read(&tx, epoch, header)?;
         enrollment::get_epoch(&tx, epoch)?;
         let rows = match kind {
             ReadKind::Board => read_objects(&tx, "SELECT json_object('post_id', post_id, 'epoch', epoch, 'iv_hex', iv_hex,
@@ -342,4 +351,9 @@ fn read_polls(db: &Connection, epoch: i64) -> Result<Vec<Value>> {
         .query_map([epoch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(protocol::aggregate_poll_tallies(polls, &votes))
+}
+
+fn authorize_read(db: &Connection, epoch: i64, header: ReadTokenHeader<'_>) -> Result<()> {
+    let pinned = enrollment::read_token_hash(db, epoch)?;
+    Ok(protocol::verify_read_token(header, pinned.as_deref())?)
 }

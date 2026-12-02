@@ -18,7 +18,7 @@ use proxeny_coordinator::{
     storage,
 };
 use proxeny_core::{
-    crypto::{hash_value, public_key, sign_value, verify_value},
+    crypto::{digest, hash_value, public_key, sign_value, verify_value},
     protocol::{AdminRequest, admin_payload},
     tree,
 };
@@ -233,7 +233,7 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
         let board: Value = serde_json::from_str(include_str!("fixtures/board-proof.json"))?;
         let registration = json!({
             "epoch": 1, "spki": rsa["spki"], "opens": NOW - 60, "closes": NOW + 60,
-            "activate": false
+            "activate": false, "read_token_hash": digest(&[0xab; 32])
         });
         let staged = admin(
             &service,
@@ -339,7 +339,13 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
         )
         .await?;
         assert_eq!(replay["error"], "Already spent");
-        let posts = client(&service, "/v1/epochs/1/board", None, StatusCode::OK).await?;
+        let posts = community_read(
+            &service,
+            "/v1/epochs/1/board",
+            &"ab".repeat(32),
+            StatusCode::OK,
+        )
+        .await?;
         assert_eq!(posts.as_array().unwrap().len(), 1);
         assert_eq!(posts[0]["post_id"], id);
 
@@ -355,8 +361,316 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
         )
         .await?;
         assert_eq!(
-            client(&service, "/v1/epochs/1/board", None, StatusCode::OK).await?,
+            community_read(
+                &service,
+                "/v1/epochs/1/board",
+                &"ab".repeat(32),
+                StatusCode::OK
+            )
+            .await?,
             json!([])
+        );
+        Ok(())
+    })
+}
+
+async fn community_read(
+    service: &TowerToHyperService<Router>,
+    path: &str,
+    token: &str,
+    status: StatusCode,
+) -> Result<Value> {
+    let response = service
+        .call(
+            request(Method::GET, path, CLIENT)
+                .header("X-Proxeny-Read-Token", token)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        CLIENT
+    );
+    json_response(response, status).await
+}
+
+#[test]
+fn gates_community_reads_and_keeps_public_audits_open() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let steward = SigningKey::from_bytes(&[9; 32]);
+        let service = coordinator(&data.0, &steward)?;
+        let rsa: Value =
+            serde_json::from_str(include_str!("../../proxeny-core/fixtures/rsa-pss.json"))?;
+        let token = "ab".repeat(32);
+        let hash = digest(&[0xab; 32]);
+        let mut registration =
+            json!({"epoch": 1, "spki": rsa["spki"], "opens": NOW - 60, "closes": NOW + 60});
+        let rejected = admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            registration.clone(),
+            1,
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+        assert_eq!(rejected["error"], "Epoch requires read token hash");
+        registration["read_token_hash"] = json!(hash);
+        let opened = admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            registration,
+            2,
+            StatusCode::OK,
+        )
+        .await?;
+        assert!(opened.get("read_token_hash").is_none());
+        let hid = "12".repeat(32);
+        let absent_hid = "34".repeat(32);
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        db.execute("INSERT INTO intros (hid, epoch, req_sig_pub, resp_sig_pub, created_at) VALUES (?, 1, ?, ?, ?)",
+            rusqlite::params![hid, public_key(&steward), public_key(&steward), NOW])?;
+        // A second epoch with a distinct pin exercises epoch scoping independently of RSA rotation.
+        db.execute("INSERT INTO epochs SELECT 2, spki, 'second-key', opens, closes, 'second-fingerprint' FROM epochs WHERE epoch = 1", [])?;
+        db.execute(
+            "INSERT INTO epoch_read_tokens VALUES (2, ?)",
+            [digest(&[0xcd; 32])],
+        )?;
+        drop(db);
+
+        let routes = [
+            "board".to_owned(),
+            "responses".to_owned(),
+            "mailbox".to_owned(),
+            "polls".to_owned(),
+            format!("intros/{hid}"),
+            format!("intros/{absent_hid}"),
+        ];
+        for route in &routes {
+            let path = format!("/v1/epochs/1/{route}");
+            let missing = client(&service, &path, None, StatusCode::UNAUTHORIZED).await?;
+            assert_eq!(missing["error"], "Read token required");
+            let no_origin = service
+                .call(Request::builder().uri(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(
+                json_response(no_origin, StatusCode::UNAUTHORIZED).await?,
+                missing
+            );
+            for raw in [
+                String::new(),
+                "ab".repeat(31),
+                "ab".repeat(33),
+                "AB".repeat(32),
+                "gg".repeat(32),
+                "cd".repeat(32),
+                format!("{token},{token}"),
+            ] {
+                let invalid =
+                    community_read(&service, &path, &raw, StatusCode::UNAUTHORIZED).await?;
+                assert_eq!(invalid["error"], "Invalid read token");
+            }
+            let duplicate = service
+                .call(
+                    request(Method::GET, &path, CLIENT)
+                        .header("x-proxeny-read-token", &token)
+                        .header("X-Proxeny-Read-Token", &token)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                json_response(duplicate, StatusCode::UNAUTHORIZED).await?["error"],
+                "Duplicate read token header"
+            );
+            let non_ascii = service
+                .call(
+                    request(Method::GET, &path, CLIENT)
+                        .header(
+                            "x-proxeny-read-token",
+                            header::HeaderValue::from_bytes(&[0xff])?,
+                        )
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                json_response(non_ascii, StatusCode::UNAUTHORIZED).await?["error"],
+                "Invalid read token"
+            );
+            let status = if route == &format!("intros/{absent_hid}") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            community_read(&service, &path, &token, status).await?;
+            let other_epoch = format!("/v1/epochs/2/{route}");
+            community_read(&service, &other_epoch, &token, StatusCode::UNAUTHORIZED).await?;
+            let unknown_epoch = format!("/v1/epochs/3/{route}");
+            assert_eq!(
+                community_read(&service, &unknown_epoch, &token, StatusCode::UNAUTHORIZED).await?["error"],
+                "Read token required"
+            );
+
+            let preflight = service
+                .call(
+                    request(Method::OPTIONS, &path, CLIENT)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                        .header(
+                            header::ACCESS_CONTROL_REQUEST_HEADERS,
+                            "X-Proxeny-Read-Token",
+                        )
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                proxeny_coordinator::transport::ALLOWED_READ_HEADERS
+            );
+            assert_eq!(
+                preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                CLIENT
+            );
+            let wrong_origin = service
+                .call(
+                    request(Method::GET, &path, STEWARD)
+                        .header("x-proxeny-read-token", &token)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            json_response(wrong_origin, StatusCode::FORBIDDEN).await?;
+            let wrong_method = service
+                .call(
+                    request(Method::OPTIONS, &path, CLIENT)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            json_response(wrong_method, StatusCode::FORBIDDEN).await?;
+        }
+        for path in ["/v1/health", "/v1/manifest", "/v1/epochs/1/snapshot"] {
+            let response = service
+                .call(Request::builder().uri(path).body(Body::empty())?)
+                .await?;
+            let public = json_response(response, StatusCode::OK).await?.to_string();
+            assert!(!public.contains("read_token_hash"));
+            assert!(!public.contains(&hash));
+            assert!(!public.contains(&token));
+        }
+        for path in ["/v1/manifest", "/v1/epochs/1/snapshot"] {
+            let preflight = service
+                .call(
+                    request(Method::OPTIONS, path, CLIENT)
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                "Content-Type"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn migrates_legacy_epochs_fail_closed_and_pins_once() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let steward = SigningKey::from_bytes(&[9; 32]);
+        let service = coordinator(&data.0, &steward)?;
+        let rsa: Value =
+            serde_json::from_str(include_str!("../../proxeny-core/fixtures/rsa-pss.json"))?;
+        let token = "ab".repeat(32);
+        let hash = digest(&[0xab; 32]);
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            json!({"epoch": 1, "spki": rsa["spki"],
+            "opens": NOW - 60, "closes": NOW + 60, "read_token_hash": hash}),
+            1,
+            StatusCode::OK,
+        )
+        .await?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        db.execute("DROP TABLE epoch_read_tokens", [])?;
+        drop(db);
+        drop(service);
+        let service = coordinator(&data.0, &steward)?;
+        let snapshot = client(&service, "/v1/epochs/1/snapshot", None, StatusCode::OK).await?;
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            json!({"epoch": 1}),
+            2,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(
+            community_read(
+                &service,
+                "/v1/epochs/1/board",
+                &token,
+                StatusCode::UNAUTHORIZED
+            )
+            .await?["error"],
+            "Read token required"
+        );
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            json!({"epoch": 1, "read_token_hash": "bad"}),
+            3,
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+        for nonce in [4, 5] {
+            admin(
+                &service,
+                &steward,
+                "/v1/admin/epochs",
+                json!({"epoch": 1, "read_token_hash": hash}),
+                nonce,
+                StatusCode::OK,
+            )
+            .await?;
+        }
+        let conflict = admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            json!({"epoch": 1, "read_token_hash": digest(&[0xcd; 32])}),
+            6,
+            StatusCode::CONFLICT,
+        )
+        .await?;
+        assert_eq!(conflict["error"], "Epoch read token hash is already pinned");
+        let reopened = coordinator(&data.0, &steward)?;
+        assert_eq!(
+            community_read(&reopened, "/v1/epochs/1/board", &token, StatusCode::OK).await?,
+            json!([])
+        );
+        assert_eq!(
+            client(&reopened, "/v1/epochs/1/snapshot", None, StatusCode::OK).await?,
+            snapshot
+        );
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        let pinned: String = db.query_row(
+            "SELECT token_hash FROM epoch_read_tokens WHERE epoch = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(pinned, hash);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM epoch_read_tokens", [], |row| row
+                .get::<_, i64>(0))?,
+            1
         );
         Ok(())
     })

@@ -13,12 +13,14 @@ VARIABLES
     dirLedger,         \* SUBSET [pseudo: People, epoch: Epochs]
     delivered,         \* SUBSET [pseudo: People, epoch: Epochs]
     coordActiveEpoch,  \* 0..2
+    coordReadPin,      \* [Epochs -> BOOLEAN]: sha256(read_token_e) pinned on Coordinator
+    readGrant,         \* SUBSET [person: People, epoch: Epochs]: authorized community reads
     spent,             \* SUBSET [epoch: Epochs, token: People]
     pending,           \* SUBSET [epoch: Epochs, token: People, leaf: People]
     sealed             \* [Epochs -> SUBSET People]
 
 vars == <<escrow, standing, revokeQuorum, dirActiveEpoch, dirLedger, delivered,
-          coordActiveEpoch, spent, pending, sealed>>
+          coordActiveEpoch, coordReadPin, readGrant, spent, pending, sealed>>
 
 PendingFor(e) == {x \in pending : x.epoch = e}
 SpentFor(e)   == {x \in spent   : x.epoch = e}
@@ -33,6 +35,8 @@ Init ==
     /\ dirLedger = {}
     /\ delivered = {}
     /\ coordActiveEpoch = 0
+    /\ coordReadPin = [e \in Epochs |-> FALSE]
+    /\ readGrant = {}
     /\ spent = {}
     /\ pending = {}
     /\ sealed = [e \in Epochs |-> {}]
@@ -44,10 +48,10 @@ Onboard(p) ==
     /\ escrow' = escrow \cup {p}
     /\ standing' = [standing EXCEPT ![p] = "active"]
     /\ UNCHANGED <<revokeQuorum, dirActiveEpoch, dirLedger, delivered,
-                   coordActiveEpoch, spent, pending, sealed>>
+                   coordActiveEpoch, coordReadPin, readGrant, spent, pending, sealed>>
 
-\* Open next epoch: Coordinator seals outgoing pending pool before activating e,
-\* then Standing Directory syncs active epoch.
+\* Open next epoch: Coordinator seals outgoing pending pool before activating e
+\* and pins sha256(read_token_e) for community read gating; Directory syncs active epoch.
 OpenEpoch(e) ==
     /\ e \in Epochs
     /\ e = coordActiveEpoch + 1
@@ -56,10 +60,11 @@ OpenEpoch(e) ==
             /\ pending' = pending \ PendingFor(coordActiveEpoch)
        ELSE /\ UNCHANGED <<sealed, pending>>
     /\ coordActiveEpoch' = e
+    /\ coordReadPin' = [coordReadPin EXCEPT ![e] = TRUE]
     /\ dirActiveEpoch' = e
-    /\ UNCHANGED <<escrow, standing, revokeQuorum, dirLedger, delivered, spent>>
+    /\ UNCHANGED <<escrow, standing, revokeQuorum, dirLedger, delivered, readGrant, spent>>
 
-\* Standing Directory issues 1 blind signature per (pseudonym, epoch) while active.
+\* Standing Directory issues 1 blind signature + epoch board key per (pseudonym, epoch) while active.
 \* Reply may be dropped (lost reply) and recovered via RetryIssue while active.
 Issue(p, e, dropReply) ==
     LET row == [pseudo |-> p, epoch |-> e]
@@ -69,7 +74,7 @@ Issue(p, e, dropReply) ==
        /\ dirLedger' = dirLedger \cup {row}
        /\ delivered' = IF dropReply THEN delivered ELSE delivered \cup {row}
        /\ UNCHANGED <<escrow, standing, revokeQuorum, dirActiveEpoch,
-                      coordActiveEpoch, spent, pending, sealed>>
+                      coordActiveEpoch, coordReadPin, readGrant, spent, pending, sealed>>
 
 RetryIssue(p, e) ==
     LET row == [pseudo |-> p, epoch |-> e]
@@ -78,7 +83,7 @@ RetryIssue(p, e) ==
        /\ row \in dirLedger /\ row \notin delivered
        /\ delivered' = delivered \cup {row}
        /\ UNCHANGED <<escrow, standing, revokeQuorum, dirActiveEpoch,
-                      dirLedger, coordActiveEpoch, spent, pending, sealed>>
+                      dirLedger, coordActiveEpoch, coordReadPin, readGrant, spent, pending, sealed>>
 
 \* 3-of-5 stewards decrypt escrow and submit 3 distinct Schnorr signatures to revoke p.
 Revoke(p, Q) ==
@@ -88,7 +93,7 @@ Revoke(p, Q) ==
     /\ standing' = [standing EXCEPT ![p] = "revoked"]
     /\ revokeQuorum' = [revokeQuorum EXCEPT ![p] = Q]
     /\ UNCHANGED <<escrow, dirActiveEpoch, dirLedger, delivered,
-                   coordActiveEpoch, spent, pending, sealed>>
+                   coordActiveEpoch, coordReadPin, readGrant, spent, pending, sealed>>
 
 \* Coordinator verifies unblinded RSA-PSS token for active epoch and admits C_e.
 \* Coordinator never checks standing or pseudonym_id.
@@ -103,7 +108,20 @@ Redeem(p, e) ==
        /\ spent' = spent \cup {tok}
        /\ pending' = pending \cup {pair}
        /\ UNCHANGED <<escrow, standing, revokeQuorum, dirActiveEpoch,
-                      dirLedger, delivered, coordActiveEpoch, sealed>>
+                      dirLedger, delivered, coordActiveEpoch, coordReadPin, readGrant, sealed>>
+
+\* Coordinator verifies shared per-epoch read token against pinned sha256(read_token_e).
+\* Only members who received epoch e issuance (board_key_e) can derive read_token_e.
+CommunityRead(p, e) ==
+    LET row == [pseudo |-> p, epoch |-> e]
+        grant == [person |-> p, epoch |-> e]
+    IN /\ e \in Epochs
+       /\ coordReadPin[e]
+       /\ row \in delivered
+       /\ grant \notin readGrant
+       /\ readGrant' = readGrant \cup {grant}
+       /\ UNCHANGED <<escrow, standing, revokeQuorum, dirActiveEpoch, dirLedger,
+                      delivered, coordActiveEpoch, coordReadPin, spent, pending, sealed>>
 
 \* Rolling mid-epoch Append seal on Coordinator.
 Seal(e) ==
@@ -112,7 +130,7 @@ Seal(e) ==
     /\ sealed' = [sealed EXCEPT ![e] = @ \cup PendingLeaves(e)]
     /\ pending' = pending \ PendingFor(e)
     /\ UNCHANGED <<escrow, standing, revokeQuorum, dirActiveEpoch,
-                   dirLedger, delivered, coordActiveEpoch, spent>>
+                   dirLedger, delivered, coordActiveEpoch, coordReadPin, readGrant, spent>>
 
 Next ==
     \/ \E p \in People : Onboard(p)
@@ -121,6 +139,7 @@ Next ==
     \/ \E p \in People, e \in Epochs : RetryIssue(p, e)
     \/ \E p \in People, Q \in {S \in SUBSET Stewards : Cardinality(S) = Quorum} : Revoke(p, Q)
     \/ \E p \in People, e \in Epochs : Redeem(p, e)
+    \/ \E p \in People, e \in Epochs : CommunityRead(p, e)
     \/ \E e \in Epochs : Seal(e)
 
 Spec == Init /\ [][Next]_vars
@@ -150,6 +169,15 @@ SingleSpendAccounting ==
 CutoverSealsOutgoingPending ==
     coordActiveEpoch = 2 => PendingFor(1) = {}
 
+ReadPinMatchesOpenedEpochs ==
+    \A e \in Epochs : coordReadPin[e] <=> e <= coordActiveEpoch
+
+ReadRequiresPinnedEpochAndIssuance ==
+    \A g \in readGrant :
+        /\ coordReadPin[g.epoch]
+        /\ [pseudo |-> g.person, epoch |-> g.epoch] \in dirLedger
+        /\ [pseudo |-> g.person, epoch |-> g.epoch] \in delivered
+
 \* --- Temporal transition properties ---
 
 FreshIssueRequiresActive ==
@@ -161,12 +189,17 @@ RevocationIsMonotonic ==
 SealedIsMonotonic ==
     [][\A e \in Epochs : sealed[e] \subseteq sealed'[e]]_vars
 
-\* Existential witness: Alice renews into Epoch 2, Bob is revoked by 3-of-5 quorum
-\* after Epoch 1 and excluded from Epoch 2.
+ReadPinIsMonotonic ==
+    [][\A e \in Epochs : coordReadPin[e] => coordReadPin'[e]]_vars
+
+\* Existential witness: Alice renews into Epoch 2 and reads Epoch 2; Bob is revoked
+\* by 3-of-5 quorum after Epoch 1 and is excluded from Epoch 2 membership and reads.
 NeverExpectedExclusion ==
     ~(/\ coordActiveEpoch = 2
       /\ Alice \in sealed[1] /\ Bob \in sealed[1]
       /\ standing[Bob] = "revoked"
       /\ Alice \in sealed[2] /\ Bob \notin sealed[2]
+      /\ [person |-> Alice, epoch |-> 2] \in readGrant
+      /\ [person |-> Bob, epoch |-> 2] \notin readGrant
       /\ PendingFor(1) = {} /\ PendingFor(2) = {})
 =============================================================================

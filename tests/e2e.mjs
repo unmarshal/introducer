@@ -18,7 +18,7 @@ import { listen, send } from '../sdk/http.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
 import { api, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
-import { communityClient } from '../sdk/community.mjs';
+import { communityClient, deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
 import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from '../sdk/zk.mjs';
 
 assert.equal(process.versions.node.split('.')[0], '24', 'Use Node 24');
@@ -76,7 +76,12 @@ function inspectDb(path, expectedColumns, forbidden) {
         "import { readFileSync } from 'node:fs'; process.stdout.write(readFileSync(process.argv[1]));", raw],
       { maxBuffer: 16 * 1024 * 1024 });
       assert(bytes.length > 32, raw + ' must contain persisted data');
-      for (const secret of forbidden) assert(!bytes.includes(secret), raw + ' contains cross-boundary data');
+      for (const secret of forbidden) {
+        assert(!bytes.includes(secret), raw + ' contains cross-boundary data');
+        if (/^[a-f0-9]{64}$/u.test(secret)) {
+          assert(!bytes.includes(Buffer.from(secret, 'hex')), raw + ' contains raw secret bytes');
+        }
+      }
     }
   } finally {
     db.close();
@@ -139,7 +144,18 @@ try {
   const memberAPI = (origin, route, body) => api(origin, route, body, memberFetch);
   const dir = (path, body) => memberAPI(directory.url, '/api/directory/' + path, body);
   const redeem = async body => (await memberAPI(coord.url, '/v1/redeem', body)).status;
-  const snapshot = epoch => memberAPI(coord.url, '/v1/epochs/' + epoch + '/snapshot');
+  const snapshot = async epoch => {
+    const result = await memberAPI(coord.url, '/v1/epochs/' + epoch + '/snapshot');
+    assert(!JSON.stringify(result).includes('read_token_hash'));
+    return result;
+  };
+  const communityRoutes = ['board', 'responses', 'mailbox', 'polls', 'intros/' + '12'.repeat(32)];
+  const assertAnonymousReadsDenied = async epoch => {
+    for (const route of communityRoutes) {
+      await assert.rejects(memberAPI(coord.url, '/v1/epochs/' + epoch + '/' + route),
+        expectHttp(401, /^Read token required$/u));
+    }
+  };
   const coordinatorAdmin = (path, body, origin = directory.url) => api(coord.url, '/v1/admin/' + path, body,
     (url, options) => fetch(url, { ...options, headers: { ...options.headers, Origin: origin,
       ...signAdminRequest(adminSeed, {
@@ -154,6 +170,8 @@ try {
   assert.deepEqual(await steward('content'), { epoch: null, board_key: null, posts: [], polls: [] });
   await steward('open-epoch', { epoch: 1 });
   const manifest = await memberAPI(coord.url, '/v1/manifest');
+  assert(!JSON.stringify(manifest).includes('read_token_hash'));
+  await assertAnonymousReadsDenied(1);
   const config = communityConfig(manifest, coord.url, directory.url);
   writeFileSync(join(buildPaths.pwaDir, 'community.json'), JSON.stringify(config));
   const epoch1 = await getManifest(config, memberFetch);
@@ -343,10 +361,17 @@ try {
       challenges: ['nonce', 'auth_pubkey', 'expires'],
       invites: ['code_hash', 'batch_id', 'status', 'pseudonym_id', 'escrow_blob_id', 'claimed_auth_pubkey', 'created_at', 'expires_at', 'claimed_at'],
     }, directoryForbidden);
-    const boardKeys = directory.db.prepare('SELECT board_key FROM epoch_keys').all().map(row => row.board_key);
+    const epochKeys = directory.db.prepare('SELECT epoch, board_key FROM epoch_keys').all();
+    const boardKeys = epochKeys.map(row => row.board_key);
+    const readTokens = epochKeys.map(row => deriveReadToken(D, row.epoch, row.board_key));
+    for (const row of epochKeys) {
+      assert.equal(coord.query('SELECT token_hash FROM epoch_read_tokens WHERE epoch = ?', row.epoch).token_hash,
+        deriveReadTokenHash(D, row.epoch, row.board_key));
+    }
     inspectDb(coordinatorPath, {
       admin_nonces: ['scope', 'nonce', 'expires'],
       settings: ['name', 'value'], epochs: ['epoch', 'spki', 'key_id', 'opens', 'closes', 'fingerprint'],
+      epoch_read_tokens: ['epoch', 'token_hash'],
       spent: ['epoch', 'token_hash'], pending: ['epoch', 'token_hash', 'commitment'],
       members: ['epoch', 'position', 'commitment'], history: ['epoch', 'sequence', 'entry'],
       checkpoints: ['epoch', 'sequence', 'envelope'],
@@ -360,7 +385,7 @@ try {
       polls: ['poll_id', 'epoch', 'option_count', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       votes: ['epoch', 'poll_id', 'nullifier', 'option_index'],
     }, [...inviteCodes, ...names, ...fingerprints, ...people.flatMap(person => [person.pseudonym_id, person.auth_pubkey]),
-      ...communitySecrets, ...boardKeys]);
+      ...communitySecrets, ...boardKeys, ...readTokens]);
   }
   privacy();
   console.log('Onboarded Alice and Bob. Database schemas, rows and WAL files preserve the role boundaries');
@@ -497,6 +522,8 @@ try {
     if (options.body) {
       const body = JSON.parse(options.body);
       assert(!Object.hasOwn(body, 'board_key'));
+      assert(!Object.hasOwn(body, 'read_token'));
+      assert.equal(new Headers(options.headers).get('X-Proxeny-Read-Token'), null);
       requests.set(new URL(url).pathname, body);
     }
     return memberFetch(url, options);
@@ -506,7 +533,10 @@ try {
   const bobCommunity = communityClient(config, epoch1, bob.entropy, bobSigned.board_key, communityFetch);
   const carolBoardKey = (await issueMember(config, epoch1, carol.entropy, carol.pseudonym_id, memberFetch)).board_key;
   const carolCommunity = communityClient(config, epoch1, carol.entropy, carolBoardKey, communityFetch);
-  const coordinator = (route, body) => memberAPI(coord.url, '/v1/' + route, body);
+  const readToken1 = deriveReadToken(D, 1, boardKey1);
+  const coordinator = (route, body) => api(coord.url, '/v1/' + route, body, memberFetch,
+    body === undefined ? { 'X-Proxeny-Read-Token': readToken1 } : {});
+  assert.deepEqual(await aliceCommunity.mailbox(), []);
   const postFields = { category: 'Mentorship', title: 'Portfolio critique circle', body: 'Trade feedback on three draft case studies.' };
   communitySecrets.push(...Object.values(postFields));
   const { post_id } = await aliceCommunity.postBoard(postFields);
@@ -690,6 +720,11 @@ try {
   assert.deepEqual(await steward('open-epoch', { epoch: 2 }), opened);
   const epoch2 = await getManifest(config, memberFetch);
   assert.equal(epoch2.active_epoch, 2);
+  assert(!JSON.stringify(epoch2).includes('read_token_hash'));
+  await assertAnonymousReadsDenied(2);
+  for (const route of communityRoutes) {
+    await assert.rejects(coordinator('epochs/2/' + route), expectHttp(401, /^Invalid read token$/u));
+  }
   assert.notEqual(epoch2.epochs[1].key_id, epoch2.epochs[0].key_id);
   await assert.rejects(coordinatorAdmin('epochs', { epoch: 2, spki: epoch2.epochs[0].spki }),
     expectHttp(409, /already pinned/u));
@@ -720,7 +755,15 @@ try {
   communitySecrets.push(...Object.values(nextPost));
   await alice2Community.postBoard(nextPost);
   assert.equal((await alice2Community.board())[0].title, nextPost.title);
-  assert.deepEqual(await bob2Community.board(), []);
+  for (const read of [() => bob2Community.board(), () => bob2Community.responses([]),
+    () => bob2Community.mailbox(), () => bob2Community.polls(),
+    () => bob2Community.status({ hid: '12'.repeat(32) })]) {
+    await assert.rejects(read, expectHttp(401, /^Invalid read token$/u));
+  }
+  const epoch2Content = await steward('content');
+  assert.equal(epoch2Content.epoch, 2);
+  assert.equal(epoch2Content.board_key, boardKey2);
+  assert.equal(epoch2Content.posts.length, 1);
   await assert.rejects(bob2Community.postBoard(nextPost), /absent from the sealed epoch/u);
   const { members: members2 } = await snapshot(2);
   const period2 = utcPeriod();

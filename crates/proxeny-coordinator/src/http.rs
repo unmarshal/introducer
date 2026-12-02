@@ -170,10 +170,10 @@ enum Route {
 impl Route {
     const fn access(&self) -> Access {
         match self {
-            Self::Manifest | Self::Snapshot(_) => Access::Read(CorsOriginPolicy::ClientOrSteward),
-            Self::CommunityRead(..) | Self::IntroStatus(..) => {
-                Access::Read(CorsOriginPolicy::Client)
+            Self::Manifest | Self::Snapshot(_) => {
+                Access::PublicRead(CorsOriginPolicy::ClientOrSteward)
             }
+            Self::CommunityRead(..) | Self::IntroStatus(..) => Access::CommunityRead,
             Self::Redeem
             | Self::EncryptedWrite(_)
             | Self::IntroDeposit
@@ -247,7 +247,7 @@ fn handle_route(app: &App, route: Route, access: Access, request: &RequestData) 
     let now = (app.clock)()?;
     let mut db = storage::connect(&app.db_path)?;
     match access {
-        Access::Read(_) | Access::ClientWrite => {}
+        Access::PublicRead(_) | Access::CommunityRead | Access::ClientWrite => {}
         Access::StewardWrite => {
             let scope = format!("steward:{}", app.identity.deployment);
             // Consume valid nonces once, including for commands rejected by the operation.
@@ -276,15 +276,20 @@ fn handle_route(app: &App, route: Route, access: Access, request: &RequestData) 
         Route::EncryptedWrite(kind) => community
             .encrypted_write(kind, &request.json()?, now, |_| Ok(()))?
             .commit(),
-        Route::CommunityRead(epoch, ReadKind::Mailbox) => {
-            community.read_community(ReadKind::Mailbox, epoch, mailbox_tag(&request.uri)?)
+        Route::CommunityRead(epoch, ReadKind::Mailbox) => community.read_community(
+            ReadKind::Mailbox,
+            epoch,
+            mailbox_tag(&request.uri)?,
+            request.read_token(),
+        ),
+        Route::CommunityRead(epoch, kind) => {
+            community.read_community(kind, epoch, None, request.read_token())
         }
-        Route::CommunityRead(epoch, kind) => community.read_community(kind, epoch, None),
         Route::IntroDeposit => community
             .intro_deposit(&request.json()?, now, |_| Ok(()))?
             .commit(),
         Route::IntroductionAction(action) => community.intro_action(&request.json()?, action),
-        Route::IntroStatus(epoch, hid) => community.intro_status(epoch, &hid),
+        Route::IntroStatus(epoch, hid) => community.intro_status(epoch, &hid, request.read_token()),
         Route::PollVote => community.poll_vote(&request.json()?, |_| Ok(()))?.commit(),
         Route::RegisterEpoch => community.register_epoch(&request.json()?, now),
         Route::Seal => community.seal(&request.json()?),

@@ -74,6 +74,7 @@ impl Community<'_> {
             public_key: &self.identity.public_key,
             active_epoch: active(&tx)?,
             existing,
+            existing_read_token_hash: read_token_hash(&tx, epoch)?,
             request: &request,
             now,
             key_availability,
@@ -96,6 +97,12 @@ impl Community<'_> {
         } else if plan.activation == EpochActivation::Activate {
             // Capacity may have increased while this epoch was staged.
             mint_epoch(&tx, self.identity, &config, self.max_leaves)?;
+        }
+        if let Some(hash) = plan.pin_read_token_hash {
+            tx.execute(
+                "INSERT INTO epoch_read_tokens (epoch, token_hash) VALUES (?, ?)",
+                params![epoch, hash],
+            )?;
         }
         if let Some(outgoing) = plan.seal_outgoing {
             seal(&tx, self.identity, &get_epoch(&tx, outgoing)?)?;
@@ -302,4 +309,14 @@ fn seal(db: &Connection, identity: &Identity, config: &Epoch) -> Result<Value> {
     };
     debug_assert_eq!(checkpoint[0], plan.checkpoint);
     Ok(json!({"epoch": epoch, "added": plan.members.len(), "checkpoint": checkpoint}))
+}
+
+pub(super) fn read_token_hash(db: &Connection, epoch: i64) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT token_hash FROM epoch_read_tokens WHERE epoch = ?",
+            [epoch],
+            |row| row.get(0),
+        )
+        .optional()?)
 }

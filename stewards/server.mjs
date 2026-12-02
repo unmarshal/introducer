@@ -15,6 +15,7 @@ import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAut
   decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
+import { deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
 
 const DIRECTORY_SCHEMA = `
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -182,7 +183,7 @@ export async function startStewards({
   const getActiveEpoch = () => Number(db.prepare('SELECT value FROM settings WHERE name = ?').get('active_epoch')?.value ?? 0) || null;
   const getEpochKey = epoch => db.prepare('SELECT * FROM epoch_keys WHERE epoch = ?').get(epoch);
 
-  async function callCoordinator(route, body) {
+  async function callCoordinator(route, body, extraHeaders = {}) {
     const endpointUrl = coordinatorEndpoint(coordinatorUrl, route);
     const rawBody = body === undefined ? undefined : JSON.stringify(body);
     const headers = rawBody === undefined ? {} : {
@@ -195,9 +196,9 @@ export async function startStewards({
     let response;
     try {
       response = await fetch(endpointUrl, {
+        headers: { ...headers, ...extraHeaders },
         ...(body === undefined ? {} : {
           method: 'POST',
-          headers,
           body: rawBody,
         }),
         signal: AbortSignal.timeout(5000),
@@ -401,6 +402,7 @@ export async function startStewards({
     const synced = await callCoordinator('/admin/epochs', {
       epoch,
       spki: keys.spki,
+      read_token_hash: deriveReadTokenHash(D, epoch, keys.board_key),
       opens: keys.opens,
       closes: keys.closes,
       activate: true,
@@ -512,9 +514,10 @@ export async function startStewards({
         if (epoch === null) return send(res, { epoch: null, board_key: null, posts: [], polls: [] });
         const epochKey = getEpochKey(epoch);
         demand(epochKey, 'Active epoch key is unavailable', 409);
+        const headers = { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, epochKey.board_key) };
         const [posts, polls] = await Promise.all([
-          callCoordinator('/epochs/' + epoch + '/board'),
-          callCoordinator('/epochs/' + epoch + '/polls'),
+          callCoordinator('/epochs/' + epoch + '/board', undefined, headers),
+          callCoordinator('/epochs/' + epoch + '/polls', undefined, headers),
         ]);
         return send(res, { epoch, board_key: epochKey.board_key, posts, polls });
       }

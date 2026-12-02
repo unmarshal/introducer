@@ -3,7 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { claimRequest, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
-import { claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
+import { api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
+import { communityClient, deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
 import { loadAdminKey } from '../stewards/admin-key.mjs';
 import { decideClaim, parseMintInvitesRequest, parseAutoSealInterval, decideIssuance, decideLookup, decideOpenEpoch } from '../stewards/core.mjs';
 import {
@@ -14,13 +15,59 @@ import { listen, send } from '../sdk/http.mjs';
 import { inviteQrSvg } from '../sdk/qr.mjs';
 import { startStewards } from '../stewards/server.mjs';
 
+// Read token vectors are shared with the Rust verifier; the second hash uses raw bytes.
+{
+  const token = 'dced6132556620c5b4a851204aa7a72b160f3449a571a605ef1b0c691d9db730';
+  const hash = '096924ca3f36f9ecea7cc07c6b9fcc4c46290fc11b2e6fe14069d17dd8849c0d';
+  const args = ['sample', 1, 'ab'.repeat(32)];
+  assert.equal(deriveReadToken(...args), token);
+  assert.equal(deriveReadTokenHash(...args), hash);
+  assert.notEqual(hash, digest(utf8ToBytes(token)));
+  for (const changed of [['other', 1, args[2]], ['sample', 2, args[2]], ['sample', 1, 'ac'.repeat(32)]]) {
+    assert.notEqual(deriveReadToken(...changed), token);
+    assert.notEqual(deriveReadTokenHash(...changed), hash);
+  }
+  for (const [index, invalid] of [
+    [0, ''], [0, null], [0, 'sample\n'], [0, 'x'.repeat(129)], [0, 1],
+    [1, 0], [1, -1], [1, 1.5], [1, '1'], [1, Number.MAX_SAFE_INTEGER + 1],
+    [2, null], [2, 'AB'.repeat(32)], [2, 'ab'.repeat(31)], [2, 'ab'.repeat(33)],
+    [2, 'gg'.repeat(32)], [2, args[2] + '\n'],
+  ]) {
+    const bad = [...args];
+    bad[index] = invalid;
+    assert.throws(() => deriveReadToken(...bad));
+    assert.throws(() => deriveReadTokenHash(...bad));
+  }
+  const seen = [];
+  const fetcher = async (url, options) => {
+    seen.push({ url, options });
+    return new Response('[]', { status: 200 });
+  };
+  const client = communityClient({ coordinatorUrl: 'https://coord.example' }, { D: args[0], active_epoch: 1 },
+    new Uint8Array(16), args[2], fetcher);
+  await client.board();
+  await client.responses([]);
+  await client.mailbox();
+  await client.mailbox('12'.repeat(32));
+  await client.polls();
+  await client.status({ hid: '34'.repeat(32) });
+  assert.equal(seen.length, 6);
+  for (const { options } of seen) assert.equal(options.headers['X-Proxeny-Read-Token'], token);
+  assert(seen[3].url.endsWith('/mailbox?tag=' + '12'.repeat(32)));
+  assert.throws(() => client.mailbox('bad'));
+  await api('https://coord.example', '/test', undefined, fetcher);
+  assert.deepEqual(seen.at(-1).options.headers, {});
+  await api('https://coord.example', '/test', { value: 1 }, fetcher, { 'X-Test': 'value' });
+  assert.deepEqual(seen.at(-1).options.headers, { 'Content-Type': 'application/json', 'X-Test': 'value' });
+}
+
 // Configuration and introduction discovery are pure and usable without browser globals.
 {
   assert.equal(typeof document, 'undefined');
   assert.equal(typeof window, 'undefined');
   const sdk = await import('../sdk/index.mjs');
   for (const name of ['parseCommunityConfig', 'communityClient', 'decryptPadded', 'encryptEscrow',
-    'inviteQrSvg', 'verifySnapshot', 'claimInvite', 'proveMembership', 'hashValue', 'paddedSizes']) {
+    'deriveReadToken', 'deriveReadTokenHash', 'inviteQrSvg', 'verifySnapshot', 'claimInvite', 'proveMembership', 'hashValue', 'paddedSizes']) {
     assert.notEqual(sdk[name], undefined, name);
   }
   for (const name of ['byId', 'node', 'message', 'openDb']) assert.equal(sdk[name], undefined, name);

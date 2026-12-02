@@ -17,7 +17,7 @@ use hyper_util::{
 use proxeny_core::{
     Rejection,
     crypto::{canonical_decimal, is_hex},
-    protocol::{AdminRequest, EpochNumber, community::TAG_BYTES},
+    protocol::{AdminRequest, EpochNumber, ReadTokenHeader, community::TAG_BYTES},
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Semaphore, task, time};
@@ -26,6 +26,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 pub const BODY_LIMIT: usize = 24 * 1024;
+pub const ALLOWED_READ_HEADERS: &str = "Content-Type, X-Proxeny-Read-Token";
 pub const ALLOWED_ADMIN_HEADERS: &str =
     "Content-Type, X-Admin-Sig, X-Admin-Timestamp, X-Admin-Nonce";
 
@@ -54,7 +55,8 @@ pub async fn serve(listener: TcpListener, router: Router) -> Result<()> {
 
 #[derive(Clone, Copy)]
 pub enum Access {
-    Read(CorsOriginPolicy),
+    PublicRead(CorsOriginPolicy),
+    CommunityRead,
     ClientWrite,
     StewardWrite,
 }
@@ -62,22 +64,23 @@ pub enum Access {
 impl Access {
     pub const fn method(self) -> Method {
         match self {
-            Self::Read(_) => Method::GET,
+            Self::PublicRead(_) | Self::CommunityRead => Method::GET,
             Self::ClientWrite | Self::StewardWrite => Method::POST,
         }
     }
 
     pub const fn origin_policy(self) -> CorsOriginPolicy {
         match self {
-            Self::Read(policy) => policy,
-            Self::ClientWrite => CorsOriginPolicy::Client,
+            Self::PublicRead(policy) => policy,
+            Self::CommunityRead | Self::ClientWrite => CorsOriginPolicy::Client,
             Self::StewardWrite => CorsOriginPolicy::Steward,
         }
     }
 
     const fn preflight_headers(self) -> &'static str {
         match self {
-            Self::Read(_) | Self::ClientWrite => "Content-Type",
+            Self::PublicRead(_) | Self::ClientWrite => "Content-Type",
+            Self::CommunityRead => ALLOWED_READ_HEADERS,
             Self::StewardWrite => ALLOWED_ADMIN_HEADERS,
         }
     }
@@ -206,6 +209,18 @@ impl RequestData {
             return Err(Rejection::new(415, "Expected application/json").into());
         }
         Ok(serde_json::from_slice(self.body()?).map_err(|_| Rejection::bad("Invalid JSON"))?)
+    }
+
+    pub fn read_token(&self) -> ReadTokenHeader<'_> {
+        let mut values = self.headers.get_all("x-proxeny-read-token").iter();
+        let Some(value) = values.next() else {
+            return ReadTokenHeader::Missing;
+        };
+        if values.next().is_some() {
+            return ReadTokenHeader::Duplicate;
+        }
+        // Non-ASCII header values must fail syntax parsing, not look absent.
+        ReadTokenHeader::Present(value.to_str().unwrap_or_default())
     }
 
     pub fn signed<'a>(&'a self, scope: &'a str) -> Result<AdminRequest<'a>> {

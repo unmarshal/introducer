@@ -7,6 +7,10 @@ CREATE TABLE IF NOT EXISTS epochs (
     closes INTEGER NOT NULL,
     fingerprint TEXT UNIQUE NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS epoch_read_tokens (
+    epoch INTEGER PRIMARY KEY REFERENCES epochs,
+    token_hash TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS spent (
     epoch INTEGER NOT NULL REFERENCES epochs,
     token_hash TEXT NOT NULL,

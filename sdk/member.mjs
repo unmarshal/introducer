@@ -50,10 +50,11 @@ export class ApiError extends Error {
     this.status = status;
   }
 }
-export async function api(base, path, body, fetcher = fetch) {
+export async function api(base, path, body, fetcher = fetch, headers = {}) {
   const response = await fetcher(base + path, {
+    headers,
     ...(body === undefined ? {} : {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
     }),
     cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000),
   });

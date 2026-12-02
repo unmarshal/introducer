@@ -77,6 +77,59 @@ pub fn text<'a>(value: &'a Value, error: &'static str) -> Result<&'a str, Reject
     value.as_str().ok_or_else(|| Rejection::bad(error))
 }
 
+/// A canonical SHA-256 digest of the raw epoch read token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadTokenHash([u8; 32]);
+
+impl ReadTokenHash {
+    pub fn parse(raw: &str) -> Result<Self, Rejection> {
+        unhex(raw)
+            .map(Self)
+            .ok_or(Rejection::bad("Epoch requires read token hash"))
+    }
+
+    pub fn to_hex(self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadTokenHeader<'a> {
+    Missing,
+    Duplicate,
+    Present(&'a str),
+}
+
+pub fn verify_read_token(
+    header: ReadTokenHeader<'_>,
+    pinned_hash: Option<&str>,
+) -> Result<(), Rejection> {
+    let required = Rejection::new(401, "Read token required");
+    let invalid = Rejection::new(401, "Invalid read token");
+    let raw = match header {
+        ReadTokenHeader::Missing => return Err(required),
+        ReadTokenHeader::Duplicate => {
+            return Err(Rejection::new(401, "Duplicate read token header"));
+        }
+        ReadTokenHeader::Present(raw) => raw,
+    };
+    let token = unhex::<32>(raw).ok_or(Rejection::new(401, "Invalid read token"))?;
+    let Some(pinned_hash) = pinned_hash else {
+        return Err(required);
+    };
+    let pinned = ReadTokenHash::parse(pinned_hash).map_err(|_| invalid)?;
+    let actual = Sha256::digest(token);
+    // Compare every byte, without a mismatch-dependent early return.
+    let difference = actual
+        .iter()
+        .zip(pinned.0)
+        .fold(0_u8, |diff, (a, b)| diff | (a ^ b));
+    if difference != 0 {
+        return Err(Rejection::new(401, "Invalid read token"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteAccess {
     Writable,
@@ -223,17 +276,27 @@ enum SuppliedBound {
     Valid(EpochNumber),
 }
 
+enum SuppliedReadTokenHash {
+    Invalid,
+    Valid(ReadTokenHash),
+}
+
 pub struct EpochRegistrationRequest {
     pub epoch: EpochNumber,
     pub key: Option<EpochKey>,
     opens: Option<SuppliedBound>,
     closes: Option<SuppliedBound>,
     activation: EpochActivation,
+    read_token_hash: Option<SuppliedReadTokenHash>,
 }
 
 impl EpochRegistrationRequest {
     pub fn parse(body: &Value) -> Result<Self, Rejection> {
-        fields(body, &["epoch"], &["spki", "opens", "closes", "activate"])?;
+        fields(
+            body,
+            &["epoch"],
+            &["spki", "opens", "closes", "activate", "read_token_hash"],
+        )?;
         let epoch = epoch(&body["epoch"])?;
         let activation = match body.get("activate") {
             None | Some(Value::Bool(true)) => EpochActivation::Activate,
@@ -253,6 +316,15 @@ impl EpochRegistrationRequest {
         Ok(Self {
             epoch,
             key,
+            read_token_hash: body.get("read_token_hash").map(|value| {
+                match value
+                    .as_str()
+                    .and_then(|raw| ReadTokenHash::parse(raw).ok())
+                {
+                    Some(hash) => SuppliedReadTokenHash::Valid(hash),
+                    None => SuppliedReadTokenHash::Invalid,
+                }
+            }),
             opens: bound("opens"),
             closes: bound("closes"),
             activation,
@@ -265,6 +337,7 @@ pub struct EpochRegistration<'a> {
     pub public_key: &'a str,
     pub active_epoch: Option<i64>,
     pub existing: Option<Epoch>,
+    pub existing_read_token_hash: Option<String>,
     pub request: &'a EpochRegistrationRequest,
     pub now: i64,
     pub key_availability: EpochKeyAvailability,
@@ -276,6 +349,7 @@ pub struct EpochPlan {
     pub initial_mint: Option<HistoryUpdate>,
     pub activation: EpochActivation,
     pub seal_outgoing: Option<i64>,
+    pub pin_read_token_hash: Option<String>,
 }
 
 pub fn plan_epoch_registration(input: EpochRegistration<'_>) -> Result<EpochPlan, Rejection> {
@@ -283,6 +357,27 @@ pub fn plan_epoch_registration(input: EpochRegistration<'_>) -> Result<EpochPlan
     let request = input.request;
     let epoch = request.epoch.get();
     let active = input.active_epoch.unwrap_or(0);
+    let pin_read_token_hash = match (
+        input.existing.as_ref(),
+        input.existing_read_token_hash.as_deref(),
+        &request.read_token_hash,
+    ) {
+        (Some(_), Some(pinned), Some(supplied)) => {
+            match supplied {
+                SuppliedReadTokenHash::Valid(hash) if hash.to_hex() == pinned => {}
+                _ => {
+                    return Err(Rejection::new(
+                        409,
+                        "Epoch read token hash is already pinned",
+                    ));
+                }
+            }
+            None
+        }
+        (Some(_), _, None) => None,
+        (_, _, Some(SuppliedReadTokenHash::Valid(hash))) => Some(hash.to_hex()),
+        _ => return Err(Rejection::bad("Epoch requires read token hash")),
+    };
     let mut initial_mint = None;
     let config = if let Some(existing) = input.existing {
         if request
@@ -360,6 +455,7 @@ pub fn plan_epoch_registration(input: EpochRegistration<'_>) -> Result<EpochPlan
         initial_mint,
         activation,
         seal_outgoing,
+        pin_read_token_hash,
     })
 }
 
@@ -1051,5 +1147,189 @@ mod tests {
         let result = aggregate_poll_tallies(polls, &counts);
         assert_eq!(result[0]["tallies"], json!([2, 0, 3]));
         assert_eq!(result[0]["total_votes"], 5);
+    }
+}
+
+#[cfg(test)]
+mod read_token_tests {
+    use super::*;
+
+    const TOKEN: &str = "dced6132556620c5b4a851204aa7a72b160f3449a571a605ef1b0c691d9db730";
+    const HASH: &str = "096924ca3f36f9ecea7cc07c6b9fcc4c46290fc11b2e6fe14069d17dd8849c0d";
+
+    #[test]
+    fn read_token_matches_the_sdk_vector_and_hashes_raw_bytes() {
+        assert_eq!(
+            hash_value(&json!(["proxeny-read-v1", "sample", "1", "ab".repeat(32)])),
+            TOKEN
+        );
+        assert_eq!(digest(&unhex::<32>(TOKEN).unwrap()), HASH);
+        assert_eq!(ReadTokenHash::parse(HASH).unwrap().to_hex(), HASH);
+        assert_eq!(
+            verify_read_token(ReadTokenHeader::Present(TOKEN), Some(HASH)),
+            Ok(())
+        );
+        assert_eq!(
+            verify_read_token(
+                ReadTokenHeader::Present(TOKEN),
+                Some(&digest(TOKEN.as_bytes()))
+            ),
+            Err(Rejection::new(401, "Invalid read token"))
+        );
+    }
+
+    #[test]
+    fn read_token_rejects_missing_duplicate_malformed_and_unpinned() {
+        for pinned in [None, Some(HASH)] {
+            assert_eq!(
+                verify_read_token(ReadTokenHeader::Missing, pinned),
+                Err(Rejection::new(401, "Read token required"))
+            );
+            assert_eq!(
+                verify_read_token(ReadTokenHeader::Duplicate, pinned),
+                Err(Rejection::new(401, "Duplicate read token header"))
+            );
+            for raw in [
+                String::new(),
+                "ab".repeat(31),
+                "ab".repeat(33),
+                TOKEN.to_uppercase(),
+                format!(" {TOKEN}"),
+                format!("{TOKEN}\n"),
+                "gg".repeat(32),
+                format!("{TOKEN},{TOKEN}"),
+            ] {
+                assert!(ReadTokenHash::parse(&raw).is_err());
+                assert_eq!(
+                    verify_read_token(ReadTokenHeader::Present(&raw), pinned),
+                    Err(Rejection::new(401, "Invalid read token"))
+                );
+            }
+        }
+        assert_eq!(
+            verify_read_token(ReadTokenHeader::Present(TOKEN), None),
+            Err(Rejection::new(401, "Read token required"))
+        );
+        assert_eq!(
+            verify_read_token(ReadTokenHeader::Present(TOKEN), Some("corrupt")),
+            Err(Rejection::new(401, "Invalid read token"))
+        );
+        // A difference in any byte must reject, including the final byte.
+        for index in 0..32 {
+            let mut changed = unhex::<32>(HASH).unwrap();
+            changed[index] ^= 1;
+            assert_eq!(
+                verify_read_token(ReadTokenHeader::Present(TOKEN), Some(&hex::encode(changed))),
+                Err(Rejection::new(401, "Invalid read token"))
+            );
+        }
+    }
+
+    fn registration() -> Value {
+        let rsa: Value = serde_json::from_str(include_str!("../fixtures/rsa-pss.json")).unwrap();
+        json!({"epoch": 1, "spki": rsa["spki"], "opens": 100, "closes": 200,
+            "read_token_hash": HASH})
+    }
+
+    fn plan(
+        body: &Value,
+        existing: Option<Epoch>,
+        pinned: Option<&str>,
+    ) -> Result<EpochPlan, Rejection> {
+        let request = EpochRegistrationRequest::parse(body)?;
+        plan_epoch_registration(EpochRegistration {
+            deployment: "sample",
+            public_key: &"01".repeat(32),
+            active_epoch: None,
+            existing,
+            existing_read_token_hash: pinned.map(str::to_owned),
+            request: &request,
+            now: 150,
+            key_availability: EpochKeyAvailability::Available,
+            capacity: 2,
+        })
+    }
+
+    #[test]
+    fn new_epochs_require_a_canonical_read_token_hash_without_publishing_it() {
+        let mut body = registration();
+        let registered = plan(&body, None, None).unwrap();
+        assert_eq!(registered.pin_read_token_hash.as_deref(), Some(HASH));
+        assert!(
+            !serde_json::to_string(&registered.config)
+                .unwrap()
+                .contains(HASH)
+        );
+        assert!(
+            !epoch_manifest("sample", "key", &registered.config)
+                .to_string()
+                .contains(HASH)
+        );
+        body.as_object_mut().unwrap().remove("read_token_hash");
+        assert_eq!(
+            plan(&body, None, None).err(),
+            Some(Rejection::bad("Epoch requires read token hash"))
+        );
+        for invalid in [
+            Value::Null,
+            json!(1),
+            json!(true),
+            json!(""),
+            json!("ab".repeat(31)),
+            json!("ab".repeat(33)),
+            json!(HASH.to_uppercase()),
+            json!("gg".repeat(32)),
+        ] {
+            body["read_token_hash"] = invalid;
+            assert_eq!(
+                plan(&body, None, None).err(),
+                Some(Rejection::bad("Epoch requires read token hash"))
+            );
+        }
+    }
+
+    #[test]
+    fn existing_epochs_keep_the_pin_and_legacy_epochs_can_pin_once() {
+        let existing = plan(&registration(), None, None).unwrap().config;
+        for body in [
+            json!({"epoch": 1}),
+            json!({"epoch": 1, "read_token_hash": HASH}),
+        ] {
+            let retry = plan(&body, Some(existing.clone()), Some(HASH)).unwrap();
+            assert_eq!(retry.pin_read_token_hash, None);
+        }
+        for hash in [json!("00".repeat(32)), json!("bad"), Value::Null] {
+            assert_eq!(
+                plan(
+                    &json!({"epoch": 1, "read_token_hash": hash}),
+                    Some(existing.clone()),
+                    Some(HASH)
+                )
+                .err(),
+                Some(Rejection::new(
+                    409,
+                    "Epoch read token hash is already pinned"
+                ))
+            );
+        }
+        let legacy = plan(&json!({"epoch": 1}), Some(existing.clone()), None).unwrap();
+        assert_eq!(legacy.pin_read_token_hash, None);
+        let pinned = plan(
+            &json!({"epoch": 1, "read_token_hash": HASH}),
+            Some(existing.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pinned.pin_read_token_hash.as_deref(), Some(HASH));
+        assert!(pinned.initial_mint.is_none());
+        assert_eq!(
+            plan(
+                &json!({"epoch": 1, "read_token_hash": "bad"}),
+                Some(existing),
+                None
+            )
+            .err(),
+            Some(Rejection::bad("Epoch requires read token hash"))
+        );
     }
 }

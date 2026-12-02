@@ -1,9 +1,20 @@
 import { x25519 } from '@noble/curves/ed25519.js';
 import {
-  canonical, derive, digest, hashValue, hex, isHex, publicKey, randomBytes, requireValue, signValue, unhex, validPublicKey,
+  canonical, derive, digest, hashValue, hex, isHex, publicKey, randomBytes, requireValue, signValue, unhex, validDeployment, validEpoch, validPublicKey,
 } from './crypto.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes } from './community-format.mjs';
+
+export function deriveReadToken(deploymentId, epoch, boardKey) {
+  requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(boardKey, 32), 'Invalid board key');
+  return hashValue(['proxeny-read-v1', deploymentId, String(epoch), boardKey]);
+}
+
+export function deriveReadTokenHash(deploymentId, epoch, boardKey) {
+  return digest(unhex(deriveReadToken(deploymentId, epoch, boardKey), 32));
+}
 
 // --- Fixed-size padded AES-256-GCM & ephemeral X25519 sealing ---
 
@@ -112,6 +123,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   const { D } = manifest;
   const epochPrefix = '/epochs/' + epoch + '/';
   const callCoordinator = (route, body) => api(coordinatorEndpoint(config.coordinatorUrl, route), '', body, fetcher);
+  const readHeaders = { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, boardKey) };
+  const readCoordinator = route => api(coordinatorEndpoint(config.coordinatorUrl, route), '', undefined, fetcher, readHeaders);
   const domainTag = (tag, ...values) => [tag, D, String(epoch), ...values];
 
   const requestKeys = postId => deriveRoleKeys(entropy, D, epoch, 'request', postId);
@@ -203,7 +216,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function board() {
-    const rows = await callCoordinator(epochPrefix + 'board');
+    const rows = await readCoordinator(epochPrefix + 'board');
     return withBoardKey(async key => {
       const posts = [];
       for (const row of rows) {
@@ -261,7 +274,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const ownPosts = posts.filter(post => post.own).map(post => ({ post, keys: requestKeys(post.post_id) }));
     const results = [];
     try {
-      const rows = await callCoordinator(epochPrefix + 'responses');
+      const rows = await readCoordinator(epochPrefix + 'responses');
       for (const row of rows) {
         for (const { post, keys } of ownPosts) {
           try {
@@ -374,7 +387,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function polls() {
-    const rows = await callCoordinator(epochPrefix + 'polls');
+    const rows = await readCoordinator(epochPrefix + 'polls');
     return withBoardKey(async key => {
       const results = [];
       for (const { poll_id, option_count, tallies, total_votes, ...row } of rows) {
@@ -413,7 +426,11 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     createPoll,
     polls,
     vote,
-    status: ({ hid }) => callCoordinator(epochPrefix + 'intros/' + hid),
+    mailbox: tag => {
+      if (tag !== undefined) requireValue(isHex(tag, 32), 'Invalid mailbox tag');
+      return readCoordinator(epochPrefix + 'mailbox' + (tag === undefined ? '' : '?tag=' + tag));
+    },
+    status: ({ hid }) => readCoordinator(epochPrefix + 'intros/' + hid),
     accept: (intro, status) => signIntroAction(intro, 'accept', acceptValue(D, epoch, intro.hid, intro.role, status)),
     ack: intro => signIntroAction(intro, 'ack', ackValue(D, epoch, intro.hid, intro.role)),
   };
