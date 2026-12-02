@@ -990,47 +990,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "introducer-coordinator"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "ed25519-dalek",
- "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
- "introducer-core",
- "rand",
- "rusqlite",
- "serde_json",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "introducer-core"
-version = "0.1.0"
-dependencies = [
- "ark-bn254",
- "ark-ec",
- "ark-ff",
- "ark-groth16",
- "curve25519-dalek",
- "ed25519-dalek",
- "hex",
- "light-poseidon",
- "ring",
- "ryu",
- "serde",
- "serde_json",
- "sha2",
- "tiny-keccak",
-]
-
-[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1245,6 +1204,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "proxeny-coordinator"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "proxeny-core",
+ "rand",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "proxeny-core"
+version = "0.1.0"
+dependencies = [
+ "ark-bn254",
+ "ark-ec",
+ "ark-ff",
+ "ark-groth16",
+ "curve25519-dalek",
+ "ed25519-dalek",
+ "hex",
+ "light-poseidon",
+ "ring",
+ "ryu",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tiny-keccak",
 ]
 
 [[package]]

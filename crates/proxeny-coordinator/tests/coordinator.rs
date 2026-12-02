@@ -13,11 +13,11 @@ use axum::{
 use ed25519_dalek::SigningKey;
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
-use introducer_coordinator::{
+use proxeny_coordinator::{
     http::{self, App, Config},
     storage,
 };
-use introducer_core::{
+use proxeny_core::{
     crypto::{hash_value, public_key, sign_value, verify_value},
     protocol::{admin_payload, AdminRequest},
     tree,
@@ -35,7 +35,7 @@ struct DataDir(PathBuf);
 impl DataDir {
     fn new() -> Result<Self> {
         let path = std::env::temp_dir().join(format!(
-            "introducer-reference-{}",
+            "proxeny-reference-{}",
             hex::encode(storage::random_seed()?)
         ));
         fs::create_dir(&path)?;
@@ -225,7 +225,7 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
         let steward = SigningKey::from_bytes(&[9; 32]);
         let service = coordinator(&data.0, &steward)?;
         let rsa: Value =
-            serde_json::from_str(include_str!("../../introducer-core/fixtures/rsa-pss.json"))?;
+            serde_json::from_str(include_str!("../../proxeny-core/fixtures/rsa-pss.json"))?;
         // Generated with the depth-16 Semaphore v4 circuit for slot 0, the on-wire
         // request scope of DEPLOYMENT, and a ciphertext of 4112 repeated ab bytes.
         let board: Value = serde_json::from_str(include_str!("fixtures/board-proof.json"))?;

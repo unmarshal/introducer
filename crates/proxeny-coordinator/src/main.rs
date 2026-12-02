@@ -2,11 +2,11 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use introducer_coordinator::{
+use proxeny_coordinator::{
     http::{self, App, Config},
     storage,
 };
-use introducer_core::{
+use proxeny_core::{
     crypto::{DeploymentId, Ed25519PubKey},
     tree::MAX_LEAVES,
 };

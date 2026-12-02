@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde_json::{json, Value};
 
 use super::{immediate, set_setting, setting, Community, Identity};
-use introducer_core::{
+use proxeny_core::{
     crypto::{digest, parse_epoch_key, sign_value},
     protocol::{
         self, Enrollment, EpochActivation, EpochKeyAvailability, EpochRegistration,

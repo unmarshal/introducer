@@ -120,7 +120,7 @@ try {
     [pwa.url + '/member.js', 'text/javascript'],
     [pwa.url + '/community.json', 'application/json', manifest.F],
     [pwa.url + '/manifest.webmanifest', 'application/manifest+json', 'standalone'],
-    [pwa.url + '/sw.js', 'text/javascript', 'introducer-shell'],
+    [pwa.url + '/sw.js', 'text/javascript', 'proxeny-shell'],
     [directory.url, 'text/html', 'Steward console'],
     [directory.url + '/stewards.js', 'text/javascript'],
   ]) {

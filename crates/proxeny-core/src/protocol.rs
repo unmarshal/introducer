@@ -455,7 +455,7 @@ pub const ADMIN_WINDOW: i64 = 300;
 
 pub fn admin_payload(request: AdminRequest<'_>) -> Value {
     json!([
-        "introducer-admin-v1",
+        "proxeny-admin-v1",
         request.scope,
         request.method,
         request.path,

@@ -100,7 +100,7 @@ pub fn epoch_manifest(d: &str, key: &str, epoch: &Epoch) -> Value {
 pub fn roster_payload(fingerprint: &str, active: Option<i64>, epochs: &[Epoch]) -> Value {
     let fingerprints: Vec<_> = epochs.iter().map(|e| &e.fingerprint).collect();
     json!([
-        "introducer-epoch-roster-v1",
+        "proxeny-epoch-roster-v1",
         fingerprint,
         active.unwrap_or(0).to_string(),
         fingerprints

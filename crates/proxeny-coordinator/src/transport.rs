@@ -14,7 +14,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use introducer_core::{
+use proxeny_core::{
     crypto::{canonical_decimal, is_hex},
     protocol::{community::TAG_BYTES, AdminRequest, EpochNumber},
     Rejection,

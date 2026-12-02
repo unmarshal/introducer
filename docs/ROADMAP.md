@@ -11,7 +11,7 @@ This roadmap tracks the path from the verified 3-entity PoC and reference Rust c
   - Static `community.json`-driven Member PWA.
   - Blind Coordinator (zero PII/pseudonyms, RSA-PSS-SHA384 token verification, rolling `Append` seals, epoch cutovers, per-epoch E2EE board/responses/mailbox/intros/polls).
   - Standing Directory + Steward Web App (random `pseudonym_id`s, RFC 9474 blind-signed epoch tokens, 3-of-5 Baby Jubjub DLEQ escrow, 3-of-5 Schnorr quorum revocation).
-- **Pure-Rust Protocol Core & Single-Tenant Reference Coordinator** ([crates/introducer-core/](../crates/introducer-core/), [crates/introducer-coordinator/](../crates/introducer-coordinator/)):
+- **Pure-Rust Protocol Core & Single-Tenant Reference Coordinator** ([crates/proxeny-core/](../crates/proxeny-core/), [crates/proxeny-coordinator/](../crates/proxeny-coordinator/)):
   - Functional-core Rust library with LeanIMT (`light-poseidon`), strict Ed25519, RFC 9474 RSA-PSS-SHA384, and pure-Rust `ark-groth16` BN254 Semaphore v4 proof verification (no Node sidecar required).
   - Clean Tokio + Axum single-tenant reference Coordinator binary for self-hosted communities.
 

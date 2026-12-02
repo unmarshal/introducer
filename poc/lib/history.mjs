@@ -24,7 +24,7 @@ export const epochManifest = (D, K, { epoch, key_id, opens, closes }) => [
 ];
 
 function rosterPayload(F, active, epochs) {
-  return ['introducer-epoch-roster-v1', F, String(active ?? 0), epochs.map(({ fingerprint }) => fingerprint)];
+  return ['proxeny-epoch-roster-v1', F, String(active ?? 0), epochs.map(({ fingerprint }) => fingerprint)];
 }
 
 export const signRoster = (seed, F, active, epochs) =>

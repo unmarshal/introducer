@@ -117,7 +117,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   const requestKeys = postId => deriveRoleKeys(entropy, D, epoch, 'request', postId);
   const introKeys = (postId, role) => deriveRoleKeys(entropy, D, epoch, 'intro', postId, role);
-  const introContext = (hid, role) => domainTag('introducer-contact-v1', hid, role);
+  const introContext = (hid, role) => domainTag('proxeny-contact-v1', hid, role);
   const usedSlots = new Map();
 
   async function withBoardKey(action) {
@@ -195,7 +195,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     zeroizeKeys(intro);
 
     const box = await withBoardKey(key =>
-      encryptPadded(key, payload, paddedSizes.board, domainTag('introducer-board-v1', post_id)),
+      encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post_id)),
     );
     return submitRateLimited('/api/board/posts', { post_id, ...box }, 'request', ciphertextDigest(box, paddedSizes.board));
   }
@@ -207,7 +207,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       for (const row of rows) {
         try {
           const { post_id, created_at } = row;
-          const post = await decryptPadded(key, row, paddedSizes.board, domainTag('introducer-board-v1', post_id));
+          const post = await decryptPadded(key, row, paddedSizes.board, domainTag('proxeny-board-v1', post_id));
           const validPost = isNonEmptyText(post.category)
             && isNonEmptyText(post.title)
             && isNonEmptyText(post.body)
@@ -251,7 +251,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     };
     zeroizeKeys(intro);
 
-    const box = await sealBox(request_kem_pub, payload, paddedSizes.response, domainTag('introducer-response-v1', response_id));
+    const box = await sealBox(request_kem_pub, payload, paddedSizes.response, domainTag('proxeny-response-v1', response_id));
     return submitRateLimited('/api/responses', { response_id, ...box }, 'respond', ciphertextDigest(box, paddedSizes.response));
   }
 
@@ -263,7 +263,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       for (const row of rows) {
         for (const { post, keys } of ownPosts) {
           try {
-            const value = await openBox(keys.kem, row, paddedSizes.response, domainTag('introducer-response-v1', row.response_id));
+            const value = await openBox(keys.kem, row, paddedSizes.response, domainTag('proxeny-response-v1', row.response_id));
             const validReply = value.post_id === post.post_id
               && value.response_id === row.response_id
               && isNonEmptyText(value.text)
@@ -361,7 +361,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     requireValue(isValidPollDefinition(question, options), 'Enter a question and 2 to 10 options');
     const poll_id = hex(randomBytes(16));
     const box = await withBoardKey(key =>
-      encryptPadded(key, { poll_id, question, options }, paddedSizes.poll, domainTag('introducer-poll-v1', poll_id)),
+      encryptPadded(key, { poll_id, question, options }, paddedSizes.poll, domainTag('proxeny-poll-v1', poll_id)),
     );
     return submitRateLimited(
       '/api/polls',
@@ -377,7 +377,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       const results = [];
       for (const { poll_id, option_count, tallies, total_votes, ...row } of rows) {
         try {
-          const value = await decryptPadded(key, row, paddedSizes.poll, domainTag('introducer-poll-v1', poll_id));
+          const value = await decryptPadded(key, row, paddedSizes.poll, domainTag('proxeny-poll-v1', poll_id));
           if (value.poll_id === poll_id && isValidPollDefinition(value.question, value.options) && value.options.length === option_count) {
             results.push({ ...value, tallies, total_votes });
           }

@@ -14,7 +14,7 @@ use axum::{
     routing::{any, MethodRouter},
     Router,
 };
-use introducer_core::{
+use proxeny_core::{
     crypto::{is_hex, DeploymentId, Ed25519PubKey},
     protocol::{IntroAction, ObjectKind, WriteAccess},
     tree::MAX_LEAVES,

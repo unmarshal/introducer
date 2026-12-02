@@ -91,10 +91,10 @@ async function wrappingKey(passphrase, salt, usage) {
   return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
     material, { name: 'AES-GCM', length: 256 }, false, [usage]);
 }
-const wrapContext = () => canonical(['introducer-device-wrap-v1', config.deploymentId, config.manifestFingerprint]);
+const wrapContext = () => canonical(['proxeny-device-wrap-v1', config.deploymentId, config.manifestFingerprint]);
 
 async function cachedBoardKey(epoch, boardKey) {
-  const context = ['introducer-board-cache-v1', config.deploymentId, config.manifestFingerprint, String(epoch)];
+  const context = ['proxeny-board-cache-v1', config.deploymentId, config.manifestFingerprint, String(epoch)];
   const key = derive(entropy, context, 32);
   const id = storageKey + ':board:' + byId('auth-key').value + ':' + epoch;
   try {

@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde_json::{json, Value};
 
 use super::{enrollment, immediate, utc_date, Community, PendingWrite};
-use introducer_core::{
+use proxeny_core::{
     protocol::{
         self,
         community::{

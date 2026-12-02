@@ -82,7 +82,7 @@ async function deriveEscrowAesKey(sharedPoint, usages) {
 }
 
 function escrowAad(D, blobId) {
-  return canonical(['introducer-escrow-v1', D, blobId]);
+  return canonical(['proxeny-escrow-v1', D, blobId]);
 }
 
 export async function encryptEscrow(D, publicKey, { person_ref, pseudonym_id }) {
@@ -117,7 +117,7 @@ export async function encryptEscrow(D, publicKey, { person_ref, pseudonym_id }) 
 function dleqChallenge(D, blob, c1, index, publicShare, partial, t1, t2) {
   const ciphertextDigest = digest(unhex(blob.ciphertext_hex, blob.ciphertext_hex.length / 2));
   const binding = canonical([
-    'introducer-escrow-dleq-v1',
+    'proxeny-escrow-dleq-v1',
     D,
     blob.blob_id,
     blob.iv_hex,
@@ -207,7 +207,7 @@ export async function decryptEscrow(D, blob, proofs, stewards) {
 // --- 3-of-5 Baby Jubjub Schnorr quorum revocation signatures ---
 
 function revokeChallenge(D, pseudonymId, index, publicShare, rPoint) {
-  const binding = canonical(['introducer-revoke-v1', D, pseudonymId, String(index)]);
+  const binding = canonical(['proxeny-revoke-v1', D, pseudonymId, String(index)]);
   const transcript = concatBytes(binding, ...[Base8, publicShare, rPoint].map(pointBytes));
   return modQ(integerFrom(sha512(transcript)));
 }

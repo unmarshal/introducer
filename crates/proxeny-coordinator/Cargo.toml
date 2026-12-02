@@ -1,11 +1,11 @@
 [package]
-name = "introducer-coordinator"
+name = "proxeny-coordinator"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
-introducer-core = { path = "../introducer-core" }
+proxeny-core = { path = "../proxeny-core" }
 anyhow = "1.0"
 axum = { version = "0.8", default-features = false, features = ["matched-path"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }

@@ -9,7 +9,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
-use introducer_core::{
+use proxeny_core::{
     crypto::{hash_value, public_key, unhex},
     protocol::{self, AdminRequest, NonceState},
     tree,
