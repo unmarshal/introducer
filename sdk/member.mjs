@@ -161,10 +161,15 @@ export function adminClient(config, entropy, fetcher) {
   const call = (route, payload = {}) => adminCall(config, entropy, '/api/admin/' + route, payload, fetcher);
   return {
     adminSetup: () => call('setup'),
+    adminMembers: () => call('members'),
+    adminQuorum: () => call('quorum'),
     adminSeal: epoch => call('seal', { epoch }),
     adminOpenEpoch: epoch => call('epochs/open', { epoch }),
     adminMintInvites: options => call('invites/mint', options),
     adminRevokeBatch: batch_id => call('invites/revoke', { batch_id }),
+    adminOnboard: ({ pseudonym_id, auth_pubkey, escrow }) => call('onboard', { pseudonym_id, auth_pubkey, escrow }),
+    adminEscrow: () => call('escrow'),
+    adminRevokeStanding: ({ pseudonym_id, signatures }) => call('revoke', { pseudonym_id, signatures }),
     adminGrantModerator: persona_pk_hash => call('moderators/grant', { persona_pk_hash }),
     adminRevokeModerator: persona_pk_hash => call('moderators/revoke', { persona_pk_hash }),
     adminHide: async ({ epoch, objectType, objectId }) => {

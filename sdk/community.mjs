@@ -6,6 +6,7 @@ import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
   personaBurnSigValue, parsePersonaRecord, modHideSigValue, modMuteSigValue,
+  ResponseAttributionState, responsePersonaSigValue, verifyResponsePersona,
 } from './persona.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
@@ -604,8 +605,12 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   // --- Responses ---
 
-  async function respond(post, responseText) {
+  async function respond(post, responseText, { attribution } = {}) {
     requireValue(isNonEmptyText(responseText), 'Enter a response');
+    const persona = await resolveAttribution(attribution);
+    if (persona) {
+      requireValue(persona.status === 'active' && persona.active_in_epoch, 'Persona is not active in this epoch');
+    }
     const { post_id, request_kem_pub } = post;
     const response_id = hex(randomBytes(16));
     const intro = introKeys(post_id, 'responder');
@@ -617,16 +622,32 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       responder_intro_sig_pub: intro.sigPub,
     };
     zeroizeKeys(intro);
+    if (persona) {
+      const key = ownPersonaKey(persona);
+      try {
+        payload.persona_pk = key.persona_pk;
+        payload.persona_sig = signValue(key.seed, responsePersonaSigValue(
+          D, epoch, post_id, response_id,
+          payload.responder_intro_kem_pub, payload.responder_intro_sig_pub, responseText,
+        ));
+      } finally {
+        key.seed.fill(0);
+      }
+    }
 
     const box = await sealBox(request_kem_pub, payload, paddedSizes.response, domainTag('proxeny-response-v1', response_id));
     return submitRateLimited('/responses', { response_id, ...box }, 'respond', ciphertextDigest(box, paddedSizes.response));
   }
 
-  async function responses(posts) {
+  async function responses(posts, knownPersonas) {
     const ownPosts = posts.filter(post => post.own).map(post => ({ post, keys: requestKeys(post.post_id) }));
     const results = [];
     try {
-      const rows = await readCoordinator(epochPrefix + 'responses');
+      const [rows, personaList] = await Promise.all([
+        readCoordinator(epochPrefix + 'responses'),
+        knownPersonas === undefined ? personas() : Promise.resolve(knownPersonas),
+      ]);
+      const authors = new Map(personaList.map(persona => [persona.persona_pk_hash, persona]));
       for (const row of rows) {
         for (const { post, keys } of ownPosts) {
           try {
@@ -638,7 +659,10 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
               && validPublicKey(value.responder_intro_sig_pub);
             if (!validReply) continue;
 
-            results.push({ ...value, created_at: row.created_at });
+            const verified = verifyResponsePersona(D, epoch, value, authors);
+            if (verified.state === ResponseAttributionState.Invalid) continue;
+
+            results.push({ ...value, author: verified.author, created_at: row.created_at });
             break;
           } catch {
             // Trial-decrypt against next own post.

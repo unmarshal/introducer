@@ -148,37 +148,91 @@
     </div>
     <div class="layout" id="admin-panel" role="tabpanel" aria-labelledby="tab-admin" hidden>
       <section class="card">
-        <div class="section-heading"><h2>Epoch &amp; Seal</h2><button id="admin-refresh" type="button" class="secondary compact">Refresh</button></div>
-        <p id="admin-epoch"></p><p id="admin-counts" class="muted"></p>
-        <div class="actions"><button id="admin-seal" type="button" disabled>Seal pending members</button><button id="admin-open" type="button" class="secondary">Open next epoch</button></div>
+        <div class="section-heading"><h2>Setup &amp; epoch controls</h2><button id="admin-refresh" type="button" class="secondary compact">Refresh</button></div>
+        <div class="field-row"><span>Deployment</span><code id="admin-deployment">—</code></div>
+        <div class="field-row"><span>Epoch</span><span id="admin-epoch" class="badge">Loading epoch</span></div>
+        <div class="field-row"><span>Active epoch pool</span><span id="admin-counts" class="muted">—</span></div>
+        <details><summary>Steward public key</summary><code id="admin-public-key" class="wrap">—</code></details>
+        <div class="actions">
+          <button id="admin-open" type="button">Open Next Epoch &amp; Sync Key to Coordinator</button>
+          <button id="admin-seal" type="button" class="secondary" disabled>Trigger Coordinator Seal</button>
+        </div>
         <div id="admin-epoch-confirm" class="actions inline-confirmation"></div>
       </section>
-      <section class="card" id="admin-invites-card">
-        <h2>Invites &amp; QR cards</h2>
-        <form id="admin-mint-invites" class="stack">
-          <label>Count <input name="count" type="number" min="1" max="200" value="1" required></label>
-          <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="8760" value="168" required></label>
-          <button type="submit">Mint invites</button>
+      <section class="card">
+        <h2>Onboarding registrar</h2>
+        <form id="admin-onboard" class="stack">
+          <label>Person reference <input name="person_ref" maxlength="256" required placeholder="e.g. Alice" autocomplete="off"></label>
+          <label>Member public key <input name="auth_pubkey" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste the member’s 64-character key"></label>
+          <button type="submit">Encrypt and register</button>
         </form>
-        <button id="admin-print" type="button" class="secondary" hidden>Print QR sheet</button>
-        <div id="admin-qr-cards" class="qr-cards"></div>
-        <div class="admin-table"><table><thead><tr><th>Batch</th><th>Open</th><th>Claimed</th><th>Revoked</th><th>Action</th></tr></thead><tbody id="admin-batches"></tbody></table></div>
-        <div id="admin-invite-confirm" class="actions inline-confirmation"></div>
       </section>
-      <section class="card"><h2>Moderators</h2><p id="admin-mod-note" class="muted"></p><div id="admin-moderators"></div><div id="admin-mod-confirm" class="actions inline-confirmation"></div></section>
-      <section class="card"><h2>Admins</h2><div id="admin-members"></div><div id="admin-member-confirm" class="actions inline-confirmation"></div>
-        <form id="admin-mint-grant" class="stack">
-          <label>Label (optional) <input name="label" maxlength="64"></label>
+      <section class="card wide" id="admin-invites-card">
+        <h2>Bearer invites &amp; QR cards</h2>
+        <form id="admin-mint-invites" class="admin-form-grid">
+          <label>Invite count <input name="count" type="number" min="1" max="200" value="20" required></label>
+          <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="8760" value="168" required></label>
+          <button type="submit">Mint invite batch</button>
+        </form>
+        <div id="admin-minted-batch" hidden>
+          <p class="hint">Raw codes are shown once and never stored on the server. Print or download before clearing or leaving this page. Each card admits one member.</p>
+          <div class="actions">
+            <button id="admin-print" type="button">Print QR sheet</button>
+            <button id="admin-download-invites" type="button" class="secondary">Download URLs (.txt)</button>
+            <button id="admin-clear-invites" type="button" class="secondary">Clear minted codes</button>
+          </div>
+          <div id="admin-qr-cards" class="qr-cards"></div>
+        </div>
+        <div id="admin-invite-confirm" class="actions inline-confirmation"></div>
+        <div class="table-scroll"><table>
+          <thead><tr><th scope="col">Batch</th><th scope="col">Expires</th><th scope="col">Open</th><th scope="col">Claimed</th><th scope="col">Revoked</th><th scope="col">Action</th></tr></thead>
+          <tbody id="admin-batches"></tbody>
+        </table></div>
+      </section>
+      <section class="card">
+        <h2>Admins</h2>
+        <div id="admin-members" class="feed"></div>
+        <div id="admin-member-confirm" class="actions inline-confirmation"></div>
+        <form id="admin-mint-grant" class="stack divider">
+          <label>Label (optional) <input name="label" maxlength="64" placeholder="e.g. Backup admin"></label>
           <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="720" value="48" required></label>
           <button type="submit">Mint Admin Promotion Link</button>
         </form>
-        <div id="admin-promotion-result" hidden><label>Promotion link <input id="admin-promotion-link" readonly></label><button id="admin-copy-link" type="button" class="secondary">Copy link</button></div>
+        <div id="admin-promotion-result" class="stack divider" hidden>
+          <label>Promotion link <input id="admin-promotion-link" class="mono" readonly></label>
+          <div class="actions"><button id="admin-copy-link" type="button" class="secondary">Copy link</button></div>
+        </div>
       </section>
-      <section class="card"><details><summary>Hide by ID</summary>
-        <form id="admin-hide" class="stack"><label>Object <select name="object_type"><option value="board_post">Board post</option><option value="board_comment">Board comment</option><option value="poll">Poll</option></select></label>
-          <label>ID <input name="object_id" pattern="[0-9a-f]{32}" required></label><button type="submit">Hide</button>
-        </form>
-      </details></section>
+      <section class="card">
+        <h2>Moderators</h2>
+        <p id="admin-mod-note" class="hint"></p>
+        <div id="admin-moderators" class="feed"></div>
+        <div id="admin-mod-confirm" class="actions inline-confirmation"></div>
+        <details class="divider"><summary>Hide by ID</summary>
+          <form id="admin-hide" class="stack details-body">
+            <label>Object type <select name="object_type"><option value="board_post">Board post</option><option value="board_comment">Board comment</option><option value="poll">Poll</option></select></label>
+            <label>Object ID <input name="object_id" class="mono" pattern="[0-9a-fA-F]{32}" minlength="32" maxlength="32" required spellcheck="false" autocomplete="off"></label>
+            <button type="submit" class="danger">Hide</button>
+          </form>
+        </details>
+      </section>
+      <section class="card wide">
+        <div class="section-heading"><h2>Standing Directory</h2><span id="admin-member-count" class="badge">0 members</span></div>
+        <div class="table-scroll"><table>
+          <thead><tr><th scope="col">Pseudonym</th><th scope="col">Public key</th><th scope="col">Standing</th><th scope="col">Issued epochs</th></tr></thead>
+          <tbody id="admin-directory"></tbody>
+        </table></div>
+      </section>
+      <section class="card wide">
+        <div class="section-heading"><h2>Steward quorum</h2><span class="badge" id="admin-quorum-count">Loading quorum</span></div>
+        <p class="hint" id="admin-quorum-hint">Loading steward policy…</p>
+        <fieldset id="admin-shares" class="shares"><legend class="sr-only">Demo steward shares</legend></fieldset>
+        <div class="actions">
+          <button type="button" id="admin-decrypt" disabled>Decrypt escrow records</button>
+          <button type="button" id="admin-clear" class="secondary" disabled>Clear decrypted records</button>
+        </div>
+        <ul id="admin-revealed" class="history" aria-live="polite"></ul>
+      </section>
     </div>
   </main>
 </body>

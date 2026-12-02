@@ -10,8 +10,9 @@ import { build, communityConfig } from '../scripts/build.mjs';
 import { startCoordinator } from './coordinator-process.mjs';
 import { startStewards } from '../stewards/server.mjs';
 import { startPwa } from '../pwa/serve.mjs';
+import { x25519 } from '@noble/curves/ed25519.js';
 import {
-  blindRenewal, inviteCodeHash, decodePhrase, digest, directoryIdentity, generatePhrase, hex, importEpochKey,
+  blindRenewal, derive, inviteCodeHash, decodePhrase, digest, directoryIdentity, generatePhrase, hex, importEpochKey,
   issueRequest, lookupRequest, membershipCommitment, publicKey, randomBytes, signAdminRequest, signValue, unblindRenewal, unhex, verifyValue,
 } from '../sdk/crypto.mjs';
 import { listen, send } from '../sdk/http.mjs';
@@ -849,6 +850,48 @@ try {
   const bobPersona = await bobPersonas.claimPersona({ handle: 'slate-beacon' });
   const carolPersona = await carolPersonas.claimPersona({ handle: 'amber-cairn' });
   communitySecrets.push(bobPersona.handle, carolPersona.handle);
+  // Attributed private responses bind @handle to the response & intro keys; forged impersonation is dropped fail-closed.
+  const aliceRotatedOwn = (await alicePersonas.board()).find(post => post.post_id === rotatedPost.post_id);
+  const aliceRotatedForBob = (await bobPersonas.board()).find(post => post.post_id === rotatedPost.post_id);
+  const attributedReplyText = 'Happy to trade feedback as slate-beacon.';
+  const anonymousReplyText = 'Anonymous reply to rotated post.';
+  const forgedReplyText = 'Impersonated response claiming slate-beacon.';
+  communitySecrets.push(attributedReplyText, anonymousReplyText, forgedReplyText);
+  const bobReply = await bobPersonas.respond(aliceRotatedForBob, attributedReplyText);
+  const carolAnonReply = await carolPersonas.respond(aliceRotatedForBob, anonymousReplyText, { attribution: 'anonymous' });
+  {
+    const forgedId = hex(randomBytes(16));
+    const ephem = randomBytes(32);
+    const ephem_pub = hex(x25519.getPublicKey(ephem));
+    const aad = ['proxeny-response-v1', D, '1', forgedId, ephem_pub];
+    const shared = x25519.getSharedSecret(ephem, unhex(aliceRotatedOwn.request_kem_pub, 32));
+    const boxKey = derive(shared, aad, 32);
+    const forgedPayload = {
+      post_id: aliceRotatedOwn.post_id,
+      response_id: forgedId,
+      text: forgedReplyText,
+      responder_intro_kem_pub: hex(x25519.getPublicKey(randomBytes(32))),
+      responder_intro_sig_pub: publicKey(randomBytes(32)),
+      persona_pk: bobPersona.persona_pk,
+      persona_sig: '11'.repeat(64),
+    };
+    const forgedBox = { ephem_pub, ...(await encryptPadded(boxKey, forgedPayload, paddedSizes.response, aad)) };
+    const forgedProof = await proveMembership(carol.entropy, D, 1,
+      (await checkMembership(config, epoch1, carol.entropy, 1, null, communityFetch)).members,
+      messageHash(D, 1, 'respond', digest(unhex(forgedBox.ciphertext_hex, paddedSizes.response + 16))),
+      scopeHash(D, 1, 'respond', utcPeriod(), 5));
+    await coordinator('responses', {
+      epoch: 1, period: utcPeriod(), slot: 5, response_id: forgedId, ...forgedBox, proof: forgedProof,
+    });
+  }
+  const receivedPersonaReplies = await alicePersonas.responses([aliceRotatedOwn]);
+  assert.equal(receivedPersonaReplies.length, 2);
+  const verifiedBobReply = receivedPersonaReplies.find(item => item.response_id === bobReply.response_id);
+  assert.deepEqual(verifiedBobReply.author, {
+    handle: 'slate-beacon', status: 'active', persona_pk_hash: bobPersona.persona_pk_hash, own: false,
+  });
+  const verifiedAnonReply = receivedPersonaReplies.find(item => item.response_id === carolAnonReply.response_id);
+  assert.equal(verifiedAnonReply.author, null);
   const carolPost = await carolPersonas.postBoard(postFields);
   const contentWithPersonas = await steward('content');
   assert.equal(contentWithPersonas.handle_salt, handleSalt);
@@ -890,6 +933,8 @@ try {
   const beforeMuteRejection = coord.query('SELECT count(*) AS n FROM nullifiers').n;
   await assert.rejects(carolPersonas.postBoard({ ...postFields, attribution: { mode: 'persona', persona: carolPersona } }),
     expectHttp(403, /Persona is muted/u));
+  await assert.rejects(carolPersonas.respond(aliceRotatedForBob, 'Muted persona reply',
+    { attribution: { mode: 'persona', persona: { ...carolPersona, status: 'muted' } } }), /not active/u);
   assert.equal(coord.query('SELECT count(*) AS n FROM nullifiers').n, beforeMuteRejection);
   const anonymousPost = await carolPersonas.postBoard({ ...postFields, attribution: 'anonymous' });
   const carolRows = await carolPersonas.board();

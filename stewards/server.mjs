@@ -404,8 +404,19 @@ export async function startStewards({
         fields(payload, []);
         const epoch = await epochSetup();
         authorize();
-        return { deploymentId: D, ...epoch, invites: handleListInvites(),
-          moderators: listModerators(), admins: listAdmins(db) };
+        return {
+          deploymentId: D, PK_stewards: setup.PK_stewards, threshold: setup.threshold, total: setup.total,
+          ...epoch, directory_epoch: getActiveEpoch(),
+          invites: handleListInvites(), moderators: listModerators(), admins: listAdmins(db),
+        };
+      }
+      case '/api/admin/members': {
+        fields(payload, []);
+        return handleListMembers();
+      }
+      case '/api/admin/quorum': {
+        fields(payload, []);
+        return { threshold: setup.threshold, total: setup.total, shares: setup.shares };
       }
       case '/api/admin/seal': {
         const { epoch } = fields(payload, ['epoch']);
@@ -415,6 +426,12 @@ export async function startStewards({
       case '/api/admin/epochs/open': return handleOpenEpoch(payload, authorize);
       case '/api/admin/invites/mint': return handleMintInvites(payload);
       case '/api/admin/invites/revoke': return handleRevokeBatch(payload);
+      case '/api/admin/onboard': return handleOnboard(payload);
+      case '/api/admin/escrow': {
+        fields(payload, []);
+        return db.prepare('SELECT * FROM escrow_blobs ORDER BY created_at, blob_id').all();
+      }
+      case '/api/admin/revoke': return handleRevoke(payload);
       case '/api/admin/moderators/grant': return handleGrantModerator(payload, authorize);
       case '/api/admin/moderators/revoke': return handleRevokeModerator(payload);
       case '/api/admin/hide': return callCoordinator('/admin/hide', parseHideRequest(payload));

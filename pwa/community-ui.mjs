@@ -344,11 +344,21 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     const active = client;
     const form = node('form', undefined, 'stack private-response-form');
+    const attributionLabel = node('label', 'Attribution');
+    const select = byId('post-attribution').cloneNode(true);
+    select.removeAttribute('id');
+    select.name = 'attribution';
+    for (const option of select.options) {
+      option.textContent = option.textContent.replace(/^Post /u, 'Respond ');
+    }
+    attributionLabel.append(select);
+    const textField = formText('Response', 'text');
+    textField.querySelector('textarea').maxLength = 400;
     const submit = node('button', 'Send encrypted response');
     submit.type = 'submit';
-    form.append(formText('Response', 'text'), submit);
-    onSubmit(form, async ({ text }) => {
-      await active.respond(post, text.trim());
+    form.append(attributionLabel, textField, submit);
+    onSubmit(form, async ({ text, attribution }) => {
+      await active.respond(post, text.trim(), { attribution });
       if (client !== active) return;
       if (!post.own) {
         responded = parseRespondedPosts([...responded, post.post_id]);
@@ -494,7 +504,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const card = node('article', undefined, 'feed-item');
       const actions = node('div', undefined, 'actions');
       actions.append(button('Open introduction', () => openIntro(post, response)));
-      card.append(node('h3', post.title), node('p', response.text), actions);
+      card.append(
+        node('h3', post.title),
+        node('small', 'From ' + moderatedAuthorLabel(response.author), 'muted'),
+        node('p', response.text),
+        actions,
+      );
       return card;
     }).filter(Boolean);
     byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
@@ -603,7 +618,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (client !== active) return;
     const current = await active.board(personas);
     const [received, counts, loadedThreads] = await Promise.all([
-      active.responses(current), active.commentCounts(),
+      active.responses(current, personas), active.commentCounts(),
       Promise.all(current.filter(post => expandedPosts.has(post.post_id)).map(async post =>
         [post.post_id, await active.comments(post, personas)])),
     ]);
@@ -622,6 +637,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     renderIntroductions();
   }
 
+  function introPeerAuthor(entry) {
+    return entry.role === 'requester' ? entry.response.author : entry.post.author;
+  }
+
   function renderIntroductions() {
     byId('intro-list').replaceChildren(...introductions.map(entry => {
       const row = node('li');
@@ -632,7 +651,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
       });
       control.setAttribute('aria-pressed', entry.id === selectedIntroId);
       control.append(node('strong', entry.title), node('small',
-        (entry.role === 'requester' ? 'Requester' : 'Responder') + ' · ' + entry.preview.slice(0, 160)));
+        (entry.role === 'requester' ? 'Requester' : 'Responder') + ' · With '
+        + moderatedAuthorLabel(introPeerAuthor(entry)) + ' · ' + entry.preview.slice(0, 160)));
       row.append(control);
       return row;
     }));
@@ -671,7 +691,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
       ['Your deposit', deposited], ['Their deposit', state['has_' + peer + '_deposit']],
       ['Your acceptance', state[own + '_accepted']], ['Their acceptance', state[peer + '_accepted']],
     ]) progress.append(node('span', label + (value ? ' ✓' : ' pending'), value ? 'badge' : 'badge warn'));
-    introDetail.append(node('h3', title), node('p', (requester ? 'Requester' : 'Responder') + ' · Epoch ' + epoch, 'muted'), progress);
+    introDetail.append(
+      node('h3', title),
+      node('p', (requester ? 'Requester' : 'Responder') + ' · With '
+        + moderatedAuthorLabel(introPeerAuthor(current)) + ' · Epoch ' + epoch, 'muted'),
+      progress,
+    );
     if (!requester && !state.has_req_deposit) {
       introDetail.append(node('p', 'Your response has been sent. You can deposit your contact details now, or wait for the requester to deposit first.', 'hint'));
     }

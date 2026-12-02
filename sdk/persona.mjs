@@ -1,4 +1,4 @@
-import { derive, digest, hashValue, isHex, publicKey, requireValue, unhex, validDeployment, validPublicKey } from './crypto.mjs';
+import { derive, digest, hashValue, isHex, publicKey, requireValue, unhex, utf8ToBytes, validDeployment, validPublicKey, verifyValue } from './crypto.mjs';
 
 export const MAX_PERSONA_SLOTS = 2;
 
@@ -91,3 +91,53 @@ export const modHideSigValue = (D, epoch, objectType, objectId, timestamp, nonce
   ['proxeny-mod-hide-v1', D, String(epoch), objectType, objectId, String(timestamp), nonce];
 export const modMuteSigValue = (D, epoch, targetPersonaPkHash, timestamp, nonce) =>
   ['proxeny-mod-mute-v1', D, String(epoch), targetPersonaPkHash, String(timestamp), nonce];
+
+export const ResponseAttributionState = Object.freeze({
+  Anonymous: 'anonymous',
+  Verified: 'verified',
+  Invalid: 'invalid',
+});
+
+// Binding post, response, intro keys and message digest prevents handle impersonation and signature transplantation.
+export const responsePersonaSigValue = (
+  D, epoch, postId, responseId, responderIntroKemPub, responderIntroSigPub, text,
+) => [
+  'proxeny-response-persona-v1', D, String(epoch), postId, responseId,
+  responderIntroKemPub, responderIntroSigPub, digest(utf8ToBytes(text)),
+];
+
+// Fail closed on any partial, unknown, inactive-in-epoch, or invalidly signed attribution.
+export function verifyResponsePersona(D, epoch, value, authorsByHash) {
+  const hasKey = value.persona_pk !== undefined;
+  const hasSig = value.persona_sig !== undefined;
+  if (!hasKey && !hasSig) {
+    return { state: ResponseAttributionState.Anonymous, author: null };
+  }
+  if (!hasKey || !hasSig) {
+    return { state: ResponseAttributionState.Invalid, author: null };
+  }
+  if (!validPublicKey(value.persona_pk) || !isHex(value.persona_sig, 64)) {
+    return { state: ResponseAttributionState.Invalid, author: null };
+  }
+  const personaPkHash = digest(unhex(value.persona_pk, 32));
+  const persona = authorsByHash.get(personaPkHash);
+  if (!persona || !persona.active_in_epoch || persona.persona_pk !== value.persona_pk) {
+    return { state: ResponseAttributionState.Invalid, author: null };
+  }
+  const signed = responsePersonaSigValue(
+    D, epoch, value.post_id, value.response_id,
+    value.responder_intro_kem_pub, value.responder_intro_sig_pub, value.text,
+  );
+  if (!verifyValue(value.persona_pk, signed, value.persona_sig)) {
+    return { state: ResponseAttributionState.Invalid, author: null };
+  }
+  return {
+    state: ResponseAttributionState.Verified,
+    author: {
+      handle: persona.handle,
+      status: persona.status,
+      persona_pk_hash: persona.persona_pk_hash,
+      own: persona.own,
+    },
+  };
+}

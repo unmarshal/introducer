@@ -1,5 +1,8 @@
-import { byId, node } from '../sdk/ui.mjs';
+import { validPublicKey } from '../sdk/crypto.mjs';
+import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
+import { ApiError } from '../sdk/member.mjs';
 import { renderQrSvg } from '../sdk/qr.mjs';
+import { byId, node } from '../sdk/ui.mjs';
 
 function button(text, action, className = 'secondary compact') {
   const result = node('button', text, className);
@@ -8,113 +11,391 @@ function button(text, action, className = 'secondary compact') {
   return result;
 }
 
+function emptyRow(columns, text) {
+  const row = node('tr');
+  const cell = node('td', text, 'muted');
+  cell.colSpan = columns;
+  row.append(cell);
+  return row;
+}
+
 // DOM and network shell. All authority remains in signed server decisions.
 export function adminUi({ run, getAdmin, getCommunity, refreshMembership }) {
   let setup;
-  function confirm(host, text, action) {
-    host.replaceChildren(node('span', text),
+  let quorum;
+  let mintedBatch;
+  let selectedShares = new Set();
+  let openedEscrow = [];
+
+  function confirm(host, text, action, successMessage) {
+    host.replaceChildren(
+      node('span', text),
       button('Confirm', () => void run(async () => {
         await action();
         host.replaceChildren();
         await load();
         refreshMembership();
-      })), button('Cancel', () => host.replaceChildren()));
+      }, 'Applying…', successMessage)),
+      button('Cancel', () => host.replaceChildren()),
+    );
   }
-  function submit(id, action) {
+
+  function submit(id, action, progress, success) {
     byId(id).addEventListener('submit', event => {
       event.preventDefault();
-      const data = Object.fromEntries(new FormData(event.currentTarget));
-      void run(() => action(data));
+      const form = event.currentTarget;
+      const data = Object.fromEntries(new FormData(form));
+      void run(async () => {
+        await action(data, form);
+      }, progress, success);
     });
   }
+
+  function clearMintedCodes() {
+    mintedBatch = undefined;
+    byId('admin-qr-cards').replaceChildren();
+    byId('admin-minted-batch').hidden = true;
+  }
+
+  function renderMintedCards() {
+    byId('admin-qr-cards').replaceChildren(...mintedBatch.invites.map(({ url }, index) => {
+      const card = node('article', undefined, 'qr-card');
+      const qr = node('div', undefined, 'invite-qr');
+      qr.innerHTML = renderQrSvg(url);
+      const meta = node('span', 'Card ' + mintedBatch.batch_id.slice(0, 8) + ' · ' + (index + 1)
+        + ' · Expires ' + new Date(mintedBatch.expires_at * 1000).toLocaleDateString(), 'qr-meta');
+      const copy = button('Copy link', () => void run(async () => {
+        await navigator.clipboard.writeText(url);
+      }, '', 'Invite link copied.'), 'secondary compact no-print');
+      card.append(
+        node('strong', setup.deploymentId, 'wrap'),
+        qr,
+        node('p', 'Scan to join. Save your 12-word recovery phrase.'),
+        meta,
+        node('small', url, 'wrap'),
+        copy,
+      );
+      return card;
+    }));
+    byId('admin-minted-batch').hidden = false;
+  }
+
+  function updateQuorumControls() {
+    const threshold = setup?.threshold ?? 0;
+    byId('admin-quorum-count').textContent = setup
+      ? selectedShares.size + ' of ' + threshold + ' selected'
+      : 'Loading quorum';
+    byId('admin-decrypt').disabled = !setup || selectedShares.size !== threshold;
+    byId('admin-clear').disabled = openedEscrow.length === 0;
+    for (const input of byId('admin-shares').querySelectorAll('input')) {
+      input.disabled = selectedShares.size === threshold && !input.checked;
+    }
+  }
+
+  function renderRevealed() {
+    byId('admin-revealed').replaceChildren(...openedEscrow.map(record => {
+      const row = node('li');
+      const identity = node('div');
+      identity.append(node('strong', record.person_ref, 'wrap'), node('small', record.pseudonym_id, 'mono muted'));
+      const revoke = button('Revoke Standing', () => void run(async () => {
+        const shares = quorum.shares.filter(share => selectedShares.has(share.index));
+        const signatures = shares.map(share => signRevocation(setup.deploymentId, record.pseudonym_id, share));
+        await getAdmin().adminRevokeStanding({ pseudonym_id: record.pseudonym_id, signatures });
+        openedEscrow = openedEscrow.filter(item => item !== record);
+        renderRevealed();
+        updateQuorumControls();
+        await load();
+        refreshMembership();
+      }, 'Revoking standing…', 'Standing revoked for ' + record.person_ref + '.'), 'danger compact');
+      row.append(identity, revoke);
+      return row;
+    }));
+  }
+
+  function renderShares() {
+    const host = byId('admin-shares');
+    if (host.dataset.deployment === setup.deploymentId && host.children.length > 1) {
+      updateQuorumControls();
+      return;
+    }
+    host.dataset.deployment = setup.deploymentId;
+    host.replaceChildren(node('legend', 'Demo steward shares', 'sr-only'));
+    selectedShares = new Set();
+    openedEscrow = [];
+    renderRevealed();
+    for (const share of quorum?.shares ?? []) {
+      const card = node('div', undefined, 'share');
+      const label = node('label', ' Steward ' + share.index);
+      const pick = node('input');
+      pick.type = 'checkbox';
+      label.prepend(pick);
+      pick.addEventListener('change', () => {
+        if (pick.checked) selectedShares.add(share.index);
+        else selectedShares.delete(share.index);
+        openedEscrow = [];
+        renderRevealed();
+        updateQuorumControls();
+      });
+      const copy = button('Export share', () => void run(async () => {
+        await navigator.clipboard.writeText(JSON.stringify(share));
+      }, '', 'Steward ' + share.index + ' share copied.'));
+      copy.setAttribute('aria-label', 'Export steward ' + share.index + ' share');
+      card.append(label, copy);
+      host.append(card);
+    }
+    updateQuorumControls();
+  }
+
+  function renderEpochControls() {
+    const active = setup.active_epoch;
+    const outOfSync = active && active !== setup.directory_epoch;
+    const counts = setup.epoch_counts;
+    const awaiting = counts?.awaiting_seal ?? 0;
+
+    byId('admin-deployment').textContent = setup.deploymentId;
+    const epochBadge = byId('admin-epoch');
+    epochBadge.textContent = 'Active epoch: ' + (active ?? 'none');
+    epochBadge.classList.toggle('warn', awaiting > 0);
+    byId('admin-counts').textContent = !counts ? 'No active epoch' : [
+      counts.sealed_count + ' sealed',
+      counts.awaiting_seal + ' awaiting seal',
+      ...(counts.unissued_active > 0 ? [counts.unissued_active + ' unissued active members'] : []),
+    ].join(' · ');
+    byId('admin-public-key').textContent = setup.PK_stewards ? setup.PK_stewards.join(' · ') : '—';
+    byId('admin-open').textContent = outOfSync ? 'Resync Active Epoch Key' : 'Open Next Epoch & Sync Key to Coordinator';
+    const sealButton = byId('admin-seal');
+    sealButton.textContent = awaiting > 0
+      ? 'Trigger Coordinator Seal (' + awaiting + ' awaiting)'
+      : 'Trigger Coordinator Seal';
+    sealButton.classList.toggle('secondary', awaiting === 0);
+    sealButton.disabled = active === null;
+  }
+
+  function renderInvites(admin) {
+    const rows = setup.invites.map(batch => {
+      const row = node('tr');
+      const idCell = node('td');
+      const code = node('code', batch.batch_id.slice(0, 12));
+      code.title = batch.batch_id;
+      idCell.append(code);
+      row.append(idCell);
+      for (const value of [
+        new Date(batch.expires_at * 1000).toLocaleString(),
+        batch.open, batch.claimed, batch.revoked,
+      ]) row.append(node('td', String(value)));
+      const actions = node('td');
+      if (batch.open > 0) {
+        actions.append(button('Revoke unused', () => confirm(
+          byId('admin-invite-confirm'),
+          'Revoke ' + batch.open + ' unused invite(s) in batch ' + batch.batch_id.slice(0, 12) + '?',
+          async () => {
+            await admin.adminRevokeBatch(batch.batch_id);
+            if (mintedBatch?.batch_id === batch.batch_id) clearMintedCodes();
+          },
+          'Unused invitations revoked.',
+        )));
+      }
+      row.append(actions);
+      return row;
+    });
+    byId('admin-batches').replaceChildren(...(rows.length ? rows : [emptyRow(6, 'No invite batches yet.')]));
+  }
+
+  function renderAdmins(admin) {
+    const activeCount = setup.admins.filter(item => item.standing === 'active').length;
+    const rows = setup.admins.map(item => {
+      const row = node('div', undefined, 'feed-item moderation-item');
+      const info = node('div', undefined, 'admin-row-meta');
+      info.append(
+        node('strong', item.label || 'Admin'),
+        node('code', item.pseudonym_id, 'muted'),
+        node('span', item.standing, 'badge' + (item.standing === 'revoked' ? ' warn' : '')),
+      );
+      const revoke = button('Revoke', () => confirm(
+        byId('admin-member-confirm'),
+        'Revoke this admin role?',
+        () => admin.adminRevokeAdmin(item.pseudonym_id),
+        'Admin role revoked.',
+      ), 'danger compact');
+      revoke.disabled = activeCount <= 1;
+      row.append(info, revoke);
+      return row;
+    });
+    byId('admin-members').replaceChildren(...rows);
+  }
+
+  function renderDirectory(members) {
+    byId('admin-member-count').textContent = members.length + (members.length === 1 ? ' member' : ' members');
+    const rows = members.map(member => {
+      const row = node('tr');
+      for (const [index, value] of [
+        member.pseudonym_id,
+        member.auth_pubkey,
+        member.standing,
+        member.issued_epochs.join(', ') || '—',
+      ].entries()) {
+        const cell = node('td');
+        cell.append(node(index < 2 ? 'code' : 'span', value,
+          index === 2 ? 'badge' + (value === 'revoked' ? ' warn' : '') : undefined));
+        row.append(cell);
+      }
+      return row;
+    });
+    byId('admin-directory').replaceChildren(...(rows.length ? rows : [emptyRow(4, 'No members registered.')]));
+  }
+
   async function load() {
     const admin = getAdmin();
     if (!admin) return;
-    const next = await admin.adminSetup();
+    const [next, members, nextQuorum] = await Promise.all([
+      admin.adminSetup(),
+      admin.adminMembers(),
+      admin.adminQuorum(),
+    ]);
     if (getAdmin() !== admin) return;
     setup = next;
-    byId('admin-epoch').textContent = 'Active epoch: ' + (setup.active_epoch ?? 'none');
-    const counts = setup.epoch_counts;
-    byId('admin-counts').textContent = counts
-      ? counts.awaiting_seal + ' awaiting seal · ' + counts.unissued_active + ' unissued active members' : 'No active epoch';
-    byId('admin-seal').disabled = setup.active_epoch === null;
-    byId('admin-batches').replaceChildren(...setup.invites.map(batch => {
-      const row = node('tr');
-      for (const value of [batch.batch_id, batch.open, batch.claimed, batch.revoked]) row.append(node('td', String(value)));
-      const actions = node('td');
-      const revoke = button('Revoke', () => confirm(byId('admin-invite-confirm'), 'Revoke unused invites in this batch?',
-        () => admin.adminRevokeBatch(batch.batch_id)));
-      revoke.disabled = batch.open === 0;
-      actions.append(revoke);
-      row.append(actions);
-      return row;
-    }));
-    const activeCount = setup.admins.filter(item => item.standing === 'active').length;
-    byId('admin-members').replaceChildren(...setup.admins.map(item => {
-      const row = node('div', undefined, 'moderation-item');
-      const text = node('p', (item.label || 'Admin') + ' · ' + item.pseudonym_id + ' · ' + item.standing, 'wrap');
-      const revoke = button('Revoke', () => confirm(byId('admin-member-confirm'), 'Revoke this admin role?',
-        () => admin.adminRevokeAdmin(item.pseudonym_id)));
-      revoke.disabled = activeCount <= 1;
-      row.append(text, revoke);
-      return row;
-    }));
+    quorum = nextQuorum;
+    renderEpochControls();
+    renderInvites(admin);
+    renderAdmins(admin);
+    renderDirectory(members);
+    if (quorum.threshold && quorum.total) {
+      byId('admin-quorum-hint').textContent = 'Choose any ' + quorum.threshold + ' of ' + quorum.total
+        + ' demo shares to open escrow records in this browser.';
+      renderShares();
+    }
+
     const community = getCommunity();
     const personas = community ? await community.personas() : [];
     if (getAdmin() !== admin) return;
-    byId('admin-moderators').replaceChildren(...personas
+    const modRows = personas
       .filter(item => item.status === 'active' && setup.moderators.includes(item.persona_pk_hash))
       .map(item => {
-        const row = node('div', undefined, 'moderation-item');
-        row.append(node('p', '@' + item.handle), button('Revoke moderator', () =>
-          confirm(byId('admin-mod-confirm'), 'Revoke @' + item.handle + '?', () => admin.adminRevokeModerator(item.persona_pk_hash))));
+        const row = node('div', undefined, 'feed-item moderation-item');
+        row.append(
+          node('p', '@' + item.handle),
+          button('Revoke moderator', () => confirm(
+            byId('admin-mod-confirm'),
+            'Revoke @' + item.handle + '?',
+            () => admin.adminRevokeModerator(item.persona_pk_hash),
+            'Moderator revoked.',
+          )),
+        );
         return row;
-      }));
+      });
+    byId('admin-moderators').replaceChildren(...(modRows.length ? modRows : [node('p', 'No moderators.', 'hint')]));
     byId('admin-mod-note').textContent = community ? '' : 'Handles become available after enrollment and sealing.';
   }
-  byId('admin-refresh').addEventListener('click', () => void run(load));
+
+  byId('admin-refresh').addEventListener('click', () => void run(load, 'Refreshing admin console…'));
   byId('admin-seal').addEventListener('click', () => void run(async () => {
     await getAdmin().adminSeal(setup.active_epoch);
     await load();
     refreshMembership();
-  }));
+  }, 'Sealing pending members…', 'Epoch sealed.'));
   byId('admin-open').addEventListener('click', () => {
-    const epoch = (setup?.active_epoch ?? 0) + 1;
-    confirm(byId('admin-epoch-confirm'), 'Open epoch ' + epoch + '?', () => getAdmin().adminOpenEpoch(epoch));
+    const active = setup?.active_epoch;
+    const outOfSync = active && active !== setup.directory_epoch;
+    const epoch = outOfSync ? active : (active ?? 0) + 1;
+    const prompt = outOfSync ? 'Resync active epoch ' + epoch + ' key?' : 'Open epoch ' + epoch + '?';
+    confirm(byId('admin-epoch-confirm'), prompt, () => getAdmin().adminOpenEpoch(epoch), 'Epoch ' + epoch + ' is active.');
   });
-  submit('admin-mint-invites', async data => {
-    const batch = await getAdmin().adminMintInvites({ count: Number(data.count), expires_in_hours: Number(data.expires_in_hours) });
-    byId('admin-qr-cards').replaceChildren(...batch.invites.map(({ url }, index) => {
-      const card = node('article', undefined, 'qr-card');
-      const qr = node('div', undefined, 'invite-qr');
-      qr.innerHTML = renderQrSvg(url);
-      card.append(node('strong', setup.deploymentId), qr, node('p', 'Invitation ' + (index + 1)), node('small', url, 'wrap'));
-      return card;
-    }));
-    byId('admin-print').hidden = false;
+
+  submit('admin-onboard', async (data, form) => {
+    const person_ref = data.person_ref.trim();
+    const auth_pubkey = data.auth_pubkey.trim().toLowerCase();
+    if (!validPublicKey(auth_pubkey)) throw new Error('Paste a valid 32-byte member public key.');
+    for (;;) {
+      const pseudonym_id = newPseudonym();
+      const escrow = await encryptEscrow(setup.deploymentId, setup.PK_stewards, { person_ref, pseudonym_id });
+      try {
+        await getAdmin().adminOnboard({ pseudonym_id, auth_pubkey, escrow });
+        break;
+      } catch (error) {
+        if (!(error instanceof ApiError) || !['Pseudonym collision', 'Escrow ID collision'].includes(error.message)) {
+          throw error;
+        }
+      }
+    }
+    form.reset();
     await load();
-  });
+  }, 'Encrypting and registering member…', 'Member registered. Their person reference is in encrypted escrow.');
+
+  submit('admin-mint-invites', async data => {
+    mintedBatch = await getAdmin().adminMintInvites({
+      count: Number(data.count), expires_in_hours: Number(data.expires_in_hours),
+    });
+    renderMintedCards();
+    await load();
+  }, 'Minting invite batch…', 'Invite batch minted.');
   byId('admin-print').addEventListener('click', () => window.print());
-  submit('admin-mint-grant', async data => {
+  byId('admin-clear-invites').addEventListener('click', clearMintedCodes);
+  byId('admin-download-invites').addEventListener('click', () => {
+    if (!mintedBatch) return;
+    const blob = new Blob([mintedBatch.invites.map(invite => invite.url).join('\n') + '\n'], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const link = node('a');
+    link.href = url;
+    link.download = 'invites-' + mintedBatch.batch_id.slice(0, 12) + '.txt';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  submit('admin-mint-grant', async (data, form) => {
     const grant = await getAdmin().adminMintGrant({ label: data.label, expires_in_hours: Number(data.expires_in_hours) });
     byId('admin-promotion-link').value = window.location.origin + window.location.pathname + '#admin=' + grant.code;
     byId('admin-promotion-result').hidden = false;
-  });
+    form.reset();
+  }, 'Minting admin promotion link…', 'Admin promotion link created.');
   byId('admin-copy-link').addEventListener('click', () => void run(async () => {
     await navigator.clipboard.writeText(byId('admin-promotion-link').value);
   }, '', 'Admin promotion link copied.'));
-  submit('admin-hide', async data => {
-    await getAdmin().adminHide({ epoch: setup.active_epoch, objectType: data.object_type, objectId: data.object_id });
+
+  submit('admin-hide', async (data, form) => {
+    await getAdmin().adminHide({
+      epoch: setup.active_epoch,
+      objectType: data.object_type,
+      objectId: data.object_id.toLowerCase(),
+    });
+    form.reset();
+  }, 'Hiding item…', 'Item hidden.');
+
+  byId('admin-decrypt').addEventListener('click', () => void run(async () => {
+    const blobs = await getAdmin().adminEscrow();
+    const shares = quorum.shares.filter(share => selectedShares.has(share.index));
+    const records = [];
+    for (const blob of blobs) {
+      const proofs = shares.map(share => makeDecryptionShare(setup.deploymentId, blob, share));
+      records.push(await decryptEscrow(setup.deploymentId, blob, proofs, { threshold: quorum.threshold, shares: quorum.shares }));
+    }
+    openedEscrow = records;
+    renderRevealed();
+    updateQuorumControls();
+  }, 'Decrypting escrow records…', 'Escrow records opened.'));
+
+  byId('admin-clear').addEventListener('click', () => {
+    openedEscrow = [];
+    renderRevealed();
+    updateQuorumControls();
   });
+
   return {
     load,
     clear() {
       setup = undefined;
-      for (const id of ['admin-qr-cards', 'admin-members', 'admin-moderators', 'admin-batches',
-        'admin-epoch-confirm', 'admin-invite-confirm', 'admin-member-confirm', 'admin-mod-confirm']) byId(id).replaceChildren();
+      quorum = undefined;
+      mintedBatch = undefined;
+      selectedShares = new Set();
+      openedEscrow = [];
+      for (const id of [
+        'admin-qr-cards', 'admin-members', 'admin-moderators', 'admin-batches', 'admin-directory',
+        'admin-revealed', 'admin-epoch-confirm', 'admin-invite-confirm', 'admin-member-confirm', 'admin-mod-confirm',
+      ]) byId(id).replaceChildren();
+      byId('admin-shares').replaceChildren(node('legend', 'Demo steward shares', 'sr-only'));
+      delete byId('admin-shares').dataset.deployment;
       byId('admin-promotion-link').value = '';
       byId('admin-promotion-result').hidden = true;
-      byId('admin-print').hidden = true;
+      byId('admin-minted-batch').hidden = true;
     },
   };
 }

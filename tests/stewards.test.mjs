@@ -10,6 +10,7 @@ import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
   personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
+  ResponseAttributionState, responsePersonaSigValue, verifyResponsePersona,
 } from '../sdk/persona.mjs';
 import { buildCommentTree } from '../pwa/community-ui.mjs';
 import * as boardFormats from '../sdk/community-format.mjs';
@@ -95,6 +96,57 @@ import { startStewards } from '../stewards/server.mjs';
   assert.deepEqual(personaBurnSigValue('D', 'p'), ['proxeny-persona-burn-v1', 'D', 'p']);
   assert.deepEqual(boardPersonaSigValue('D', 2, 'i', 'c'), ['proxeny-board-persona-v1', 'D', '2', 'i', 'c']);
   assert.equal(boardPersonaPayloadDigest('i', 'p', 'c'), hashValue(['proxeny-board-post-v1', 'i', 'p', 'c']));
+
+  // Private response persona attribution verifies signatures against epoch-active personas and fails closed.
+  const attackerKey = derivePersonaKey(new Uint8Array(16).fill(9), 'sample', 0);
+  const baseResponse = {
+    post_id: '11'.repeat(16),
+    response_id: '22'.repeat(16),
+    text: 'Happy to meet Wednesday.',
+    responder_intro_kem_pub: '33'.repeat(32),
+    responder_intro_sig_pub: publicKey(new Uint8Array(32).fill(4)),
+  };
+  const validSig = signValue(key.seed, responsePersonaSigValue(
+    'sample', 2, baseResponse.post_id, baseResponse.response_id,
+    baseResponse.responder_intro_kem_pub, baseResponse.responder_intro_sig_pub, baseResponse.text,
+  ));
+  const authors = new Map([[key.persona_pk_hash, {
+    persona_pk_hash: key.persona_pk_hash, persona_pk: key.persona_pk, handle: first,
+    status: 'active', active_in_epoch: true, own: false,
+  }]]);
+  assert.deepEqual(verifyResponsePersona('sample', 2, baseResponse, authors), {
+    state: ResponseAttributionState.Anonymous, author: null,
+  });
+  const attributedResponse = { ...baseResponse, persona_pk: key.persona_pk, persona_sig: validSig };
+  assert.deepEqual(verifyResponsePersona('sample', 2, attributedResponse, authors), {
+    state: ResponseAttributionState.Verified,
+    author: { handle: first, status: 'active', persona_pk_hash: key.persona_pk_hash, own: false },
+  });
+  const impersonatedSig = signValue(attackerKey.seed, responsePersonaSigValue(
+    'sample', 2, baseResponse.post_id, baseResponse.response_id,
+    baseResponse.responder_intro_kem_pub, baseResponse.responder_intro_sig_pub, baseResponse.text,
+  ));
+  for (const invalid of [
+    { ...baseResponse, persona_pk: key.persona_pk },
+    { ...baseResponse, persona_sig: validSig },
+    { ...attributedResponse, persona_pk: '00'.repeat(32) },
+    { ...attributedResponse, persona_sig: '00'.repeat(64) },
+    { ...attributedResponse, persona_sig: impersonatedSig },
+    { ...attributedResponse, persona_pk: attackerKey.persona_pk, persona_sig: impersonatedSig },
+    { ...attributedResponse, text: 'Tampered text.' },
+    { ...attributedResponse, post_id: 'ff'.repeat(16) },
+    { ...attributedResponse, response_id: 'ee'.repeat(16) },
+    { ...attributedResponse, responder_intro_kem_pub: '44'.repeat(32) },
+    { ...attributedResponse, responder_intro_sig_pub: attackerKey.persona_pk },
+  ]) {
+    assert.deepEqual(verifyResponsePersona('sample', 2, invalid, authors), {
+      state: ResponseAttributionState.Invalid, author: null,
+    });
+  }
+  assert.deepEqual(verifyResponsePersona('other', 2, attributedResponse, authors).state, ResponseAttributionState.Invalid);
+  assert.deepEqual(verifyResponsePersona('sample', 1, attributedResponse, authors).state, ResponseAttributionState.Invalid);
+  const inactiveAuthors = new Map([[key.persona_pk_hash, { ...authors.get(key.persona_pk_hash), active_in_epoch: false }]]);
+  assert.deepEqual(verifyResponsePersona('sample', 2, attributedResponse, inactiveAuthors).state, ResponseAttributionState.Invalid);
 }
 
 // Wire domains must remain identical to the Rust verifier, including decimal strings.
@@ -1196,8 +1248,9 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   const materials = [randomBytes(16), randomBytes(16), randomBytes(16)];
   const identities = materials.map(entropy => directoryIdentity(entropy, D));
   const ids = ['a1', 'b2', 'c3'].map(byte => byte.repeat(16));
-  const routes = ['setup', 'seal', 'epochs/open', 'invites/mint', 'invites/revoke', 'moderators/grant',
-    'moderators/revoke', 'hide', 'mute-persona', 'grants/mint', 'admins/revoke'];
+  const routes = ['setup', 'members', 'quorum', 'onboard', 'escrow', 'revoke', 'seal', 'epochs/open',
+    'invites/mint', 'invites/revoke', 'moderators/grant', 'moderators/revoke', 'hide', 'mute-persona',
+    'grants/mint', 'admins/revoke'];
   const forwarded = [];
   let service;
   let beforePersonas;
@@ -1255,9 +1308,21 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     assert.equal(denied.headers.get('access-control-allow-origin'), origin);
     assert.equal((await fetch(service.url + path, { method: 'OPTIONS', headers: { Origin: 'https://bad.example', 'Access-Control-Request-Method': 'POST' } })).status, 403);
     await assert.rejects(admin.adminRevokeAdmin(ids[0]), { status: 409 });
-    const quorum = await api(service.url, '/api/stewards/setup');
-    // Use the same quorum wire shape as the existing steward revocation tests.
+    const quorum = await admin.adminQuorum();
+    assert.equal(quorum.shares.length, setup.total);
+    assert.equal((await admin.adminMembers()).length, 3);
+    const onboardedKey = publicKey(randomBytes(32));
+    const onboardedId = 'd4'.repeat(16);
+    const onboardedEscrow = await encryptEscrow(D, setup.PK_stewards, { person_ref: 'Dana Admin', pseudonym_id: onboardedId });
+    assert.deepEqual(await admin.adminOnboard({ pseudonym_id: onboardedId, auth_pubkey: onboardedKey, escrow: onboardedEscrow }),
+      { pseudonym_id: onboardedId, standing: 'active' });
+    assert.equal((await admin.adminEscrow()).length, 1);
     const validSignatures = quorum.shares.slice(0, quorum.threshold).map(share => signRevocation(D, ids[0], share));
+    await assert.rejects(admin.adminRevokeStanding({ pseudonym_id: ids[0], signatures: validSignatures }), { status: 409 });
+    const revokeDanaSigs = quorum.shares.slice(0, quorum.threshold).map(share => signRevocation(D, onboardedId, share));
+    assert.deepEqual(await admin.adminRevokeStanding({ pseudonym_id: onboardedId, signatures: revokeDanaSigs }),
+      { pseudonym_id: onboardedId, standing: 'revoked' });
+    // Use the same quorum wire shape as the existing steward revocation tests.
     await assert.rejects(api(service.url, '/api/stewards/revoke', { pseudonym_id: ids[0], signatures: validSignatures }), { status: 409 });
     const minted = await admin.adminMintInvites({ count: 2, expires_in_hours: 1 });
     assert.equal(minted.invites.length, 2);
