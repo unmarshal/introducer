@@ -210,5 +210,19 @@ in
           tlc -workers 1 -metadir "$TMPDIR/tlc" specs/BoardEdits.tla
           touch "$out"
         '';
+    board-comments-spec =
+      pkgs.runCommand "proxeny-board-comments-spec"
+        {
+          nativeBuildInputs = [ pkgs.tlaplus ];
+          strictDeps = true;
+          __darwinAllowLocalNetworking = true;
+        }
+        ''
+          mkdir specs
+          cp ${../specs/BoardComments.tla} specs/BoardComments.tla
+          cp ${../specs/BoardComments.cfg} specs/BoardComments.cfg
+          tlc -workers 1 -metadir "$TMPDIR/tlc" specs/BoardComments.tla
+          touch "$out"
+        '';
   };
 }

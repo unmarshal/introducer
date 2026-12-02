@@ -530,16 +530,17 @@ export async function startStewards({
       }
       if (path === '/api/stewards/content') {
         const epoch = getActiveEpoch();
-        if (epoch === null) return send(res, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], polls: [] });
+        if (epoch === null) return send(res, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], comments: [], polls: [] });
         const epochKey = getEpochKey(epoch);
         demand(epochKey, 'Active epoch key is unavailable', 409);
         const headers = { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, epochKey.board_key) };
-        const [posts, polls, personas] = await Promise.all([
+        const [posts, polls, personas, comments] = await Promise.all([
           callCoordinator('/epochs/' + epoch + '/board', undefined, headers),
           callCoordinator('/epochs/' + epoch + '/polls', undefined, headers),
           callCoordinator('/epochs/' + epoch + '/personas', undefined, headers),
+          callCoordinator('/epochs/' + epoch + '/comments', undefined, headers),
         ]);
-        return send(res, { epoch, board_key: epochKey.board_key, handle_salt: handleSalt, personas, posts, polls });
+        return send(res, { epoch, board_key: epochKey.board_key, handle_salt: handleSalt, personas, posts, comments, polls });
       }
 
       if (path === '/api/stewards/invites' && req.method === 'GET') return send(res, handleListInvites());

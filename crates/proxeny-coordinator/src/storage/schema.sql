@@ -74,6 +74,19 @@ CREATE TABLE IF NOT EXISTS board_posts (
     created_at INTEGER NOT NULL,
     hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1))
 ) STRICT;
+CREATE TABLE IF NOT EXISTS board_comments (
+    comment_id TEXT PRIMARY KEY,
+    thread_tag TEXT NOT NULL,
+    persona_pk_hash TEXT REFERENCES personas,
+    edit_pubkey TEXT,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER,
+    epoch INTEGER NOT NULL REFERENCES epochs,
+    iv_hex TEXT NOT NULL,
+    ciphertext_hex TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1))
+) STRICT;
 CREATE TABLE IF NOT EXISTS responses (
     response_id TEXT PRIMARY KEY,
     epoch INTEGER NOT NULL REFERENCES epochs,
@@ -132,3 +145,6 @@ CREATE INDEX IF NOT EXISTS responses_by_epoch ON responses (epoch, created_at, r
 CREATE INDEX IF NOT EXISTS mailbox_by_epoch ON mailbox (epoch, created_at, msg_id);
 CREATE INDEX IF NOT EXISTS mailbox_by_tag ON mailbox (epoch, tag_hex, created_at, msg_id);
 CREATE INDEX IF NOT EXISTS polls_by_epoch ON polls (epoch, created_at, poll_id);
+
+CREATE INDEX IF NOT EXISTS board_comments_by_epoch ON board_comments (epoch, created_at, comment_id);
+CREATE INDEX IF NOT EXISTS board_comments_by_tag ON board_comments (epoch, thread_tag, created_at, comment_id);

@@ -815,6 +815,7 @@ pub fn signal(value: &Value) -> String {
 
 #[derive(Clone, Copy)]
 pub(crate) enum RateLimitKind {
+    Comment,
     Request,
     Respond,
     Enter,
@@ -825,6 +826,7 @@ pub(crate) enum RateLimitKind {
 impl RateLimitKind {
     const fn policy(self) -> (&'static str, i64) {
         match self {
+            Self::Comment => ("comment", 30),
             Self::Request => ("request", 4),
             Self::Respond => ("respond", 8),
             Self::Enter => ("enter", 8),

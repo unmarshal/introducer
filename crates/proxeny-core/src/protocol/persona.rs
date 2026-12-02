@@ -428,6 +428,43 @@ pub fn verify_board_persona(
     }
 }
 
+pub fn verify_comment_persona(
+    body: &Value,
+    deployment: &str,
+    epoch: EpochNumber,
+    comment_id: &str,
+    ciphertext_digest: &str,
+) -> Result<Option<PersonaPkHash>, Rejection> {
+    match (body.get("persona_pk"), body.get("persona_sig")) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => {
+            let key = persona_key(body)?;
+            let value = match body.get("edit_pubkey") {
+                Some(edit_key) => json!([
+                    "proxeny-persona-comment-v2",
+                    deployment,
+                    epoch.get().to_string(),
+                    comment_id,
+                    body["thread_tag"],
+                    ciphertext_digest,
+                    edit_key
+                ]),
+                None => json!([
+                    "proxeny-persona-comment-v1",
+                    deployment,
+                    epoch.get().to_string(),
+                    comment_id,
+                    body["thread_tag"],
+                    ciphertext_digest
+                ]),
+            };
+            verify_signature(body, &key, &value)?;
+            Ok(Some(PersonaPkHash::from_key(&key)))
+        }
+        _ => Err(Rejection::bad("Invalid persona signature")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

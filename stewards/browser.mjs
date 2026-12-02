@@ -140,7 +140,7 @@ async function loadContent() {
     byId('moderation-status').textContent = 'Content could not be loaded. Try again.';
     throw error;
   }
-  const { epoch, board_key: boardKey, handle_salt: handleSalt, personas, posts, polls } = content;
+  const { epoch, board_key: boardKey, handle_salt: handleSalt, personas, posts, comments, polls } = content;
   byId('load-content').textContent = 'Refresh';
   if (epoch === null) {
     byId('moderation-status').textContent = 'No active epoch.';
@@ -163,42 +163,47 @@ async function loadContent() {
   try {
     for (const { objectType, rows, idField, titleField, tag } of [
       { objectType: 'board', rows: posts, idField: 'post_id', titleField: 'title', tag: 'proxeny-board-v1' },
+      { objectType: 'comment', rows: comments, idField: 'comment_id', titleField: 'body', tag: 'board-comment-v1' },
       { objectType: 'poll', rows: polls, idField: 'poll_id', titleField: 'question', tag: 'proxeny-poll-v1' },
     ]) {
       for (const row of rows) {
         const objectId = row[idField];
-        let label = objectType === 'board' ? 'Board post' : 'Poll';
+        let label = { board: 'Board post', comment: 'Comment', poll: 'Poll' }[objectType];
         let preview = 'Unable to decrypt this item';
         let detail = '';
         let author;
         try {
-          const value = await decryptPadded(key, row, paddedSizes[objectType], [tag, setup.deploymentId, String(epoch), objectId]);
+          const aad = [tag, setup.deploymentId, String(epoch), objectId];
+          if (objectType === 'comment') aad.push(row.thread_tag);
+          const value = await decryptPadded(key, row, paddedSizes[objectType], aad);
           if (typeof value?.[titleField] === 'string') preview = value[titleField].slice(0, 160);
-          if (objectType === 'board') {
-            if (validPublicKey(value.persona_pk) && digest(unhex(value.persona_pk, 32)) === row.persona_pk_hash) {
+          if (objectType === 'board' || objectType === 'comment') {
+            const personaPk = objectType === 'comment' ? value.author?.persona_pk : value.persona_pk;
+            if (validPublicKey(personaPk) && digest(unhex(personaPk, 32)) === row.persona_pk_hash) {
               author = authors.get(row.persona_pk_hash);
             }
             if (typeof value?.category === 'string') label += ' · ' + value.category.slice(0, 80);
-            if (typeof value?.body === 'string') detail = value.body.slice(0, 160);
+            if (objectType === 'board' && typeof value?.body === 'string') detail = value.body.slice(0, 160);
           } else if (Array.isArray(value?.options)) {
             detail = value.options.filter(option => typeof option === 'string').join(' · ').slice(0, 160);
           }
         } catch { /* Malformed items remain available for moderation by ID. */ }
         const card = node('article', undefined, 'feed-item moderation-item');
         const details = node('div');
-        const id = node('code', objectId.slice(0, 12) + '…', 'muted');
+        const id = node('code', objectId, 'muted');
         id.title = objectId;
         details.append(node('small', label, 'muted'), node('p', preview));
-        if (objectType === 'board') {
+        if (objectType === 'board' || objectType === 'comment') {
           const attribution = author ? '@' + author.handle + (author.status === 'active' ? '' : ' (' + author.status + ')') : 'Anonymous';
-          details.append(node('small', attribution, 'muted'));
+          if (objectType === 'comment') details.firstChild.textContent = 'Comment · ' + attribution;
+          else details.append(node('small', attribution, 'muted'));
         }
         if (detail) details.append(node('small', detail, 'muted'));
         details.append(id);
         const hide = node('button', 'Hide', 'danger compact');
         hide.type = 'button';
         hide.disabled = busy;
-        hide.addEventListener('click', () => action(() => hideContent(epoch, objectType, objectId)));
+        hide.addEventListener('click', () => action(() => hideContent(epoch, objectType === 'comment' ? 'board_comment' : objectType, objectId)));
         card.append(details, hide);
         if (author?.status === 'active') {
           const mute = node('button', 'Mute persona', 'danger compact');

@@ -14,15 +14,17 @@ use proxeny_core::{
         self, Deposit, Envelope, Intro, IntroAction, IntroParty, ReadTokenHeader, Role,
         community::{
             BoardDeleteDecision, BoardDeleteInput, BoardDeleteRequest, BoardEditInput,
-            BoardEditRequest, BoardPersonaState, BoardPostState, BoardRevision, EncryptedWrite,
-            IntroDeposit, ObjectKind, PollVote, PostVisibility, ProofWrite, SignedIntroAction,
-            decide_board_delete, decide_board_edit, hex_field,
+            BoardEditRequest, BoardItemKind, BoardPersonaState, BoardPostState, BoardRevision,
+            EncryptedWrite, IntroDeposit, ModeratedObject, ObjectKind, PollVote, PostVisibility,
+            ProofWrite, SignedIntroAction, decide_board_delete, decide_board_edit, hex_field,
         },
     },
 };
 
 #[derive(Clone, Copy)]
 pub enum ReadKind {
+    Comments,
+    CommentCounts,
     Board,
     Personas,
     Responses,
@@ -98,6 +100,8 @@ impl Community<'_> {
             let inserted = match kind {
                 ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                     params![id, epoch, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey])?,
+                ObjectKind::Comment => tx.execute("INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    params![id, epoch, tag, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey])?,
                 ObjectKind::Response => tx.execute("INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                     params![id, epoch, ephem_pub, iv_hex, ciphertext_hex, created])?,
                 ObjectKind::Mailbox => tx.execute("INSERT INTO mailbox VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -113,10 +117,19 @@ impl Community<'_> {
     }
 
     pub fn edit_board_post(&mut self, body: &Value, now: i64) -> Result<Value> {
-        let request = BoardEditRequest::parse(body)?;
+        self.edit_board_item(BoardItemKind::Post, body, now)
+    }
+
+    pub fn edit_board_item(
+        &mut self,
+        kind: BoardItemKind,
+        body: &Value,
+        now: i64,
+    ) -> Result<Value> {
+        let request = BoardEditRequest::parse_kind(kind, body)?;
         let tx = immediate(self.db)?;
         // All authorization and the revision update share the write lock with hide/mute/cutover.
-        let post = board_post(&tx, request.post_id.as_str())?;
+        let post = board_item(&tx, kind, request.post_id.as_str())?;
         decide_board_edit(BoardEditInput {
             deployment: &self.identity.deployment,
             active_epoch: enrollment::active(&tx)?,
@@ -124,19 +137,23 @@ impl Community<'_> {
             request: &request,
         })?;
         tx.execute(
-            "UPDATE board_posts SET iv_hex = ?, ciphertext_hex = ?, revision = ?, updated_at = ? WHERE post_id = ?",
+            &format!("UPDATE {} SET iv_hex = ?, ciphertext_hex = ?, revision = ?, updated_at = ? WHERE {} = ?", board_table(kind), kind.id_field()),
             params![request.envelope.iv_hex, request.envelope.ciphertext_hex, request.revision().get(), now, request.post_id.as_str()],
         )?;
         tx.commit()?;
         Ok(
-            json!({"post_id": request.post_id.as_str(), "revision": request.revision().get(), "updated_at": now}),
+            json!({kind.id_field(): request.post_id.as_str(), "revision": request.revision().get(), "updated_at": now}),
         )
     }
 
     pub fn delete_board_post(&mut self, body: &Value) -> Result<Value> {
-        let request = BoardDeleteRequest::parse(body)?;
+        self.delete_board_item(BoardItemKind::Post, body)
+    }
+
+    pub fn delete_board_item(&mut self, kind: BoardItemKind, body: &Value) -> Result<Value> {
+        let request = BoardDeleteRequest::parse_kind(kind, body)?;
         let tx = immediate(self.db)?;
-        let post = board_post(&tx, request.post_id.as_str())?;
+        let post = board_item(&tx, kind, request.post_id.as_str())?;
         match decide_board_delete(BoardDeleteInput {
             deployment: &self.identity.deployment,
             active_epoch: enrollment::active(&tx)?,
@@ -145,14 +162,18 @@ impl Community<'_> {
         })? {
             BoardDeleteDecision::TransitionToHidden => {
                 tx.execute(
-                    "UPDATE board_posts SET hidden = 1 WHERE post_id = ?",
+                    &format!(
+                        "UPDATE {} SET hidden = 1 WHERE {} = ?",
+                        board_table(kind),
+                        kind.id_field()
+                    ),
                     [request.post_id.as_str()],
                 )?;
             }
             BoardDeleteDecision::AlreadyHidden => {}
         }
         tx.commit()?;
-        Ok(json!({"post_id": request.post_id.as_str(), "deleted": true}))
+        Ok(json!({kind.id_field(): request.post_id.as_str(), "deleted": true}))
     }
 
     pub fn claim_persona(
@@ -351,7 +372,27 @@ impl Community<'_> {
         let tx = self.db.transaction()?;
         authorize_read(&tx, epoch, header)?;
         enrollment::get_epoch(&tx, epoch)?;
+        if matches!(kind, ReadKind::CommentCounts) {
+            let rows = read_objects(
+                &tx,
+                "SELECT json_object('tag', thread_tag, 'count', count(*)) FROM board_comments WHERE epoch = ? AND hidden = 0 GROUP BY thread_tag",
+                [epoch],
+            )?;
+            let counts = rows
+                .into_iter()
+                .map(|row| {
+                    (
+                        row["tag"].as_str().expect("stored thread tag").to_owned(),
+                        row["count"].clone(),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            tx.commit()?;
+            return Ok(Value::Object(counts));
+        }
         let rows = match kind {
+            ReadKind::Comments => read_comments(&tx, epoch, tag)?,
+            ReadKind::CommentCounts => unreachable!("counts returned above"),
             ReadKind::Board => read_objects(&tx, "SELECT json_object('post_id', post_id, 'epoch', epoch, 'iv_hex', iv_hex,
                 'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'persona_pk_hash', persona_pk_hash, 'edit_pubkey', edit_pubkey, 'revision', revision, 'updated_at', updated_at) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
             ReadKind::Responses => read_objects(&tx, "SELECT json_object('response_id', response_id, 'epoch', epoch, 'ephem_pub', ephem_pub,
@@ -371,16 +412,15 @@ impl Community<'_> {
     pub fn hide(&mut self, body: &Value) -> Result<Value> {
         protocol::fields(body, &["epoch", "object_type", "object_id"], &[])?;
         let epoch = protocol::epoch(&body["epoch"])?.get();
-        let (sql, kind) = match body["object_type"].as_str() {
-            Some("board_post") => (
-                "UPDATE board_posts SET hidden = 1 WHERE epoch = ? AND post_id = ?",
-                "board_post",
-            ),
-            Some("poll") => (
-                "UPDATE polls SET hidden = 1 WHERE epoch = ? AND poll_id = ?",
-                "poll",
-            ),
-            _ => return Err(Rejection::bad("Invalid object type").into()),
+        let kind = ModeratedObject::parse(&body["object_type"])?;
+        let sql = match kind {
+            ModeratedObject::BoardPost => {
+                "UPDATE board_posts SET hidden = 1 WHERE epoch = ? AND post_id = ?"
+            }
+            ModeratedObject::BoardComment => {
+                "UPDATE board_comments SET hidden = 1 WHERE epoch = ? AND comment_id = ?"
+            }
+            ModeratedObject::Poll => "UPDATE polls SET hidden = 1 WHERE epoch = ? AND poll_id = ?",
         };
         let id = hex_field(&body["object_id"], 16, "Invalid object ID")?;
         let tx = immediate(self.db)?;
@@ -388,7 +428,7 @@ impl Community<'_> {
             return Err(Rejection::new(404, "Object not found").into());
         }
         tx.commit()?;
-        Ok(json!({"epoch": epoch, "object_type": kind, "object_id": id, "hidden": true}))
+        Ok(json!({"epoch": epoch, "object_type": kind.label(), "object_id": id, "hidden": true}))
     }
 }
 
@@ -539,13 +579,30 @@ fn persona_active(db: &Connection, epoch: i64, hash: &str) -> Result<EpochPresen
     })
 }
 
-fn board_post(db: &Connection, post_id: &str) -> Result<Option<BoardPostState>> {
-    let row = db.query_row(
-        "SELECT epoch, hidden, edit_pubkey, revision, persona_pk_hash FROM board_posts WHERE post_id = ?",
-        [post_id],
-        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<String>>(2)?,
-            r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?)),
-    ).optional()?;
+fn board_item(
+    db: &Connection,
+    kind: BoardItemKind,
+    post_id: &str,
+) -> Result<Option<BoardPostState>> {
+    let row = db
+        .query_row(
+            &format!(
+                "SELECT epoch, hidden, edit_pubkey, revision, persona_pk_hash FROM {} WHERE {} = ?",
+                board_table(kind),
+                kind.id_field()
+            ),
+            [post_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
     let Some((epoch, hidden, key, revision, hash)) = row else {
         return Ok(None);
     };
@@ -568,4 +625,30 @@ fn board_post(db: &Connection, post_id: &str) -> Result<Option<BoardPostState>> 
         revision: BoardRevision::new(revision)?,
         persona,
     }))
+}
+
+const fn board_table(kind: BoardItemKind) -> &'static str {
+    match kind {
+        BoardItemKind::Post => "board_posts",
+        BoardItemKind::Comment => "board_comments",
+    }
+}
+
+fn read_comments(db: &Connection, epoch: i64, tag: Option<&str>) -> Result<Vec<Value>> {
+    const SELECT: &str = "SELECT json_object('comment_id', comment_id, 'thread_tag', thread_tag,
+        'epoch', epoch, 'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at,
+        'persona_pk_hash', persona_pk_hash, 'edit_pubkey', edit_pubkey, 'revision', revision,
+        'updated_at', updated_at) FROM board_comments WHERE epoch = ? AND hidden = 0";
+    if let Some(tag) = tag {
+        return read_objects(
+            db,
+            &format!("{SELECT} AND thread_tag = ? ORDER BY created_at, comment_id"),
+            params![epoch, tag],
+        );
+    }
+    read_objects(
+        db,
+        &format!("{SELECT} ORDER BY created_at, comment_id"),
+        [epoch],
+    )
 }

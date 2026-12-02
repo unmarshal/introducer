@@ -14,6 +14,7 @@ pub const TAG_BYTES: usize = 32;
 
 #[derive(Clone, Copy)]
 pub enum ObjectKind {
+    Comment,
     Board,
     Response,
     Mailbox,
@@ -23,6 +24,7 @@ pub enum ObjectKind {
 impl ObjectKind {
     pub const fn id_field(self) -> &'static str {
         match self {
+            Self::Comment => "comment_id",
             Self::Board => "post_id",
             Self::Response => "response_id",
             Self::Mailbox => "msg_id",
@@ -32,6 +34,7 @@ impl ObjectKind {
 
     const fn budget(self) -> RateLimitKind {
         match self {
+            Self::Comment => RateLimitKind::Comment,
             Self::Board => RateLimitKind::Request,
             Self::Response => RateLimitKind::Respond,
             Self::Mailbox => RateLimitKind::Post,
@@ -43,12 +46,13 @@ impl ObjectKind {
         match self {
             Self::Board => 4096,
             Self::Response => 1024,
-            Self::Mailbox | Self::Poll => 2048,
+            Self::Comment | Self::Mailbox | Self::Poll => 2048,
         }
     }
 
     const fn extra_fields(self) -> &'static [&'static str] {
         match self {
+            Self::Comment => &["thread_tag"],
             Self::Board => &[],
             Self::Response => &["ephem_pub"],
             Self::Mailbox => &["tag_hex", "ephem_pub"],
@@ -144,7 +148,9 @@ impl<'a> EncryptedWrite<'a> {
         ];
         required.extend_from_slice(kind.extra_fields());
         let optional: &[&str] = match kind {
-            ObjectKind::Board => &["persona_pk", "persona_sig", "edit_pubkey"],
+            ObjectKind::Board | ObjectKind::Comment => {
+                &["persona_pk", "persona_sig", "edit_pubkey"]
+            }
             ObjectKind::Response | ObjectKind::Mailbox | ObjectKind::Poll => &[],
         };
         protocol::fields(body, &required, optional)?;
@@ -152,7 +158,7 @@ impl<'a> EncryptedWrite<'a> {
         let epoch = write_epoch(body)?;
         let envelope_kind = match kind {
             ObjectKind::Response | ObjectKind::Mailbox => EnvelopeKind::Ephemeral,
-            ObjectKind::Board | ObjectKind::Poll => EnvelopeKind::Symmetric,
+            ObjectKind::Board | ObjectKind::Comment | ObjectKind::Poll => EnvelopeKind::Symmetric,
         };
         let envelope = protocol::validate_envelope(body, kind.padded_size(), envelope_kind)?;
         let options = if matches!(kind, ObjectKind::Poll) {
@@ -164,7 +170,13 @@ impl<'a> EncryptedWrite<'a> {
         } else {
             None
         };
-        let tag = if matches!(kind, ObjectKind::Mailbox) {
+        let tag = if matches!(kind, ObjectKind::Comment) {
+            Some(hex_field(
+                &body["thread_tag"],
+                TAG_BYTES,
+                "Invalid thread tag",
+            )?)
+        } else if matches!(kind, ObjectKind::Mailbox) {
             Some(hex_field(
                 &body["tag_hex"],
                 TAG_BYTES,
@@ -173,7 +185,28 @@ impl<'a> EncryptedWrite<'a> {
         } else {
             None
         };
-        let payload_digest = if let Some(tag) = tag {
+        let ciphertext_digest =
+            digest(&hex::decode(&envelope.ciphertext_hex).expect("validated ciphertext hex"));
+        let payload_digest = if matches!(kind, ObjectKind::Comment) {
+            let value = match body.get("edit_pubkey") {
+                Some(key) => json!([
+                    "intro-comment-v2",
+                    id,
+                    tag,
+                    envelope.iv_hex,
+                    envelope.ciphertext_hex,
+                    key
+                ]),
+                None => json!([
+                    "intro-comment-v1",
+                    id,
+                    tag,
+                    envelope.iv_hex,
+                    envelope.ciphertext_hex
+                ]),
+            };
+            hash_value(&value)
+        } else if let Some(tag) = tag {
             // Bind the addressing metadata and ciphertext together in the proof message.
             hash_value(&json!([
                 "intro-mailbox-v1",
@@ -194,29 +227,41 @@ impl<'a> EncryptedWrite<'a> {
                     .map_err(|_| Rejection::bad("Invalid edit public key"))
             })
             .transpose()?;
-        let persona = if matches!(kind, ObjectKind::Board) {
+        let persona = if matches!(kind, ObjectKind::Comment) {
+            protocol::persona::verify_comment_persona(
+                body,
+                deployment,
+                epoch,
+                id,
+                &ciphertext_digest,
+            )?
+        } else if matches!(kind, ObjectKind::Board) {
             protocol::persona::verify_board_persona(body, deployment, epoch, id, &payload_digest)?
         } else {
             None
         };
-        let payload_digest = match (&persona, &edit_pubkey) {
-            (Some(hash), Some(key)) => hash_value(&json!([
-                "proxeny-board-post-v2",
-                id,
-                hash.as_str(),
-                key.as_str(),
-                payload_digest
-            ])),
-            (None, Some(key)) => hash_value(&json!([
-                "proxeny-board-anon-v2",
-                id,
-                key.as_str(),
-                payload_digest
-            ])),
-            (Some(hash), None) => {
-                protocol::persona::board_persona_payload_digest(id, hash, &payload_digest)
+        let payload_digest = if matches!(kind, ObjectKind::Comment) {
+            payload_digest
+        } else {
+            match (&persona, &edit_pubkey) {
+                (Some(hash), Some(key)) => hash_value(&json!([
+                    "proxeny-board-post-v2",
+                    id,
+                    hash.as_str(),
+                    key.as_str(),
+                    payload_digest
+                ])),
+                (None, Some(key)) => hash_value(&json!([
+                    "proxeny-board-anon-v2",
+                    id,
+                    key.as_str(),
+                    payload_digest
+                ])),
+                (Some(hash), None) => {
+                    protocol::persona::board_persona_payload_digest(id, hash, &payload_digest)
+                }
+                (None, None) => payload_digest,
             }
-            (None, None) => payload_digest,
         };
         let proof = ProofWrite::rate_limited(
             body,
@@ -465,8 +510,67 @@ impl BoardRevision {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardItemKind {
+    Post,
+    Comment,
+}
+
+impl BoardItemKind {
+    pub const fn id_field(self) -> &'static str {
+        match self {
+            Self::Post => "post_id",
+            Self::Comment => "comment_id",
+        }
+    }
+    pub const fn edit_domain(self) -> &'static str {
+        match self {
+            Self::Post => "proxeny-board-edit-v1",
+            Self::Comment => "proxeny-comment-edit-v1",
+        }
+    }
+    pub const fn delete_domain(self) -> &'static str {
+        match self {
+            Self::Post => "proxeny-board-delete-v1",
+            Self::Comment => "proxeny-comment-delete-v1",
+        }
+    }
+    pub const fn padded_size(self) -> usize {
+        match self {
+            Self::Post => 4096,
+            Self::Comment => 2048,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ModeratedObject {
+    BoardPost,
+    BoardComment,
+    Poll,
+}
+
+impl ModeratedObject {
+    pub fn parse(raw: &Value) -> Result<Self, Rejection> {
+        match raw.as_str() {
+            Some("board_post") => Ok(Self::BoardPost),
+            Some("board_comment") => Ok(Self::BoardComment),
+            Some("poll") => Ok(Self::Poll),
+            _ => Err(Rejection::bad("Invalid object type")),
+        }
+    }
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BoardPost => "board_post",
+            Self::BoardComment => "board_comment",
+            Self::Poll => "poll",
+        }
+    }
+}
+
 pub struct BoardEditRequest<'a> {
     pub epoch: EpochNumber,
+    kind: BoardItemKind,
     pub post_id: BoardPostId<'a>,
     revision: BoardRevision,
     pub envelope: Envelope,
@@ -475,11 +579,15 @@ pub struct BoardEditRequest<'a> {
 
 impl<'a> BoardEditRequest<'a> {
     pub fn parse(body: &'a Value) -> Result<Self, Rejection> {
+        Self::parse_kind(BoardItemKind::Post, body)
+    }
+
+    pub fn parse_kind(kind: BoardItemKind, body: &'a Value) -> Result<Self, Rejection> {
         protocol::fields(
             body,
             &[
                 "epoch",
-                "post_id",
+                kind.id_field(),
                 "revision",
                 "iv_hex",
                 "ciphertext_hex",
@@ -488,15 +596,20 @@ impl<'a> BoardEditRequest<'a> {
             &[],
         )?;
         let epoch = write_epoch(body)?;
-        let post_id = BoardPostId::parse(&body["post_id"])?;
+        let post_id = BoardPostId::parse(&body[kind.id_field()])?;
         let revision = protocol::integer(&body["revision"])
             .filter(|n| (1..=MAX_POST_REVISIONS).contains(n))
             .ok_or(Rejection::bad("Invalid post revision"))?;
         Ok(Self {
+            kind,
             epoch,
             post_id,
             revision: BoardRevision::new(revision)?,
-            envelope: protocol::validate_envelope(body, 4096, EnvelopeKind::Symmetric)?,
+            envelope: protocol::validate_envelope(
+                body,
+                kind.padded_size(),
+                EnvelopeKind::Symmetric,
+            )?,
             signature: hex_field(&body["edit_sig"], 64, "Invalid edit signature")?,
         })
     }
@@ -509,7 +622,7 @@ impl<'a> BoardEditRequest<'a> {
         let ciphertext_digest =
             digest(&hex::decode(&self.envelope.ciphertext_hex).expect("validated envelope"));
         json!([
-            "proxeny-board-edit-v1",
+            self.kind.edit_domain(),
             deployment,
             self.epoch.get().to_string(),
             self.post_id.as_str(),
@@ -521,23 +634,29 @@ impl<'a> BoardEditRequest<'a> {
 
 pub struct BoardDeleteRequest<'a> {
     pub epoch: EpochNumber,
+    kind: BoardItemKind,
     pub post_id: BoardPostId<'a>,
     signature: &'a str,
 }
 
 impl<'a> BoardDeleteRequest<'a> {
     pub fn parse(body: &'a Value) -> Result<Self, Rejection> {
-        protocol::fields(body, &["epoch", "post_id", "edit_sig"], &[])?;
+        Self::parse_kind(BoardItemKind::Post, body)
+    }
+
+    pub fn parse_kind(kind: BoardItemKind, body: &'a Value) -> Result<Self, Rejection> {
+        protocol::fields(body, &["epoch", kind.id_field(), "edit_sig"], &[])?;
         Ok(Self {
+            kind,
             epoch: write_epoch(body)?,
-            post_id: BoardPostId::parse(&body["post_id"])?,
+            post_id: BoardPostId::parse(&body[kind.id_field()])?,
             signature: hex_field(&body["edit_sig"], 64, "Invalid delete signature")?,
         })
     }
 
     pub fn signature_value(&self, deployment: &str) -> Value {
         json!([
-            "proxeny-board-delete-v1",
+            self.kind.delete_domain(),
             deployment,
             self.epoch.get().to_string(),
             self.post_id.as_str()
@@ -928,5 +1047,181 @@ mod board_tests {
             ])
         ));
         assert!(parse(&body).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use super::*;
+    use crate::{
+        crypto::{public_key, sign_value},
+        protocol::persona::{EpochPresence, PersonaStatus},
+    };
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn comment_creation_binds_thread_envelope_and_key_and_uses_daily_slots() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        for edit_key in [None, Some(public_key(&key))] {
+            let mut body = json!({"epoch": 1, "comment_id": "ab".repeat(16), "thread_tag": "cd".repeat(32),
+                "iv_hex": "ef".repeat(12), "ciphertext_hex": "12".repeat(2064),
+                "period": "2026-01-01", "slot": 29, "proof": {}});
+            if let Some(key) = &edit_key {
+                body["edit_pubkey"] = json!(key);
+            }
+            let expected = match &edit_key {
+                Some(key) => json!([
+                    "intro-comment-v2",
+                    body["comment_id"],
+                    body["thread_tag"],
+                    body["iv_hex"],
+                    body["ciphertext_hex"],
+                    key
+                ]),
+                None => json!([
+                    "intro-comment-v1",
+                    body["comment_id"],
+                    body["thread_tag"],
+                    body["iv_hex"],
+                    body["ciphertext_hex"]
+                ]),
+            };
+            let parsed =
+                EncryptedWrite::parse(ObjectKind::Comment, &body, "test", "2026-01-01").unwrap();
+            assert_eq!(
+                parsed.proof.message,
+                protocol::signal(&json!([
+                    "intro-msg-v2",
+                    "test",
+                    "1",
+                    "comment",
+                    hash_value(&expected)
+                ]))
+            );
+            let scope = parsed.proof.scope.clone();
+            assert_eq!(
+                scope,
+                protocol::signal(&json!([
+                    "intro-scope-v2",
+                    "test",
+                    "1",
+                    "comment",
+                    "2026-01-01",
+                    "29"
+                ]))
+            );
+            body["persona_pk"] = json!(public_key(&key));
+            let mut signature = json!([
+                if edit_key.is_some() {
+                    "proxeny-persona-comment-v2"
+                } else {
+                    "proxeny-persona-comment-v1"
+                },
+                "test",
+                "1",
+                body["comment_id"],
+                body["thread_tag"],
+                digest(&[0x12; 2064])
+            ]);
+            if let Some(key) = &edit_key {
+                signature.as_array_mut().unwrap().push(json!(key));
+            }
+            body["persona_sig"] = json!(sign_value(&key, &signature));
+            assert!(
+                EncryptedWrite::parse(ObjectKind::Comment, &body, "test", "2026-01-01")
+                    .unwrap()
+                    .persona_pk_hash
+                    .is_some()
+            );
+            for (field, value) in [
+                ("slot", json!(30)),
+                ("slot", json!(-1)),
+                ("thread_tag", json!("ee".repeat(32))),
+                ("thread_tag", json!("bad")),
+                ("iv_hex", json!("bad")),
+                ("ciphertext_hex", json!("12".repeat(4112))),
+                ("period", json!("2026-01-02")),
+                ("persona_sig", json!("00".repeat(64))),
+            ] {
+                let mut invalid = body.clone();
+                invalid[field] = value;
+                assert!(
+                    EncryptedWrite::parse(ObjectKind::Comment, &invalid, "test", "2026-01-01")
+                        .is_err(),
+                    "{field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn comment_edits_and_deletes_obey_shared_state_machine_and_distinct_domains() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let id = "ab".repeat(16);
+        let edit_value = json!([
+            "proxeny-comment-edit-v1",
+            "test",
+            "1",
+            id,
+            "1",
+            digest(&[0xef; 2064])
+        ]);
+        let body = json!({"epoch": 1, "comment_id": id, "revision": 1, "iv_hex": "cd".repeat(12),
+            "ciphertext_hex": "ef".repeat(2064), "edit_sig": sign_value(&key, &edit_value)});
+        let request = BoardEditRequest::parse_kind(BoardItemKind::Comment, &body).unwrap();
+        assert_eq!(request.signature_value("test"), edit_value);
+        assert!(BoardEditRequest::parse(&body).is_err());
+        let delete_value = json!(["proxeny-comment-delete-v1", "test", "1", id]);
+        let deletion =
+            json!({"epoch": 1, "comment_id": id, "edit_sig": sign_value(&key, &delete_value)});
+        let deletion = BoardDeleteRequest::parse_kind(BoardItemKind::Comment, &deletion).unwrap();
+        assert_eq!(deletion.signature_value("test"), delete_value);
+        for visibility in [PostVisibility::Visible, PostVisibility::Hidden] {
+            for epoch in [1, 2] {
+                for status in [
+                    None,
+                    Some(PersonaStatus::Active),
+                    Some(PersonaStatus::Muted),
+                    Some(PersonaStatus::Burned),
+                ] {
+                    for revision in [0, 1, MAX_POST_REVISIONS] {
+                        let post = BoardPostState {
+                            epoch: EpochNumber::new(1).unwrap(),
+                            visibility,
+                            edit_pubkey: Some(public_key(&key).parse().unwrap()),
+                            revision: BoardRevision::new(revision).unwrap(),
+                            persona: status.map(|status| BoardPersonaState {
+                                status: Some(status),
+                                presence: EpochPresence::ActiveInEpoch,
+                            }),
+                        };
+                        let editable = visibility == PostVisibility::Visible
+                            && epoch == 1
+                            && revision == 0
+                            && matches!(status, None | Some(PersonaStatus::Active));
+                        assert_eq!(
+                            decide_board_edit(BoardEditInput {
+                                deployment: "test",
+                                active_epoch: Some(epoch),
+                                post: Some(&post),
+                                request: &request
+                            })
+                            .is_ok(),
+                            editable
+                        );
+                        assert_eq!(
+                            decide_board_delete(BoardDeleteInput {
+                                deployment: "test",
+                                active_epoch: Some(epoch),
+                                post: Some(&post),
+                                request: &deletion
+                            })
+                            .is_ok(),
+                            epoch == 1
+                        );
+                    }
+                }
+            }
+        }
     }
 }

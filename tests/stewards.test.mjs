@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { claimRequest, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
 import { api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
-import { communityClient, deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
+import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
   personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
 } from '../sdk/persona.mjs';
+import { buildCommentTree } from '../pwa/community-ui.mjs';
 import * as boardFormats from '../sdk/community-format.mjs';
 import { parseMutePersonaRequest } from '../stewards/core.mjs';
 import { loadAdminKey } from '../stewards/admin-key.mjs';
@@ -108,6 +110,75 @@ import { startStewards } from '../stewards/server.mjs';
   assert.notEqual(sdk.boardAnonV2PayloadDigest('i', 'k', 'c'), sdk.boardAnonV2PayloadDigest('i', 'other', 'c'));
 }
 
+// Comments bind encryption, ancestry and deterministic ownership to the thread.
+{
+  const sdk = await import('../sdk/index.mjs');
+  const postId = '11'.repeat(16);
+  const commentId = '22'.repeat(16);
+  const boardKey = 'ab'.repeat(32);
+  const entropy = new Uint8Array(16).fill(7);
+  for (const name of ['deriveThreadTag', 'commentEditKeyPair', 'commentPayload', 'parseCommentPayload']) {
+    assert.equal(sdk[name], boardFormats[name]);
+  }
+  assert.deepEqual(sdk.RATE_LIMITS.comment, { scope: 'comment', slots: 30 });
+  const tag = sdk.deriveThreadTag(boardKey, 'sample', 1, postId);
+  assert.equal(tag, createHmac('sha256', Buffer.from(boardKey, 'hex'))
+    .update(JSON.stringify(['proxeny-thread-tag-v1', 'sample', '1', postId])).digest('hex'));
+  for (const args of [['cd'.repeat(32), 'sample', 1, postId], [boardKey, 'other', 1, postId],
+    [boardKey, 'sample', 2, postId], [boardKey, 'sample', 1, commentId]]) {
+    assert.notEqual(tag, sdk.deriveThreadTag(...args));
+  }
+  const edit = sdk.commentEditKeyPair(entropy, 'sample', 1, commentId);
+  assert.deepEqual(edit, sdk.commentEditKeyPair(entropy, 'sample', 1, commentId));
+  assert.notEqual(edit.publicKey, sdk.commentEditKeyPair(entropy, 'sample', 2, commentId).publicKey);
+  assert.notEqual(edit.publicKey, sdk.commentEditKeyPair(entropy, 'other', 1, commentId).publicKey);
+  const payload = sdk.commentPayload(postId, '  A nested reply  ', { parentId: '33'.repeat(16) });
+  assert.equal(payload.body, 'A nested reply');
+  assert.deepEqual(sdk.parseCommentPayload(payload, postId), payload);
+  assert.throws(() => sdk.parseCommentPayload(payload, commentId), /another post/u);
+  for (const body of ['', '  ', null, 12]) assert.throws(() => sdk.commentPayload(postId, body));
+  for (const parentId of ['bad', null, 'AA'.repeat(16)]) assert.throws(() => sdk.commentPayload(postId, 'reply', { parentId }));
+  // Even valid GCM for a requested tag cannot splice an encrypted different post_id into its thread.
+  let rows = [];
+  const fetcher = async () => new Response(JSON.stringify(rows), { status: 200 });
+  const client = communityClient({ coordinatorUrl: 'https://coord.example' }, { D: 'sample', active_epoch: 1 }, entropy, boardKey, fetcher);
+  const envelope = value => encryptPadded(sdk.unhex(boardKey, 32), value, sdk.paddedSizes.comment,
+    ['board-comment-v1', 'sample', '1', commentId, tag]);
+  const row = { comment_id: commentId, thread_tag: tag, edit_pubkey: edit.publicKey, revision: 0 };
+  rows = [{ ...row, ...await envelope(payload) }];
+  assert.equal((await client.comments({ post_id: postId }))[0].own, true);
+  rows = [{ ...row, ...await envelope({ ...payload, post_id: commentId }) }];
+  assert.deepEqual(await client.comments({ post_id: postId }), []);
+  rows = [{ ...row, ...await envelope(payload), thread_tag: 'ff'.repeat(32) }];
+  assert.deepEqual(await client.comments({ post_id: postId }), []);
+  edit.seed.fill(0);
+
+  const comments = [
+    { comment_id: 'child', parent_id: 'missing', body: 'child' },
+    { comment_id: 'grandchild', parent_id: 'child', body: 'grandchild' },
+    { comment_id: 'root', body: 'root' },
+  ];
+  const original = structuredClone(comments);
+  const tree = buildCommentTree(comments);
+  assert.deepEqual(comments, original);
+  const stub = tree.find(item => item.comment_id === 'missing');
+  assert.equal(stub.comment, null);
+  assert.equal(stub.children[0].children[0].comment_id, 'grandchild');
+  for (const cyclic of [[{ comment_id: 'a', parent_id: 'a' }],
+    [{ comment_id: 'a', parent_id: 'b' }, { comment_id: 'b', parent_id: 'a' }]]) {
+    const roots = buildCommentTree(cyclic);
+    const pending = [...roots];
+    const seen = new Set();
+    while (pending.length) {
+      const item = pending.pop();
+      assert(!seen.has(item.comment_id));
+      seen.add(item.comment_id);
+      pending.push(...item.children);
+    }
+    assert.equal(seen.size, cyclic.length);
+  }
+}
+
 // Read token vectors are shared with the Rust verifier; the second hash uses raw bytes.
 {
   const token = 'dced6132556620c5b4a851204aa7a72b160f3449a571a605ef1b0c691d9db730';
@@ -143,8 +214,10 @@ import { startStewards } from '../stewards/server.mjs';
   await client.mailbox();
   await client.mailbox('12'.repeat(32));
   await client.polls();
+  await client.comments({ post_id: '56'.repeat(16) });
+  await client.commentCounts();
   await client.status({ hid: '34'.repeat(32) });
-  assert.equal(seen.length, 6);
+  assert.equal(seen.length, 8);
   for (const { options } of seen) assert.equal(options.headers['X-Proxeny-Read-Token'], token);
   assert(seen[3].url.endsWith('/mailbox?tag=' + '12'.repeat(32)));
   assert.throws(() => client.mailbox('bad'));
@@ -244,6 +317,7 @@ import { startStewards } from '../stewards/server.mjs';
   const { parseHideRequest, summarizeEpochSeal } = await import('../stewards/core.mjs');
   const request = { epoch: 1, object_type: 'board', object_id: '01'.repeat(16) };
   assert.equal(parseHideRequest(request).object_type, 'board_post');
+  assert.equal(parseHideRequest({ ...request, object_type: 'board_comment' }).object_type, 'board_comment');
   assert.equal(parseHideRequest({ ...request, object_type: 'poll' }).object_type, 'poll');
   assert.equal(parseHideRequest({ ...request, object_type: 'board_post' }).object_type, 'board_post');
   for (const patch of [{ epoch: 0 }, { object_type: 'response' }, { object_id: 'bad' }, { extra: 1 }]) {

@@ -12,6 +12,8 @@ export function parseHideRequest(raw) {
     case 'board':
     case 'board_post':
       return { epoch, object_type: 'board_post', object_id };
+    case 'board_comment':
+      return { epoch, object_type: 'board_comment', object_id };
     case 'poll':
       return { epoch, object_type: 'poll', object_id };
     default:

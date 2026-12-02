@@ -9,7 +9,11 @@ import {
 } from './persona.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
+  deriveThreadTag, commentEditKeyPair, commentPayload, parseCommentPayload, commentPayloadDigest,
+  commentPersonaSigValue, commentEditSigValue, commentDeleteSigValue,
   boardEditSigValue, boardDeleteSigValue, boardPersonaV2SigValue, boardPersonaV2PayloadDigest, boardAnonV2PayloadDigest } from './community-format.mjs';
+
+export { deriveThreadTag, commentEditKeyPair, commentPayload, parseCommentPayload } from './community-format.mjs';
 
 export function deriveReadToken(deploymentId, epoch, boardKey) {
   requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
@@ -466,6 +470,99 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     }
   }
 
+  // --- Threaded board comments ---
+
+  const threadTag = postId => deriveThreadTag(boardKey, D, epoch, postId);
+  const commentCounts = () => readCoordinator(epochPrefix + 'comment-counts');
+  const commentAad = (id, tag) => domainTag('board-comment-v1', id, tag);
+
+  async function comments(post, knownPersonas) {
+    const tag = threadTag(post.post_id);
+    const [rows, personaList] = await Promise.all([
+      readCoordinator(epochPrefix + 'comments?tag=' + tag),
+      knownPersonas === undefined ? personas() : Promise.resolve(knownPersonas),
+    ]);
+    const authors = new Map(personaList.map(persona => [persona.persona_pk_hash, persona]));
+    return withBoardKey(async key => {
+      const result = [];
+      for (const row of rows) {
+        try {
+          requireValue(row.thread_tag === tag, 'Comment belongs to another thread');
+          const payload = parseCommentPayload(await decryptPadded(key, row, paddedSizes.comment,
+            commentAad(row.comment_id, tag)), post.post_id);
+          let author = null;
+          if (row.persona_pk_hash != null) {
+            requireValue(validPublicKey(payload.author?.persona_pk), 'Invalid comment author');
+            requireValue(digest(unhex(payload.author.persona_pk, 32)) === row.persona_pk_hash, 'Invalid comment attribution');
+            const persona = authors.get(row.persona_pk_hash);
+            requireValue(persona, 'Unknown comment author');
+            author = { ...payload.author, handle: persona.handle, status: persona.status,
+              persona_pk_hash: persona.persona_pk_hash, own: persona.own };
+          } else {
+            requireValue(payload.author === undefined, 'Unbound comment author');
+          }
+          const editKey = commentEditKeyPair(entropy, D, epoch, row.comment_id);
+          const own = row.edit_pubkey === editKey.publicKey;
+          editKey.seed.fill(0);
+          const revision = row.revision ?? 0;
+          const personaBlocked = author !== null && author.status !== 'active';
+          result.push({ ...payload, comment_id: row.comment_id, thread_tag: tag, author, own,
+            revision, created_at: row.created_at, updated_at: row.updated_at ?? null,
+            editable: own && revision < MAX_POST_REVISIONS && !personaBlocked, deletable: own });
+        } catch {
+          // Authentication, attribution and post binding must all succeed before rendering.
+        }
+      }
+      return result;
+    });
+  }
+
+  async function postComment(post, { body, parentId, attribution }) {
+    const persona = await resolveAttribution(attribution);
+    const payload = commentPayload(post.post_id, body, { parentId, author: persona });
+    const comment_id = hex(randomBytes(16));
+    const thread_tag = threadTag(post.post_id);
+    const editKey = commentEditKeyPair(entropy, D, epoch, comment_id);
+    const edit_pubkey = editKey.publicKey;
+    editKey.seed.fill(0);
+    const box = await withBoardKey(key => encryptPadded(key, payload, paddedSizes.comment,
+      commentAad(comment_id, thread_tag)));
+    const request = { comment_id, thread_tag, ...box, edit_pubkey };
+    if (persona) {
+      const key = ownPersonaKey(persona);
+      try {
+        request.persona_pk = key.persona_pk;
+        request.persona_sig = signValue(key.seed, commentPersonaSigValue(D, epoch, comment_id,
+          thread_tag, ciphertextDigest(box, paddedSizes.comment), edit_pubkey));
+      } finally { key.seed.fill(0); }
+    }
+    return submitRateLimited('/board/comments', request, 'comment',
+      commentPayloadDigest(comment_id, thread_tag, box, edit_pubkey));
+  }
+
+  async function editComment(post, comment, { body }) {
+    requireValue(comment.post_id === post.post_id, 'Comment belongs to another post');
+    const payload = commentPayload(comment.post_id, body, { parentId: comment.parent_id, author: comment.author });
+    const key = commentEditKeyPair(entropy, D, epoch, comment.comment_id);
+    try {
+      const tag = threadTag(post.post_id);
+      const box = await withBoardKey(secret => encryptPadded(secret, payload, paddedSizes.comment,
+        commentAad(comment.comment_id, tag)));
+      const revision = comment.revision + 1;
+      const edit_sig = signValue(key.seed, commentEditSigValue(D, epoch, comment.comment_id,
+        revision, ciphertextDigest(box, paddedSizes.comment)));
+      return await callCoordinator('/board/comments/edit', { epoch, comment_id: comment.comment_id, revision, ...box, edit_sig });
+    } finally { key.seed.fill(0); }
+  }
+
+  async function deleteComment(comment) {
+    const key = commentEditKeyPair(entropy, D, epoch, comment.comment_id);
+    try {
+      const edit_sig = signValue(key.seed, commentDeleteSigValue(D, epoch, comment.comment_id));
+      return await callCoordinator('/board/comments/delete', { epoch, comment_id: comment.comment_id, edit_sig });
+    } finally { key.seed.fill(0); }
+  }
+
   // --- Responses ---
 
   async function respond(post, responseText) {
@@ -637,6 +734,12 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     claimPersona,
     activatePersona,
     burnPersona,
+    threadTag,
+    commentCounts,
+    comments,
+    postComment,
+    editComment,
+    deleteComment,
     postBoard,
     editBoard,
     deleteBoard,

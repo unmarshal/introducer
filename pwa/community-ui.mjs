@@ -9,8 +9,48 @@ function authorLabel(author) {
   return '@' + author.handle;
 }
 
+// Missing parents remain structural nodes. Break hostile cycles deterministically
+// at the first edge that would close one, retaining every visible comment once.
+export function buildCommentTree(comments) {
+  const nodes = new Map();
+  for (const comment of comments) {
+    if (!nodes.has(comment.comment_id)) nodes.set(comment.comment_id,
+      { comment_id: comment.comment_id, comment, children: [] });
+  }
+  for (const comment of comments) {
+    if (comment.parent_id && !nodes.has(comment.parent_id)) nodes.set(comment.parent_id,
+      { comment_id: comment.parent_id, comment: null, children: [] });
+  }
+  const parents = new Map();
+  const roots = [];
+  for (const item of nodes.values()) {
+    const parentId = item.comment?.parent_id;
+    let ancestor = parentId;
+    while (ancestor !== undefined && ancestor !== item.comment_id) ancestor = parents.get(ancestor);
+    if (parentId && ancestor !== item.comment_id) {
+      parents.set(item.comment_id, parentId);
+      nodes.get(parentId).children.push(item);
+    } else roots.push(item);
+  }
+  return roots;
+}
+
 const sections = ['membership', 'board', 'introductions', 'polls'];
 const enable = (id, value) => { byId(id).querySelector('button[type=submit]').disabled = !value; };
+function isTypingTarget(target) {
+  if (!(target instanceof Element)) return false;
+  return Boolean(target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
+}
+export function nextOutlineIndex(length, current, move) {
+  if (length <= 0) return -1;
+  switch (move) {
+    case 'first': return 0;
+    case 'last': return length - 1;
+    case 'down': return current < 0 ? 0 : Math.min(length - 1, current + 1);
+    case 'up': return current < 0 ? 0 : Math.max(0, current - 1);
+    default: return current;
+  }
+}
 function button(label, handler, className = 'secondary compact') {
   const control = node('button', label, className);
   control.type = 'button';
@@ -35,6 +75,14 @@ export function communityUi(config, changeBusy) {
   let responded = [];
   let storageNotice = '';
   let posts = [];
+  let commentCounts = {};
+  const expandedPosts = new Set();
+  const expandedComments = new Set();
+  const threads = new Map();
+  let cursorKey;
+  let pendingCursorAction;
+  let pendingG = false;
+  let pendingGTimer;
   let persona;
   let takenHandles = new Set();
   let rerollAttempt = 0;
@@ -152,82 +200,233 @@ export function communityUi(config, changeBusy) {
     select('introductions', true);
   }
 
+  function composer(host, form) {
+    const submit = form.querySelector('button[type=submit]');
+    const cancel = button('Cancel', () => host.replaceChildren());
+    if (submit) {
+      const actions = node('div', undefined, 'actions');
+      submit.replaceWith(actions);
+      actions.append(submit, cancel);
+    } else {
+      form.append(cancel);
+    }
+    host.replaceChildren(form);
+    form.querySelector('textarea, input')?.focus();
+  }
+
+  function replyForm(post, parent, host) {
+    const active = client;
+    const form = node('form', undefined, 'stack reply-form');
+    const attribution = node('label', 'Attribution');
+    const select = byId('post-attribution').cloneNode(true);
+    select.removeAttribute('id');
+    select.name = 'attribution';
+    attribution.append(select);
+    const submit = node('button', 'Post reply');
+    submit.type = 'submit';
+    form.append(attribution, formText('Reply', 'body', 3), submit);
+    onSubmit(form, async ({ body, attribution }) => {
+      await active.postComment(post, { body, parentId: parent?.comment_id, attribution });
+      await loadBoard();
+    }, 'Posting reply…', 'Reply posted.');
+    composer(host, form);
+  }
+
+  function deleteConfirmation(host, action, label) {
+    const form = node('div', undefined, 'actions inline-confirmation');
+    form.append(node('span', 'Delete this ' + label + '?'),
+      button('Confirm delete', () => void run(action, 'Deleting…', 'Deleted.'), 'danger compact'),
+      button('Cancel', () => host.replaceChildren()));
+    host.replaceChildren(form);
+  }
+
+  function editPostForm(post, host) {
+    const active = client;
+    const form = node('form', undefined, 'stack edit-post-form');
+    const categoryLabel = node('label', 'Category');
+    const category = node('select');
+    category.name = 'category';
+    for (const name of config.categories) {
+      const option = node('option', name);
+      option.value = name;
+      category.append(option);
+    }
+    category.value = post.category;
+    categoryLabel.append(category);
+    const titleLabel = node('label', 'Title');
+    const title = node('input');
+    Object.assign(title, { name: 'title', value: post.title, maxLength: 160, required: true });
+    titleLabel.append(title);
+    const body = formText('Post', 'body', 4);
+    body.querySelector('textarea').value = post.body;
+    const save = node('button', 'Save changes');
+    save.type = 'submit';
+    form.append(categoryLabel, titleLabel, body, save);
+    onSubmit(form, async data => {
+      await active.editBoard(post, data);
+      await loadBoard();
+    }, 'Saving changes…', 'Post updated.');
+    composer(host, form);
+  }
+
+  function editCommentForm(post, comment, host) {
+    const active = client;
+    const form = node('form', undefined, 'stack edit-comment-form');
+    const body = formText('Reply', 'body', 3);
+    body.querySelector('textarea').value = comment.body;
+    const save = node('button', 'Save changes');
+    save.type = 'submit';
+    form.append(body, save);
+    onSubmit(form, async data => {
+      await active.editComment(post, comment, data);
+      await loadBoard();
+    }, 'Saving reply…', 'Reply updated.');
+    composer(host, form);
+  }
+
+  function privateResponseForm(post, host) {
+    if (host.querySelector('.private-response-form')) {
+      host.replaceChildren();
+      return;
+    }
+    const active = client;
+    const form = node('form', undefined, 'stack private-response-form');
+    const submit = node('button', 'Send encrypted response');
+    submit.type = 'submit';
+    form.append(formText('Response', 'text'), submit);
+    onSubmit(form, async ({ text }) => {
+      await active.respond(post, text.trim());
+      if (client !== active) return;
+      if (!post.own) {
+        responded = parseRespondedPosts([...responded, post.post_id]);
+        try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
+        catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
+      }
+      await loadBoard();
+    }, 'Generating response proof…', 'Response sent. You can now open an introduction to exchange contact details.');
+    composer(host, form);
+  }
+
+  function renderThread(post) {
+    const active = client;
+    const rail = node('div', undefined, 'thread-rail');
+    const comments = threads.get(post.post_id);
+    if (!comments) {
+      rail.append(node('p', 'Replies have not loaded.', 'hint'), button('Load replies', () => void run(async () => {
+        const rows = await active.comments(post);
+        if (client !== active) return;
+        threads.set(post.post_id, rows);
+        renderBoard();
+      })));
+      return rail;
+    }
+    // Flatten only for presentation so arbitrary ancestry never nests the DOM deeply.
+    const pending = buildCommentTree(comments).map(item => ({ item, depth: 0 })).reverse();
+    while (pending.length) {
+      const { item, depth } = pending.pop();
+      for (const child of [...item.children].reverse()) pending.push({ item: child, depth: depth + 1 });
+      const row = node('div', undefined, 'comment-item');
+      row.dataset.commentId = item.comment_id;
+      row.style.setProperty('--depth', Math.min(depth, 2));
+      row.style.setProperty('--mobile-depth', Math.min(depth, 1));
+      if (!item.comment) {
+        row.append(node('span', '[deleted]', 'muted deleted-comment'));
+        rail.append(row);
+        continue;
+      }
+      const comment = item.comment;
+      const expanded = expandedComments.has(comment.comment_id);
+      const itemKey = 'comment:' + comment.comment_id;
+      row.classList.toggle('is-expanded', expanded);
+      row.classList.toggle('is-cursor', cursorKey === itemKey);
+      const toggle = button('', () => {
+        cursorKey = itemKey;
+        if (expandedComments.has(comment.comment_id)) expandedComments.delete(comment.comment_id);
+        else expandedComments.add(comment.comment_id);
+        renderBoard();
+      }, 'comment-toggle outline-toggle');
+      toggle.dataset.cursorKey = itemKey;
+      toggle.setAttribute('aria-expanded', String(expanded));
+      if (expanded) {
+        const heading = authorLabel(comment.author) + (comment.revision > 0 ? ' · Edited' : '');
+        toggle.append(node('span', heading, 'comment-author'));
+      } else {
+        toggle.append(node('span', authorLabel(comment.author), 'comment-author'),
+          node('span', comment.body.replace(/\s+/gu, ' '), 'comment-preview'));
+      }
+      if (item.children.length > 0) toggle.append(node('span', '(' + item.children.length + ')', 'muted reply-count'));
+      row.append(toggle);
+      if (expanded) {
+        row.append(node('p', comment.body, 'outline-body'));
+        const footer = node('div', undefined, 'outline-footer');
+        const host = node('div', undefined, 'inline-composer');
+        footer.append(button('Reply', () => replyForm(post, comment, host)));
+        if (comment.editable) footer.append(button('Edit', () => editCommentForm(post, comment, host)));
+        if (comment.deletable) footer.append(button('Delete', () => deleteConfirmation(host, async () => {
+          await active.deleteComment(comment);
+          await loadBoard();
+        }, 'reply')));
+        row.append(footer, host);
+      }
+      rail.append(row);
+    }
+    if (!comments.length) rail.append(node('p', 'No replies yet.', 'hint'));
+    return rail;
+  }
+
   function renderBoard() {
     const active = client;
     const cards = posts.filter(post => filters.has(post.category)).map(post => {
-      const card = node('article', undefined, 'feed-item');
-      card.append(node('small', authorLabel(post.author) + (post.revision > 0 ? ' · Edited' : ''), 'muted'));
-      card.append(node('small', post.category, 'muted'), node('h3', post.title), node('p', post.body));
-      if (post.own) card.append(node('small', 'Your post', 'muted'));
-      if (post.editable) {
-        const edit = node('details');
-        edit.append(node('summary', 'Edit post'));
-        const form = node('form', undefined, 'stack');
-        const categoryLabel = node('label', 'Category');
-        const category = node('select');
-        category.name = 'category';
-        for (const name of config.categories) {
-          const option = node('option', name);
-          option.value = name;
-          category.append(option);
+      const expanded = expandedPosts.has(post.post_id);
+      const itemKey = 'post:' + post.post_id;
+      const card = node('article', undefined, 'board-item');
+      card.dataset.postId = post.post_id;
+      card.classList.toggle('is-expanded', expanded);
+      card.classList.toggle('is-cursor', cursorKey === itemKey);
+      const toggle = button('', () => {
+        cursorKey = itemKey;
+        if (expandedPosts.has(post.post_id)) {
+          expandedPosts.delete(post.post_id);
+          renderBoard();
+          return;
         }
-        category.value = post.category;
-        categoryLabel.append(category);
-        const titleLabel = node('label', 'Title');
-        const title = node('input');
-        Object.assign(title, { name: 'title', value: post.title, maxLength: 160, required: true });
-        titleLabel.append(title);
-        const body = formText('Post', 'body', 4);
-        body.querySelector('textarea').value = post.body;
-        const save = node('button', 'Save changes');
-        save.type = 'submit';
-        form.append(categoryLabel, titleLabel, body, save);
-        edit.append(form);
-        onSubmit(form, async ({ category, title, body }) => {
-          await active.editBoard(post, { category, title: title.trim(), body: body.trim() });
-          await loadBoard();
-        }, 'Saving changes…', 'Post updated.');
-        card.append(edit);
-      }
-      if (post.deletable) {
-        const remove = node('details');
-        const removeBody = node('div', undefined, 'stack details-body');
-        removeBody.append(
-          node('p', 'Removes this post from the board for all members.', 'hint'),
-          button('Confirm delete', () => void run(async () => {
-            await active.deleteBoard(post);
-            await loadBoard();
-          }, 'Deleting post…', 'Post deleted.'), 'danger compact'));
-        remove.append(node('summary', 'Delete post'), removeBody);
-        card.append(remove);
-      }
-      const details = node('details');
-      details.append(node('summary', 'Send private response'));
-      const form = node('form', undefined, 'stack');
-      const submit = node('button', 'Send encrypted response');
-      submit.type = 'submit';
-      form.append(formText('Response', 'text'), submit);
-      details.append(form);
-      onSubmit(form, async ({ text }) => {
-        await active.respond(post, text.trim());
-        if (client !== active) return;
-        if (!post.own) {
-          responded = parseRespondedPosts([...responded, post.post_id]);
-          try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
-          catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
-        }
-        details.open = false;
+        expandedPosts.add(post.post_id);
         renderBoard();
-        updateIntroductions();
-        await loadBoard();
-      }, 'Generating response proof…', 'Response sent. You can now open an introduction to exchange contact details.');
-      card.append(details);
-      if (!post.own && responded.includes(post.post_id)) {
-        card.append(node('p', 'Response sent. You can now open an introduction to exchange contact details.', 'hint'));
+        void run(async () => {
+          const rows = await active.comments(post);
+          if (client !== active) return;
+          threads.set(post.post_id, rows);
+          renderBoard();
+          if (pendingCursorAction?.key === itemKey) {
+            const action = pendingCursorAction.actionName;
+            pendingCursorAction = undefined;
+            clickCursorFooterButton(action);
+          }
+        }, 'Loading replies…');
+      }, 'post-toggle outline-toggle');
+      toggle.dataset.cursorKey = itemKey;
+      toggle.setAttribute('aria-expanded', String(expanded));
+      const title = node('span', undefined, 'post-subject');
+      title.append(node('strong', post.title), node('span', ' (' + (commentCounts[active.threadTag(post.post_id)] ?? 0) + ')', 'muted reply-count'));
+      toggle.append(title, node('span', post.category + ' · ' + authorLabel(post.author), 'post-meta muted'));
+      card.append(toggle);
+      if (expanded) {
+        card.append(node('p', post.body, 'outline-body'));
+        const footer = node('div', undefined, 'outline-footer');
+        footer.append(node('small', [authorLabel(post.author), post.category,
+          ...(post.revision > 0 ? ['Edited'] : []), ...(post.own ? ['Your post'] : [])].join(' · '), 'muted'));
+        const host = node('div', undefined, 'inline-composer');
+        footer.append(button('Reply', () => replyForm(post, null, host)),
+          button('Private response', () => privateResponseForm(post, host)));
+        if (post.editable) footer.append(button('Edit post', () => editPostForm(post, host)));
+        if (post.deletable) footer.append(button('Delete post', () => deleteConfirmation(host, async () => {
+          await active.deleteBoard(post);
+          await loadBoard();
+        }, 'post')));
+        if (!post.own && responded.includes(post.post_id)) footer.append(button('Open introduction', () => openIntro(post)));
+        card.append(footer, host);
         if (storageNotice) card.append(node('p', storageNotice, 'hint'));
-        const actions = node('div', undefined, 'actions');
-        actions.append(button('Open introduction', () => openIntro(post)));
-        card.append(actions);
+        card.append(renderThread(post));
       }
       return card;
     });
@@ -341,9 +540,16 @@ export function communityUi(config, changeBusy) {
     const personas = await loadPersonas();
     if (client !== active) return;
     const current = await active.board(personas);
-    const received = await active.responses(current);
+    const [received, counts, loadedThreads] = await Promise.all([
+      active.responses(current), active.commentCounts(),
+      Promise.all(current.filter(post => expandedPosts.has(post.post_id)).map(async post =>
+        [post.post_id, await active.comments(post, personas)])),
+    ]);
     if (client !== active) return;
     posts = current;
+    commentCounts = counts;
+    threads.clear();
+    for (const [id, comments] of loadedThreads) threads.set(id, comments);
     replies = received;
     renderBoard();
     updateIntroductions();
@@ -505,6 +711,184 @@ export function communityUi(config, changeBusy) {
     await loadPolls();
   }, 'Generating poll proof…', 'Poll published.');
 
+  function toggleShortcuts(force) {
+    const panel = byId('board-shortcuts');
+    const toggle = byId('toggle-shortcuts');
+    if (!panel || !toggle) return;
+    const open = force === undefined ? panel.hidden : force;
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+  }
+  byId('toggle-shortcuts')?.addEventListener('click', () => toggleShortcuts());
+
+  function syncCursorHighlight(scroll = false) {
+    const toggles = [...byId('board-posts').querySelectorAll('.outline-toggle')];
+    for (const toggle of toggles) {
+      const active = toggle.dataset.cursorKey === cursorKey;
+      toggle.parentElement?.classList.toggle('is-cursor', active);
+      if (active && scroll) toggle.parentElement?.scrollIntoView({ block: 'nearest' });
+    }
+    return toggles;
+  }
+
+  function moveCursor(move) {
+    const toggles = [...byId('board-posts').querySelectorAll('.outline-toggle')];
+    const current = toggles.findIndex(toggle => toggle.dataset.cursorKey === cursorKey);
+    const next = nextOutlineIndex(toggles.length, current, move);
+    if (next < 0) return;
+    cursorKey = toggles[next].dataset.cursorKey;
+    syncCursorHighlight(true);
+  }
+
+  function activeCursorToggle() {
+    const toggles = [...byId('board-posts').querySelectorAll('.outline-toggle')];
+    if (!toggles.length) return null;
+    const found = toggles.find(toggle => toggle.dataset.cursorKey === cursorKey);
+    if (found) return found;
+    cursorKey = toggles[0].dataset.cursorKey;
+    syncCursorHighlight(true);
+    return toggles[0];
+  }
+
+  function clickCursorFooterButton(actionName) {
+    const refreshed = activeCursorToggle();
+    const container = refreshed?.parentElement;
+    if (!container) return;
+    const buttonMatch = [...container.querySelectorAll(':scope > .outline-footer button')]
+      .find(control => control.textContent === actionName);
+    buttonMatch?.click();
+  }
+
+  function openCursorAction(actionName) {
+    const toggle = activeCursorToggle();
+    if (!toggle) return;
+    if (toggle.classList.contains('post-toggle') && toggle.getAttribute('aria-expanded') !== 'true') {
+      pendingCursorAction = { key: toggle.dataset.cursorKey, actionName };
+      toggle.click();
+      return;
+    }
+    if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+    clickCursorFooterButton(actionName);
+  }
+
+  function clearPendingG() {
+    pendingG = false;
+    clearTimeout(pendingGTimer);
+  }
+
+  document.addEventListener('keydown', event => {
+    if (!unlocked || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === 'Escape') {
+      clearPendingG();
+      if (isTypingTarget(event.target)) {
+        const composerHost = event.target.closest('.inline-composer');
+        event.target.blur();
+        if (composerHost) composerHost.replaceChildren();
+        return;
+      }
+      const panel = byId('board-shortcuts');
+      if (panel && !panel.hidden) {
+        toggleShortcuts(false);
+        return;
+      }
+      for (const host of byId('board-posts').querySelectorAll('.inline-composer')) host.replaceChildren();
+      return;
+    }
+    if (isTypingTarget(event.target)) return;
+
+    if (event.key === 'g') {
+      if (selected !== 'board') return;
+      event.preventDefault();
+      if (pendingG) {
+        clearPendingG();
+        moveCursor('first');
+      } else {
+        pendingG = true;
+        clearTimeout(pendingGTimer);
+        pendingGTimer = setTimeout(clearPendingG, 800);
+      }
+      return;
+    }
+    clearPendingG();
+
+    if (/^[1-4]$/u.test(event.key)) {
+      event.preventDefault();
+      select(sections[Number(event.key) - 1], true);
+      return;
+    }
+    if (event.key === '?') {
+      if (selected !== 'board') select('board');
+      event.preventDefault();
+      toggleShortcuts();
+      return;
+    }
+    if (selected !== 'board') return;
+
+    switch (event.key) {
+      case 'j':
+      case 'ArrowDown':
+        event.preventDefault();
+        moveCursor('down');
+        break;
+      case 'k':
+      case 'ArrowUp':
+        event.preventDefault();
+        moveCursor('up');
+        break;
+      case 'G':
+        event.preventDefault();
+        moveCursor('last');
+        break;
+      case 'o':
+      case 'l':
+      case 'Enter': {
+        if (event.key === 'Enter' && event.target instanceof Element && event.target.closest('button, a')) return;
+        const toggle = activeCursorToggle();
+        if (!toggle) return;
+        if (event.key === 'l' && toggle.getAttribute('aria-expanded') === 'true') return;
+        event.preventDefault();
+        toggle.click();
+        break;
+      }
+      case 'h': {
+        const toggle = activeCursorToggle();
+        if (!toggle) return;
+        event.preventDefault();
+        if (toggle.getAttribute('aria-expanded') === 'true') {
+          toggle.click();
+        } else if (toggle.classList.contains('comment-toggle')) {
+          const parentToggle = toggle.closest('.board-item')?.querySelector(':scope > .post-toggle');
+          if (parentToggle) {
+            cursorKey = parentToggle.dataset.cursorKey;
+            syncCursorHighlight(true);
+          }
+        }
+        break;
+      }
+      case 'r':
+        event.preventDefault();
+        openCursorAction('Reply');
+        break;
+      case 'e': {
+        const toggle = activeCursorToggle();
+        if (!toggle) return;
+        event.preventDefault();
+        openCursorAction(toggle.classList.contains('post-toggle') ? 'Edit post' : 'Edit');
+        break;
+      }
+      case 'n':
+        event.preventDefault();
+        byId('new-post')?.elements?.title?.focus();
+        break;
+      case 'R':
+        event.preventDefault();
+        byId('refresh-board')?.click();
+        break;
+      default:
+        break;
+    }
+  });
+
   setInterval(() => {
     if (!unlocked || selected !== 'polls' || !client || running || pollRefreshInFlight) return;
     // Background tally refresh must not disable lock or block an imminent vote click.
@@ -529,6 +913,14 @@ export function communityUi(config, changeBusy) {
       responded = [];
       storageNotice = '';
       posts = [];
+      commentCounts = {};
+      expandedPosts.clear();
+      expandedComments.clear();
+      threads.clear();
+      cursorKey = undefined;
+      pendingCursorAction = undefined;
+      clearPendingG();
+      toggleShortcuts(false);
       replies = [];
       pollVersion = '';
       voted.clear();
@@ -565,6 +957,14 @@ export function communityUi(config, changeBusy) {
         catch { storageNotice = 'Saved response references are unavailable in this browser.'; }
       }
       posts = [];
+      commentCounts = {};
+      expandedPosts.clear();
+      expandedComments.clear();
+      threads.clear();
+      cursorKey = undefined;
+      pendingCursorAction = undefined;
+      clearPendingG();
+      toggleShortcuts(false);
       replies = [];
       pollVersion = '';
       voted.clear();

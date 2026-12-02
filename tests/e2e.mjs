@@ -18,7 +18,8 @@ import { listen, send } from '../sdk/http.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
 import { api, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
-import { communityClient, deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
+import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
+import { commentPayloadDigest, paddedSizes } from '../sdk/community-format.mjs';
 import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from '../sdk/zk.mjs';
 
 assert.equal(process.versions.node.split('.')[0], '24', 'Use Node 24');
@@ -149,7 +150,7 @@ try {
     assert(!JSON.stringify(result).includes('read_token_hash'));
     return result;
   };
-  const communityRoutes = ['personas', 'board', 'responses', 'mailbox', 'polls', 'intros/' + '12'.repeat(32)];
+  const communityRoutes = ['personas', 'board', 'comments', 'comment-counts', 'responses', 'mailbox', 'polls', 'intros/' + '12'.repeat(32)];
   const assertAnonymousReadsDenied = async epoch => {
     for (const route of communityRoutes) {
       await assert.rejects(memberAPI(coord.url, '/v1/epochs/' + epoch + '/' + route),
@@ -170,7 +171,7 @@ try {
   const initialContent = await steward('content');
   const handleSalt = initialContent.handle_salt;
   assert.match(handleSalt, /^[a-f0-9]{64}$/u);
-  assert.deepEqual(initialContent, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], polls: [] });
+  assert.deepEqual(initialContent, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], comments: [], polls: [] });
   await steward('open-epoch', { epoch: 1 });
   const manifest = await memberAPI(coord.url, '/v1/manifest');
   assert(!JSON.stringify(manifest).includes('read_token_hash'));
@@ -381,6 +382,7 @@ try {
       nullifiers: ['epoch', 'scope_hash', 'nullifier'],
       personas: ['persona_pk_hash', 'handle_hash', 'status', 'iv_hex', 'ciphertext_hex', 'created_at'],
       persona_epochs: ['epoch', 'persona_pk_hash'],
+      board_comments: ['comment_id', 'thread_tag', 'persona_pk_hash', 'edit_pubkey', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       board_posts: ['post_id', 'persona_pk_hash', 'edit_pubkey', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
       mailbox: ['msg_id', 'epoch', 'tag_hex', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
@@ -581,6 +583,65 @@ try {
   const nextProof = await proveMembership(alice.entropy, D, 1, rolling.members, postRequest.proof.message, nextScope);
   await rejectPost({ slot: 1, proof: nextProof }, 409, /Object ID/u);
   assert.equal(coord.query('SELECT COUNT(*) AS n FROM nullifiers').n, 1);
+  const parentBody = 'Encrypted parent comment marker';
+  const childBody = 'Encrypted nested comment marker';
+  const editedBody = 'Encrypted edited comment marker';
+  communitySecrets.push(parentBody, childBody, editedBody);
+  const parentResult = await aliceCommunity.postComment(alicePost, { body: parentBody, attribution: 'anonymous' });
+  const commentRequest = requests.get('/v1/board/comments');
+  assert(await verifyProof(commentRequest.proof));
+  assert.equal(commentRequest.slot, 0);
+  assert.equal(commentRequest.thread_tag, aliceCommunity.threadTag(post_id));
+  const childResult = await bobCommunity.postComment(bobPost, { body: childBody, parentId: parentResult.comment_id, attribution: 'anonymous' });
+  let thread = await aliceCommunity.comments(alicePost);
+  assert.equal(thread.length, 2);
+  assert.equal(thread.find(row => row.comment_id === childResult.comment_id).parent_id, parentResult.comment_id);
+  const parentComment = thread.find(row => row.comment_id === parentResult.comment_id);
+  assert.equal(parentComment.own, true);
+  assert.equal(parentComment.author, null);
+  assert.equal(thread.find(row => row.comment_id === childResult.comment_id).own, false);
+  assert.deepEqual(await aliceCommunity.commentCounts(), { [commentRequest.thread_tag]: 2 });
+  assert.equal((await coordinator('epochs/1/comments')).length, 2);
+  assert.equal((await coordinator('epochs/1/comments?tag=' + commentRequest.thread_tag)).length, 2);
+  assert.deepEqual(await coordinator('epochs/1/comments?tag=' + 'ff'.repeat(32)), []);
+  await assert.rejects(coordinator('epochs/1/comments?tag=bad'), expectHttp(400, /tag/u));
+  for (const change of [{ thread_tag: 'ff'.repeat(32) }, { iv_hex: '00'.repeat(12) }, { edit_pubkey: publicKey(randomBytes(32)) }]) {
+    await assert.rejects(coordinator('board/comments', { ...commentRequest, ...change }), expectHttp(403, /signal|message|proof/iu));
+  }
+  const nullifiersBeforeEdit = coord.query('SELECT count(*) AS n FROM nullifiers').n;
+  await aliceCommunity.editComment(alicePost, parentComment, { body: editedBody });
+  assert.equal(coord.query('SELECT count(*) AS n FROM nullifiers').n, nullifiersBeforeEdit);
+  const editRequest = requests.get('/v1/board/comments/edit');
+  await assert.rejects(coordinator('board/comments/edit', editRequest), expectHttp(409, /revision conflict/u));
+  await assert.rejects(coordinator('board/comments/edit', { ...editRequest, edit_sig: '00'.repeat(64) }), expectHttp(403, /signature/u));
+  thread = await aliceCommunity.comments(alicePost);
+  assert.equal(thread.find(row => row.comment_id === parentResult.comment_id).body, editedBody);
+  assert.equal(thread.find(row => row.comment_id === parentResult.comment_id).revision, 1);
+  await aliceCommunity.deleteComment(parentComment);
+  await aliceCommunity.deleteComment(parentComment);
+  assert.deepEqual(await aliceCommunity.commentCounts(), { [commentRequest.thread_tag]: 1 });
+  assert.equal((await aliceCommunity.comments(alicePost))[0].parent_id, parentResult.comment_id);
+  // Authenticated ciphertext carrying another post_id must be dropped by every reader.
+  const spliceId = hex(randomBytes(16));
+  const spliceBox = await encryptPadded(unhex(boardKey1, 32), { post_id: 'ff'.repeat(16), body: childBody },
+    paddedSizes.comment, ['board-comment-v1', D, '1', spliceId, commentRequest.thread_tag]);
+  const spliceProof = await proveMembership(alice.entropy, D, 1,
+    (await checkMembership(config, epoch1, alice.entropy, 1, null, communityFetch)).members,
+    messageHash(D, 1, 'comment', commentPayloadDigest(spliceId, commentRequest.thread_tag, spliceBox)),
+    scopeHash(D, 1, 'comment', utcPeriod(), 29));
+  await coordinator('board/comments', { epoch: 1, period: utcPeriod(), slot: 29,
+    comment_id: spliceId, thread_tag: commentRequest.thread_tag, ...spliceBox, proof: spliceProof });
+  assert.equal((await coordinator('epochs/1/comments')).length, 2);
+  assert.equal((await aliceCommunity.comments(alicePost)).length, 1);
+  await steward('hide', { epoch: 1, object_type: 'board_comment', object_id: spliceId });
+  const commentModeration = await steward('content');
+  assert.deepEqual(commentModeration.comments, await coordinator('epochs/1/comments'));
+  await steward('hide', { epoch: 1, object_type: 'board_comment', object_id: childResult.comment_id });
+  assert.deepEqual(await aliceCommunity.commentCounts(), {});
+  assert.deepEqual(await aliceCommunity.comments(alicePost), []);
+  await assert.rejects(bobCommunity.editComment(bobPost, thread.find(row => row.comment_id === childResult.comment_id), { body: childBody }), expectHttp(409, /hidden/u));
+  privacy();
+  console.log('Comments: anonymous proofs, nested ancestry, tag binding, counts, atomic edits, author deletion, moderation and encrypted storage passed');
   console.log('Real Groth16 board proof, encrypted reads, forged signals, stale roots and atomic nullifier rollback passed');
 
   const responseText = 'I can review the interaction design case study Wednesday.';
@@ -736,8 +797,20 @@ try {
   const spentBeforeCollision = coord.query('SELECT count(*) AS n FROM nullifiers').n;
   await assert.rejects(bobPersonas.claimPersona({ handle: alicePersona.handle }), expectHttp(409, /Handle already taken/u));
   assert.equal(coord.query('SELECT count(*) AS n FROM nullifiers').n, spentBeforeCollision);
+  const personaCommentBody = 'Attributed encrypted reply marker';
+  communitySecrets.push(personaCommentBody);
+  const personaReply = await alicePersonas.postComment(attributedOwn, { body: personaCommentBody });
+  const ownedReply = (await alicePersonas.comments(attributedOwn)).find(row => row.comment_id === personaReply.comment_id);
+  assert.equal(ownedReply.author.handle, alicePersona.handle);
+  await alicePersonas.editComment(attributedOwn, ownedReply, { body: personaCommentBody + ' revised' });
+  communitySecrets.push(personaCommentBody + ' revised');
   await alicePersonas.burnPersona(alicePersona);
   await alicePersonas.burnPersona(alicePersona);
+  await assert.rejects(alicePersonas.editComment(attributedOwn, ownedReply, { body: personaCommentBody }), expectHttp(403, /burned/u));
+  const burnedReply = (await alicePersonas.comments(attributedOwn)).find(row => row.comment_id === personaReply.comment_id);
+  assert.equal(burnedReply.editable, false);
+  assert.equal(burnedReply.deletable, true);
+  await alicePersonas.deleteComment(burnedReply);
   await assert.rejects(alicePersonas.editBoard(attributedEdited, postFields), expectHttp(403, /Persona is burned/u));
   await assert.rejects(alicePersonas.activatePersona(alicePersona), expectHttp(403, /Persona is burned/u));
   await assert.rejects(alicePersonas.postBoard({ ...postFields, attribution: { mode: 'persona', persona: alicePersona } }),
@@ -761,8 +834,16 @@ try {
   assert.equal(contentWithPersonas.handle_salt, handleSalt);
   assert.deepEqual(contentWithPersonas.personas, await coordinator('epochs/1/personas'));
   const carolOwn = (await carolPersonas.board()).find(post => post.post_id === carolPost.post_id);
+  const mutedReplyResult = await carolPersonas.postComment(carolOwn, { body: personaCommentBody });
+  const replyBeforeMute = (await carolPersonas.comments(carolOwn)).find(row => row.comment_id === mutedReplyResult.comment_id);
   await steward('mute-persona', { persona_pk_hash: carolPersona.persona_pk_hash });
   await assert.rejects(carolPersonas.editBoard(carolOwn, postFields), expectHttp(403, /Persona is muted/u));
+  await assert.rejects(carolPersonas.editComment(carolOwn, replyBeforeMute, { body: personaCommentBody }), expectHttp(403, /muted/u));
+  const mutedReply = (await carolPersonas.comments(carolOwn)).find(row => row.comment_id === mutedReplyResult.comment_id);
+  assert.equal(mutedReply.author.status, 'muted');
+  assert.equal(mutedReply.editable, false);
+  assert.equal(mutedReply.deletable, true);
+  await carolPersonas.deleteComment(mutedReply);
   const beforeMuteRejection = coord.query('SELECT count(*) AS n FROM nullifiers').n;
   await assert.rejects(carolPersonas.postBoard({ ...postFields, attribution: { mode: 'persona', persona: carolPersona } }),
     expectHttp(403, /Persona is muted/u));
@@ -862,6 +943,8 @@ try {
   await assert.rejects(issueMember(config, epoch2, bob.entropy, bob.pseudonym_id, memberFetch), expectHttp(403, /^revoked$/u));
   await assert.rejects(aliceCommunity.editBoard(alicePost, postFields), expectHttp(409, /Epoch is not active/u));
   await assert.rejects(aliceCommunity.deleteBoard(alicePost), expectHttp(409, /Epoch is not active/u));
+  await assert.rejects(aliceCommunity.editComment(alicePost, parentComment, { body: parentBody }), expectHttp(409, /Epoch is not active/u));
+  await assert.rejects(aliceCommunity.deleteComment(parentComment), expectHttp(409, /Epoch is not active/u));
   const alice2Community = communityClient(config, epoch2, alice.entropy, boardKey2, communityFetch, personaOptions);
   assert.equal((await alice2Community.myPersona()).handle, rotatedPersona.handle);
   assert.equal((await alice2Community.myPersona()).active_in_epoch, false);

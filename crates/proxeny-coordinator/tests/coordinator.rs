@@ -442,6 +442,8 @@ fn gates_community_reads_and_keeps_public_audits_open() -> Result<()> {
 
         let routes = [
             "board".to_owned(),
+            "comments".to_owned(),
+            "comment-counts".to_owned(),
             "responses".to_owned(),
             "mailbox".to_owned(),
             "polls".to_owned(),
@@ -1365,6 +1367,171 @@ fn randomized_board_edits_match_tla_transitions() -> Result<()> {
                 assert_eq!(hash, original_hash);
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn comment_lifecycle_counts_filter_and_atomic_edit() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let steward = SigningKey::from_bytes(&[8; 32]);
+        let service = coordinator(&data.0, &steward)?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        seed_editable_board(&db, &key, &"ab".repeat(16))?;
+        db.execute(
+            "INSERT INTO epoch_read_tokens VALUES (1, ?)",
+            [digest(&[0xab; 32])],
+        )?;
+        let tag = "cd".repeat(32);
+        let other_tag = "ef".repeat(32);
+        for (id, epoch, thread_tag) in [
+            ("11", 1, &tag),
+            ("22", 1, &tag),
+            ("33", 1, &other_tag),
+            ("44", 2, &tag),
+        ] {
+            db.execute("INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, edit_pubkey) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                rusqlite::params![id.repeat(16), epoch, thread_tag, "cd".repeat(12), "ef".repeat(2064), public_key(&key)])?;
+        }
+        let read = |path: String| {
+            let service = service.clone();
+            async move {
+                json_response(
+                    service
+                        .call(
+                            request(Method::GET, &path, CLIENT)
+                                .header("X-Proxeny-Read-Token", "ab".repeat(32))
+                                .body(Body::empty())?,
+                        )
+                        .await?,
+                    StatusCode::OK,
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            read("/v1/epochs/1/comment-counts".into()).await?,
+            json!({&tag: 2, &other_tag: 1})
+        );
+        let rows = read(format!("/v1/epochs/1/comments?tag={tag}")).await?;
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["comment_id"], "11".repeat(16));
+        assert_eq!(rows[1]["comment_id"], "22".repeat(16));
+        for route in ["comments", "comment-counts"] {
+            client(
+                &service,
+                &format!("/v1/epochs/1/{route}"),
+                None,
+                StatusCode::UNAUTHORIZED,
+            )
+            .await?;
+        }
+        let malformed = service
+            .call(
+                request(Method::GET, "/v1/epochs/1/comments?tag=bad", CLIENT)
+                    .header("X-Proxeny-Read-Token", "ab".repeat(32))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        json_response(malformed, StatusCode::BAD_REQUEST).await?;
+        let id = "11".repeat(16);
+        let edit = |key: &SigningKey, revision: i64| {
+            json!({"epoch": 1, "comment_id": id, "revision": revision,
+            "iv_hex": "ab".repeat(12), "ciphertext_hex": "cd".repeat(2064),
+            "edit_sig": sign_value(key, &json!(["proxeny-comment-edit-v1", DEPLOYMENT, "1", id, revision.to_string(), digest(&[0xcd; 2064])]))})
+        };
+        client(
+            &service,
+            "/v1/board/comments/edit",
+            Some(edit(&steward, 1)),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        let raw = edit(&key, 1).to_string();
+        let make = || {
+            request(Method::POST, "/v1/board/comments/edit", CLIENT)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(raw.clone()))
+        };
+        let first_service = service.clone();
+        let first_request = make()?;
+        let first = tokio::spawn(async move { first_service.call(first_request).await });
+        let second = service.call(make()?).await?;
+        let mut statuses = [first.await??.status(), second.status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        assert_eq!(
+            read(format!("/v1/epochs/1/comments?tag={tag}")).await?[0]["thread_tag"],
+            tag
+        );
+        for revision in 2..=20 {
+            client(
+                &service,
+                "/v1/board/comments/edit",
+                Some(edit(&key, revision)),
+                StatusCode::OK,
+            )
+            .await?;
+        }
+        client(
+            &service,
+            "/v1/board/comments/edit",
+            Some(edit(&key, 20)),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+        let deletion = json!({"epoch": 1, "comment_id": id,
+            "edit_sig": sign_value(&key, &json!(["proxeny-comment-delete-v1", DEPLOYMENT, "1", id]))});
+        for _ in 0..2 {
+            client(
+                &service,
+                "/v1/board/comments/delete",
+                Some(deletion.clone()),
+                StatusCode::OK,
+            )
+            .await?;
+        }
+        client(
+            &service,
+            "/v1/board/comments/edit",
+            Some(edit(&key, 20)),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/hide",
+            json!({"epoch": 1, "object_type": "board_comment", "object_id": "22".repeat(16)}),
+            1,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(
+            read("/v1/epochs/1/comment-counts".into()).await?,
+            json!({other_tag: 1})
+        );
+        assert_eq!(
+            read(format!("/v1/epochs/1/comments?tag={tag}")).await?,
+            json!([])
+        );
+        storage::set_setting(&db, "active_epoch", "2")?;
+        client(
+            &service,
+            "/v1/board/comments/edit",
+            Some(edit(&key, 1)),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/board/comments/delete",
+            Some(deletion),
+            StatusCode::CONFLICT,
+        )
+        .await?;
         Ok(())
     })
 }

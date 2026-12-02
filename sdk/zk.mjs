@@ -3,7 +3,14 @@ import { generateProof, verifyProof } from '@semaphore-protocol/proof';
 import { hashValue, membershipIdentity, requireValue } from './crypto.mjs';
 
 export const ZK_DEPTH = 16;
-export const slotLimits = Object.freeze({ request: 4, respond: 8, enter: 8, poll_create: 8 });
+export const RATE_LIMITS = Object.freeze({
+  request: { scope: 'request', slots: 4 },
+  respond: { scope: 'respond', slots: 8 },
+  enter: { scope: 'enter', slots: 8 },
+  poll_create: { scope: 'poll_create', slots: 8 },
+  comment: { scope: 'comment', slots: 30 },
+});
+export const slotLimits = Object.freeze(Object.fromEntries(Object.entries(RATE_LIMITS).map(([kind, policy]) => [kind, policy.slots])));
 export const utcPeriod = () => new Date().toISOString().slice(0, 10);
 
 // Semaphore serializes the input integers as decimals. It hashes them with Keccak inside Groth16.

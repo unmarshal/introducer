@@ -1,6 +1,9 @@
-import { hashValue } from './crypto.mjs';
+import { canonical, derive, hashValue, hex, isHex, publicKey, requireValue, unhex, validDeployment, validEpoch, validPublicKey } from './crypto.mjs';
 
-export const paddedSizes = Object.freeze({ persona: 256, board: 4096, response: 1024, contact: 1024, poll: 2048 });
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+
+export const paddedSizes = Object.freeze({ persona: 256, comment: 2048, board: 4096, response: 1024, contact: 1024, poll: 2048 });
 
 export const packageHash = ({ ephem_pub, iv_hex, ciphertext_hex }) =>
   hashValue(['intro-pkg-v1', ephem_pub, iv_hex, ciphertext_hex]);
@@ -21,3 +24,52 @@ export const boardPersonaV2PayloadDigest = (postId, personaPkHash, editPubkey, c
   hashValue(['proxeny-board-post-v2', postId, personaPkHash, editPubkey, ciphertextDigest]);
 export const boardAnonV2PayloadDigest = (postId, editPubkey, ciphertextDigest) =>
   hashValue(['proxeny-board-anon-v2', postId, editPubkey, ciphertextDigest]);
+
+
+function commentContext(deploymentId, epoch, id) {
+  requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(id, 16), 'Invalid object ID');
+}
+
+export function deriveThreadTag(boardKey, deploymentId, epoch, postId) {
+  commentContext(deploymentId, epoch, postId);
+  const key = unhex(boardKey, 32);
+  try {
+    return hex(hmac(sha256, key, canonical(['proxeny-thread-tag-v1', deploymentId, String(epoch), postId])));
+  } finally { key.fill(0); }
+}
+
+export function commentEditKeyPair(entropy, deploymentId, epoch, commentId) {
+  commentContext(deploymentId, epoch, commentId);
+  requireValue(entropy instanceof Uint8Array && entropy.length === 16, 'Invalid entropy');
+  const seed = derive(entropy, ['proxeny-comment-edit-v1', deploymentId, String(epoch), commentId], 32);
+  return { seed, publicKey: publicKey(seed) };
+}
+
+export function commentPayload(postId, body, { parentId, author } = {}) {
+  requireValue(isHex(postId, 16), 'Invalid post ID');
+  requireValue(typeof body === 'string' && body.trim().length > 0, 'Enter a reply');
+  requireValue(parentId === undefined || isHex(parentId, 16), 'Invalid parent comment ID');
+  requireValue(author === undefined || author === null || validPublicKey(author.persona_pk), 'Invalid comment author');
+  return { post_id: postId, body: body.trim(),
+    ...(parentId === undefined ? {} : { parent_id: parentId }),
+    ...(author == null ? {} : { author: { persona_pk: author.persona_pk } }) };
+}
+
+export function parseCommentPayload(raw, expectedPostId) {
+  requireValue(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'Invalid comment payload');
+  requireValue(raw.post_id === expectedPostId, 'Comment belongs to another post');
+  return commentPayload(raw.post_id, raw.body, { parentId: raw.parent_id, author: raw.author });
+}
+
+export const commentPayloadDigest = (id, tag, box, editPubkey) => hashValue(editPubkey === undefined
+  ? ['intro-comment-v1', id, tag, box.iv_hex, box.ciphertext_hex]
+  : ['intro-comment-v2', id, tag, box.iv_hex, box.ciphertext_hex, editPubkey]);
+export const commentPersonaSigValue = (D, epoch, id, tag, ciphertextDigest, editPubkey) => editPubkey === undefined
+  ? ['proxeny-persona-comment-v1', D, String(epoch), id, tag, ciphertextDigest]
+  : ['proxeny-persona-comment-v2', D, String(epoch), id, tag, ciphertextDigest, editPubkey];
+export const commentEditSigValue = (D, epoch, id, revision, ciphertextDigest) =>
+  ['proxeny-comment-edit-v1', D, String(epoch), id, String(revision), ciphertextDigest];
+export const commentDeleteSigValue = (D, epoch, id) =>
+  ['proxeny-comment-delete-v1', D, String(epoch), id];

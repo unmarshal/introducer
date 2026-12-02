@@ -85,9 +85,18 @@
     </div>
     <div class="layout" id="board-panel" role="tabpanel" aria-labelledby="tab-board" hidden>
       <section class="card community-feed">
-        <div class="section-heading"><h2>Community board</h2><button id="refresh-board" type="button" class="secondary compact">Refresh</button></div>
+        <div class="section-heading">
+          <h2>Community board</h2>
+          <div class="section-actions">
+            <button id="toggle-shortcuts" type="button" class="secondary compact" aria-expanded="false" aria-controls="board-shortcuts" title="Keyboard shortcuts (?)">?</button>
+            <button id="refresh-board" type="button" class="secondary compact">Refresh</button>
+          </div>
+        </div>
+        <div id="board-shortcuts" class="shortcuts-panel muted" hidden>
+          <code>j</code>/<code>k</code> move · <code>o</code>/<code>Enter</code> toggle · <code>h</code> collapse · <code>r</code> reply · <code>e</code> edit · <code>n</code> new post · <code>gg</code>/<code>G</code> top/bottom · <code>R</code> refresh · <code>1</code>–<code>4</code> tabs · <code>Esc</code> close
+        </div>
         <div id="category-filters" class="filters" aria-label="Filter by category"></div>
-        <div id="board-posts" class="feed"></div>
+        <div id="board-posts" class="board-outline" aria-label="Board discussions"></div>
       </section>
       <div class="feed">
         <section class="card">
