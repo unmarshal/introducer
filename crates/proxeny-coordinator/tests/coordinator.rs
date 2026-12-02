@@ -5,10 +5,10 @@ use std::{
 
 use anyhow::Result;
 use axum::{
-    body::{to_bytes, Body},
-    http::{header, request::Builder, Method, Request, StatusCode},
-    response::Response,
     Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header, request::Builder},
+    response::Response,
 };
 use ed25519_dalek::SigningKey;
 use hyper::service::Service;
@@ -19,10 +19,10 @@ use proxeny_coordinator::{
 };
 use proxeny_core::{
     crypto::{hash_value, public_key, sign_value, verify_value},
-    protocol::{admin_payload, AdminRequest},
+    protocol::{AdminRequest, admin_payload},
     tree,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const DEPLOYMENT: &str = "reference-test";
 const CLIENT: &str = "https://client.example";
@@ -61,7 +61,7 @@ fn coordinator(dir: &Path, steward: &SigningKey) -> Result<TowerToHyperService<R
     Ok(TowerToHyperService::new(http::router(app)))
 }
 
-fn run(test: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+fn run(test: impl Future<Output = Result<()>>) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?
@@ -196,9 +196,11 @@ fn serves_a_persistent_signed_manifest_with_split_cors() -> Result<()> {
             let response = service
                 .call(request(Method::POST, path, origin).body(Body::empty())?)
                 .await?;
-            assert!(!response
-                .headers()
-                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            );
             assert_eq!(response.headers()[header::VARY], "Origin");
             json_response(response, StatusCode::FORBIDDEN).await?;
         }

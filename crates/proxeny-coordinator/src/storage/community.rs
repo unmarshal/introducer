@@ -1,18 +1,17 @@
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
-use serde_json::{json, Value};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde_json::{Value, json};
 
-use super::{enrollment, immediate, utc_date, Community, PendingWrite};
+use super::{Community, PendingWrite, enrollment, immediate, utc_date};
 use proxeny_core::{
-    protocol::{
-        self,
-        community::{
-            hex_field, EncryptedWrite, IntroDeposit, ObjectKind, PollVote, ProofWrite,
-            SignedIntroAction,
-        },
-        Deposit, Envelope, Intro, IntroAction, IntroParty, Role,
-    },
     Rejection,
+    protocol::{
+        self, Deposit, Envelope, Intro, IntroAction, IntroParty, Role,
+        community::{
+            EncryptedWrite, IntroDeposit, ObjectKind, PollVote, ProofWrite, SignedIntroAction,
+            hex_field,
+        },
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -30,7 +29,7 @@ fn period_at(now: i64) -> String {
 impl Community<'_> {
     fn proof_write(
         &mut self,
-        write: ProofWrite<'_>,
+        write: &ProofWrite<'_>,
         authorize: impl FnOnce(i64) -> Result<()>,
         apply: impl FnOnce(&Transaction<'_>, &str, i64) -> Result<Value>,
     ) -> Result<PendingWrite<'_>> {
@@ -81,7 +80,7 @@ impl Community<'_> {
             proof,
         } = EncryptedWrite::parse(kind, body, &self.identity.deployment, &period_at(now))?;
         let epoch = proof.epoch.get();
-        self.proof_write(proof, authorize, |tx, _, created| {
+        self.proof_write(&proof, authorize, |tx, _, created| {
             let Envelope { ephem_pub, iv_hex, ciphertext_hex } = envelope;
             let inserted = match kind {
                 ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -123,7 +122,7 @@ impl Community<'_> {
             .optional()?
             .ok_or(Rejection::new(404, "Poll not found"))?;
         let write = vote.proof(&self.identity.deployment, options)?;
-        self.proof_write(write, authorize, |tx, nullifier, _| {
+        self.proof_write(&write, authorize, |tx, nullifier, _| {
             tx.execute(
                 "INSERT INTO votes VALUES (?, ?, ?, ?)",
                 params![epoch, poll, nullifier, option],
@@ -145,12 +144,12 @@ impl Community<'_> {
             &period_at(now),
         )?;
         if let Some(proof) = proof {
-            return self.proof_write(proof, authorize, |tx, _, created| {
-                save_deposit(tx, deposit, created)
+            return self.proof_write(&proof, authorize, |tx, _, created| {
+                save_deposit(tx, &deposit, created)
             });
         }
         let tx = immediate(self.db)?;
-        let response = save_deposit(&tx, deposit, now)?;
+        let response = save_deposit(&tx, &deposit, now)?;
         Ok(PendingWrite {
             transaction: tx,
             response,
@@ -227,7 +226,7 @@ impl Community<'_> {
     }
 }
 
-fn save_deposit(db: &Connection, deposit: IntroDeposit<'_>, now: i64) -> Result<Value> {
+fn save_deposit(db: &Connection, deposit: &IntroDeposit<'_>, now: i64) -> Result<Value> {
     protocol::active_epoch(deposit.epoch.get(), enrollment::active(db)?)?;
     let current = get_intro(db, deposit.epoch.get(), deposit.hid)?;
     match protocol::decide_intro_deposit(
@@ -239,7 +238,7 @@ fn save_deposit(db: &Connection, deposit: IntroDeposit<'_>, now: i64) -> Result<
         Deposit::Noop => {
             return Ok(protocol::format_intro_status(
                 &current.context("existing deposit")?,
-            ))
+            ));
         }
         Deposit::Insert => {
             let inserted = db.execute("INSERT INTO intros (hid, epoch, req_sig_pub, resp_sig_pub, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -251,9 +250,13 @@ fn save_deposit(db: &Connection, deposit: IntroDeposit<'_>, now: i64) -> Result<
         Deposit::Update => (),
     }
     let sql = match deposit.role {
-            Role::Requester => "UPDATE intros SET req_ephem_pub = ?, req_iv_hex = ?, req_ciphertext_hex = ?, req_pkg_hash = ? WHERE hid = ?",
-            Role::Responder => "UPDATE intros SET resp_ephem_pub = ?, resp_iv_hex = ?, resp_ciphertext_hex = ?, resp_pkg_hash = ? WHERE hid = ?",
-        };
+        Role::Requester => {
+            "UPDATE intros SET req_ephem_pub = ?, req_iv_hex = ?, req_ciphertext_hex = ?, req_pkg_hash = ? WHERE hid = ?"
+        }
+        Role::Responder => {
+            "UPDATE intros SET resp_ephem_pub = ?, resp_iv_hex = ?, resp_ciphertext_hex = ?, resp_pkg_hash = ? WHERE hid = ?"
+        }
+    };
     db.execute(
         sql,
         params![

@@ -1,0 +1,135 @@
+{ pkgs, proxeny-coordinator }:
+let
+  inherit (pkgs) lib;
+
+  # Locked nixpkgs installs the CLI module but does not expose bin/rolldown.
+  rolldown = pkgs.writeShellScriptBin "rolldown" ''
+    exec ${pkgs.nodejs_24}/bin/node ${pkgs.rolldown}/lib/node_modules/rolldown/bin/cli.mjs "$@"
+  '';
+
+  zkArtifacts = pkgs.linkFarm "proxeny-zk-artifacts" (
+    lib.mapAttrsToList
+      (name: sha256: {
+        inherit name;
+        path = pkgs.fetchurl {
+          url = "https://snark-artifacts.pse.dev/semaphore/4.13.0/${name}";
+          inherit sha256;
+        };
+      })
+      {
+        "semaphore-16.wasm" = "06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c";
+        "semaphore-16.zkey" = "948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5";
+      }
+  );
+
+  nodeModules = pkgs.importNpmLock.buildNodeModules {
+    npmRoot = ../.;
+    nodejs = pkgs.nodejs_24;
+    derivationArgs = {
+      # The nixpkgs hook also calls npm rebuild after installing dependencies.
+      npmFlags = [ "--ignore-scripts" ];
+      npm_config_ignore_scripts = "true";
+    };
+  };
+
+  webSrc = lib.cleanSourceWith {
+    src = ../.;
+    name = "proxeny-web-source";
+    filter =
+      path: type:
+      let
+        relative = lib.removePrefix (toString ../. + "/") path;
+        within = directory: relative == directory || lib.hasPrefix "${directory}/" relative;
+      in
+      (
+        builtins.elem relative [
+          "package.json"
+          "package-lock.json"
+        ]
+        || builtins.any within [
+          "sdk"
+          "pwa"
+          "stewards"
+          "scripts"
+          "tests"
+        ]
+      )
+      && !(builtins.any within [
+        "pwa/dist"
+        "pwa/artifacts"
+        "stewards/dist"
+      ])
+      && !(lib.hasPrefix "tests/.e2e-" relative);
+  };
+
+  webInputs = {
+    nativeBuildInputs = [
+      pkgs.nodejs_24
+      rolldown
+    ];
+    PROXENY_ZK_ARTIFACTS = zkArtifacts;
+    ROLLDOWN_BIN = lib.getExe rolldown;
+    strictDeps = true;
+  };
+  prepareWeb = ''
+    cp -r ${webSrc} source
+    chmod u+w source
+    cd source
+    ln -s ${nodeModules}/node_modules node_modules
+  '';
+
+  pwa = pkgs.runCommand "proxeny-pwa" webInputs ''
+    ${prepareWeb}
+    node --input-type=module -e '
+      import { build } from "./scripts/build.mjs";
+      await build({ pwaDir: process.env.out, stewardDir: process.env.TMPDIR + "/stewards-ui" });
+    '
+  '';
+in
+{
+  inherit
+    zkArtifacts
+    nodeModules
+    rolldown
+    pwa
+    ;
+
+  checks = {
+    inherit pwa;
+    stewards-test = pkgs.runCommand "proxeny-stewards-test" webInputs ''
+      ${prepareWeb}
+      node tests/stewards.test.mjs
+      touch "$out"
+    '';
+    e2e =
+      pkgs.runCommand "proxeny-e2e"
+        (
+          webInputs
+          // {
+            PROXENY_COORDINATOR_BIN = "${proxeny-coordinator}/bin/proxeny-coordinator";
+            # Darwin sandboxes require an explicit opt-in for loopback listeners.
+            __darwinAllowLocalNetworking = true;
+          }
+        )
+        ''
+          ${prepareWeb}
+          node tests/e2e.mjs
+          touch "$out"
+        '';
+    three-service-spec =
+      pkgs.runCommand "proxeny-three-service-spec"
+        {
+          nativeBuildInputs = [ pkgs.tlaplus ];
+          strictDeps = true;
+          # Even single-worker TLC creates an RMI listener for its fingerprint set.
+          __darwinAllowLocalNetworking = true;
+        }
+        ''
+          mkdir specs
+          cp ${../specs/ThreeService.tla} specs/ThreeService.tla
+          cp ${../specs/ThreeService.cfg} specs/ThreeService.cfg
+          tlc -workers 1 -metadir "$TMPDIR/tlc" specs/ThreeService.tla
+          touch "$out"
+        '';
+  };
+}

@@ -6,7 +6,7 @@ Everything else in [DESIGN.md](DESIGN.md) remains proposed.
 
 ## Terms used here
 
-The [shared glossary](../UBIQUITOUS_LANGUAGE.md) defines the domain vocabulary.
+The [shared glossary](../docs/UBIQUITOUS_LANGUAGE.md) defines the domain vocabulary.
 The **operator** is the issuing authority; the **coordinator** is its service.
 An **invitation** is a bearer authorization: possession of its secret code permits
 redemption, without identifying the person presenting it. **Admission** is the
@@ -145,7 +145,7 @@ After extracting the code into transient client state, remove it from the visibl
 URL/history entry with `history.replaceState`; this does not erase prior copies.
 Client submits the code only to redemption/cancellation over HTTPS.
 Store only code digest, expiry and status; never publish codes or digests.
-The [local application profile](../app/README.md#implemented-boundaries) selects
+The [local application profile](https://github.com/unmarshal/proxeny/blob/epoch-0-archive/app/README.md#implemented-boundaries) selects
 32-character lowercase hex codes, domain-separated SHA-256 digests and
 `/api/redeem` / `/api/cancel`. Public deployment configuration remains a launch gate.
 

@@ -63,27 +63,31 @@ fn js_number(number: f64, out: &mut String) {
     let mut buf = ryu::Buffer::new();
     let text = buf.format_finite(number.abs());
     let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
-    let decimal = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
+    let decimal = i32::try_from(mantissa.find('.').unwrap_or(mantissa.len()))
+        .expect("Ryu mantissa length fits i32");
     let digits = mantissa.replace('.', "");
     let significant = digits.trim_start_matches('0');
-    let leading = (digits.len() - significant.len()) as i32;
+    let leading =
+        i32::try_from(digits.len() - significant.len()).expect("Ryu leading zero count fits i32");
     let digits = significant.trim_end_matches('0');
     let decimal = decimal + exponent.parse::<i32>().expect("Ryu exponent") - leading;
 
     match decimal {
         1..=21 => {
-            let split = (decimal as usize).min(digits.len());
+            let decimal_usize = usize::try_from(decimal).expect("positive decimal fits usize");
+            let split = decimal_usize.min(digits.len());
             out.push_str(&digits[..split]);
             if split < digits.len() {
                 out.push('.');
                 out.push_str(&digits[split..]);
             } else {
-                out.push_str(&"0".repeat(decimal as usize - split));
+                out.push_str(&"0".repeat(decimal_usize - split));
             }
         }
         -5..=0 => {
+            let zeros = usize::try_from(-decimal).expect("non-negative zero count fits usize");
             out.push_str("0.");
-            out.push_str(&"0".repeat((-decimal) as usize));
+            out.push_str(&"0".repeat(zeros));
             out.push_str(digits);
         }
         _ => {

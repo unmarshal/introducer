@@ -6,29 +6,29 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::{
+    Router,
     extract::{MatchedPath, Request, State},
     http::Method,
     response::Response,
-    routing::{any, MethodRouter},
-    Router,
+    routing::{MethodRouter, any},
 };
 use proxeny_core::{
-    crypto::{is_hex, DeploymentId, Ed25519PubKey},
+    Rejection,
+    crypto::{DeploymentId, Ed25519PubKey, is_hex},
     protocol::{IntroAction, ObjectKind, WriteAccess},
     tree::MAX_LEAVES,
-    Rejection,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 use crate::{
     storage::{self, Clock, Community, Identity, ReadKind},
     transport::{
-        self, allowed_origin, blocking_response, check_method, error_response, health, mailbox_tag,
-        path_epoch, preflight, route_not_found, value_response, with_cors, Access,
-        CorsOriginPolicy, OriginCheck, RequestData, RoutePath,
+        self, Access, CorsOriginPolicy, OriginCheck, RequestData, RoutePath, allowed_origin,
+        blocking_response, check_method, error_response, health, mailbox_tag, path_epoch,
+        preflight, route_not_found, value_response, with_cors,
     },
 };
 
@@ -147,7 +147,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/admin/epochs", route(RegisterEpoch))
         .route("/v1/admin/seal", route(Seal))
         .route("/v1/admin/hide", route(Hide))
-        .fallback(async || error_response(route_not_found().into()))
+        .fallback(async || error_response(&route_not_found().into()))
         .with_state(Arc::new(app))
 }
 
@@ -168,7 +168,7 @@ enum Route {
 }
 
 impl Route {
-    fn access(&self) -> Access {
+    const fn access(&self) -> Access {
         match self {
             Self::Manifest | Self::Snapshot(_) => Access::Read(CorsOriginPolicy::ClientOrSteward),
             Self::CommunityRead(..) | Self::IntroStatus(..) => {
@@ -191,7 +191,7 @@ fn route(route: Route) -> MethodRouter<Arc<App>> {
 fn epoch_route(
     route: impl FnOnce(i64) -> Route + Clone + Send + Sync + 'static,
 ) -> MethodRouter<Arc<App>> {
-    endpoint(move |path| Ok(route(path_epoch(path.parameter("{epoch}"))?)))
+    endpoint(move |path| Ok(route(path_epoch(path.parameter("epoch"))?)))
 }
 
 fn endpoint(
@@ -201,7 +201,7 @@ fn endpoint(
         move |State(app): State<Arc<App>>, pattern: MatchedPath, request: Request| async move {
             let route = match resolve(RoutePath::new(&pattern, request.uri())) {
                 Ok(route) => route,
-                Err(error) => return error_response(error.into()),
+                Err(error) => return error_response(&error.into()),
             };
             serve_route(app, route, request).await
         },
@@ -209,11 +209,11 @@ fn endpoint(
 }
 
 fn intro_status_path(path: RoutePath<'_>) -> Result<Route, Rejection> {
-    let hid = path.parameter("{hid}");
+    let hid = path.parameter("hid");
     if !is_hex(hid, 32) {
         return Err(route_not_found());
     }
-    let epoch = path_epoch(path.parameter("{epoch}"))?;
+    let epoch = path_epoch(path.parameter("epoch"))?;
     Ok(Route::IntroStatus(epoch, hid.to_owned()))
 }
 
@@ -226,10 +226,11 @@ async fn serve_route(app: Arc<App>, route: Route, request: Request) -> Response 
         &app.config.steward_origin,
     ) {
         Ok(origin) => origin,
-        Err(error) => return with_cors(error_response(error.into()), OriginCheck::Absent),
+        Err(error) => return with_cors(error_response(&error.into()), OriginCheck::Absent),
     };
     if request.method() == Method::OPTIONS {
-        let response = preflight(request.headers(), access, &origin).unwrap_or_else(error_response);
+        let response = preflight(request.headers(), access, &origin)
+            .unwrap_or_else(|error| error_response(&error));
         return with_cors(response, origin);
     }
     let method = access.method();

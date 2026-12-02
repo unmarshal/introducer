@@ -4,11 +4,11 @@ use ark_bn254::Fr;
 use ark_ff::PrimeField;
 use light_poseidon::{Poseidon, PoseidonHasher};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::{
-    crypto::{canonical_decimal, decimal_less_than, hash_value, RSA_SUITE},
     Rejection,
+    crypto::{RSA_SUITE, canonical_decimal, decimal_less_than, hash_value},
 };
 
 pub const PROFILE: &str = "epoch-derived-v1";
@@ -46,7 +46,7 @@ impl<'a> Commitment<'a> {
         })
     }
 
-    pub fn as_str(&self) -> &'a str {
+    pub const fn as_str(&self) -> &'a str {
         self.decimal
     }
 }
@@ -58,7 +58,7 @@ pub enum HistoryEntryKind {
 }
 
 impl HistoryEntryKind {
-    fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Mint => "mint",
             Self::Append => "append",
@@ -129,11 +129,11 @@ impl History {
         }
     }
 
-    pub fn length(&self) -> usize {
+    pub const fn length(&self) -> usize {
         self.length
     }
 
-    pub fn minted(&self) -> usize {
+    pub const fn minted(&self) -> usize {
         self.minted
     }
 
@@ -364,15 +364,17 @@ mod tests {
             state.checkpoint("alpha", "fingerprint")
         );
         assert!(replay_history("beta", "fingerprint", &log).is_err());
-        assert!(state
-            .entry(
-                "alpha",
-                "fingerprint",
-                HistoryEntryKind::Append,
-                &members[0..1],
-                5
-            )
-            .is_err());
+        assert!(
+            state
+                .entry(
+                    "alpha",
+                    "fingerprint",
+                    HistoryEntryKind::Append,
+                    &members[0..1],
+                    5
+                )
+                .is_err()
+        );
         let mut prefix = replay_history("alpha", "fingerprint", &log[..2]).unwrap();
         let checkpoint = prefix.checkpoint("alpha", "fingerprint");
         let mut invalid = log[2].clone();

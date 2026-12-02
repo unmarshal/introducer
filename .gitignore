@@ -1,4 +1,5 @@
 .direnv/
+/target/
 result
 result-*
 runs/
@@ -11,10 +12,9 @@ __pycache__/
 interop/node_modules/
 interop/rust/target/
 interop/.history-mutants-*/
-app/coordinator/target/
-app/dist/
-app/state/
-app/test-results/
-app/node_modules/
-app/playwright-report/
-app/test-dist/
+/node_modules/
+/pwa/dist/
+/pwa/artifacts/
+/stewards/dist/
+/.demo-data/
+/tests/.e2e-*

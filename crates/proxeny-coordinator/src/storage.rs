@@ -6,7 +6,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use proxeny_core::{
@@ -14,8 +14,8 @@ use proxeny_core::{
     protocol::{self, AdminRequest, NonceState},
     tree,
 };
-use rand::{rngs::OsRng, RngCore};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rand::{RngCore, rngs::OsRng};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
 pub use community::ReadKind;
@@ -30,7 +30,7 @@ pub fn now() -> Result<i64> {
         .try_into()?)
 }
 
-pub fn utc_date(time: i64) -> DateTime<Utc> {
+pub const fn utc_date(time: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(time, 0).expect("system UTC timestamp")
 }
 

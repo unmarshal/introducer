@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use rand::{rngs::OsRng, seq::SliceRandom};
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
-use serde_json::{json, Value};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde_json::{Value, json};
 
-use super::{immediate, set_setting, setting, Community, Identity};
+use super::{Community, Identity, immediate, set_setting, setting};
 use proxeny_core::{
+    Rejection,
     crypto::{digest, parse_epoch_key, sign_value},
     protocol::{
         self, Enrollment, EpochActivation, EpochKeyAvailability, EpochRegistration,
@@ -12,7 +13,6 @@ use proxeny_core::{
         TokenSpend, WriteAccess,
     },
     tree::{self, Epoch},
-    Rejection,
 };
 
 impl Community<'_> {

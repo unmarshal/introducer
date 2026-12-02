@@ -7,9 +7,9 @@ table below. Everything beyond that subset remains proposed; cryptographic
 claims here are not launch requirements or verified dependency selections.
 Historical models and decision registers are preserved in Git at `34fc879`.
 
-Terminology: see the [shared glossary](../UBIQUITOUS_LANGUAGE.md) for identity,
+Terminology: see the [shared glossary](../docs/UBIQUITOUS_LANGUAGE.md) for identity,
 admission, enrollment, roots, scopes and nullifiers, and the
-[Semaphore guide](../reports/Semaphore%20ownership%20guide.md#reading-the-cryptography)
+[Semaphore guide](https://github.com/unmarshal/proxeny/blob/epoch-0-archive/reports/Semaphore%20ownership%20guide.md#reading-the-cryptography)
 for cryptographic abbreviations. A **board request** is a posted opportunity or need;
 a **board response** is a member's reply; an **introduction** is the proposed
 pair-specific contact exchange. A **contact package** is the encrypted data

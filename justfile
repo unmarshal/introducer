@@ -1,26 +1,55 @@
+# Run inside `nix develop` (or via direnv).
 set shell := ["bash", "-euo", "pipefail", "-c"]
+set positional-arguments
 
 default:
     @just --list
 
-# Event safety, recovery, reachability and mutation checks.
-models:
-    bash ./run.sh
+fmt:
+    cargo fmt --all
+    nix fmt
 
-# Locked identity/tree and signed public-history vectors.
+build:
+    cargo build --locked -p proxeny-coordinator
+
+clippy:
+    cargo clippy --locked --workspace --all-targets -- --deny warnings
+
+test *args:
+    cargo test --locked --workspace "$@"
+
+web-build:
+    node scripts/build.mjs
+
+e2e:
+    just build
+    node tests/stewards.test.mjs
+    node tests/e2e.mjs
+
+models:
+    bash specs/check.sh
+    tlc -workers 1 -metadir "$(mktemp -d)" specs/ThreeService.tla
+
 interop:
     bash interop/check.sh
 
-# Local application process-crash and real Chromium integration tests.
-app-check:
-    bash app/check.sh
-
-demo:
-    bash app/demo.sh
+demo *args:
+    bash scripts/demo.sh "$@"
 
 lint:
-    nixfmt --check flake.nix
-    shellcheck run.sh interop/check.sh app/check.sh app/demo.sh app/operator.sh
-    python3 -m py_compile specs/check_event.py interop/check_hkdf.py interop/check_history.py app/tests/coordinator.py app/tests/demo_smoke.py
+    nixfmt --check flake.nix nix/*.nix
+    shellcheck specs/check.sh interop/check.sh scripts/demo.sh
+    python3 -m py_compile specs/check_event.py interop/check_hkdf.py interop/check_history.py
 
-check: lint models
+check:
+    cargo fmt --all -- --check
+    nix fmt -- --check
+    just clippy
+    just test
+    just lint
+
+check-nix:
+    nix flake check -L
+
+site:
+    python3 -m http.server 8080 --bind 127.0.0.1 --directory site

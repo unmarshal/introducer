@@ -1,0 +1,621 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
+import { createServer } from 'node:net';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { build, communityConfig } from '../scripts/build.mjs';
+import { startCoordinator } from './coordinator-process.mjs';
+import { startStewards } from '../stewards/server.mjs';
+import { startPwa } from '../pwa/serve.mjs';
+import {
+  blindRenewal, decodePhrase, digest, directoryIdentity, generatePhrase, hex, importEpochKey,
+  issueRequest, lookupRequest, membershipCommitment, publicKey, randomBytes, signAdminRequest, signValue, unblindRenewal, unhex,
+} from '../sdk/crypto.mjs';
+import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
+import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
+import { api, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import { communityClient } from '../sdk/community.mjs';
+import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from '../sdk/zk.mjs';
+
+assert.equal(process.versions.node.split('.')[0], '24', 'Use Node 24');
+for (const [name, version] of Object.entries({
+  '@scure/bip39': '2.0.1', '@semaphore-protocol/identity': '4.14.0', '@zk-kit/lean-imt': '2.2.5',
+  '@zk-kit/baby-jubjub': '1.0.3', '@noble/curves': '2.0.1', '@noble/hashes': '2.0.1', 'poseidon-lite': '0.3.0',
+})) {
+  const file = new URL('../node_modules/' + name + '/package.json', import.meta.url);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, version, name);
+}
+for (const name of ['proof', 'group']) {
+  const file = new URL('../node_modules/@semaphore-protocol/' + name + '/package.json', import.meta.url);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, '4.14.0');
+}
+const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'proxeny-e2e-'));
+process.on('exit', () => rmSync(root, { recursive: true, force: true }));
+process.once('SIGINT', () => process.exit(130));
+process.once('SIGTERM', () => process.exit(143));
+const services = [];
+const adminSeed = randomBytes(32);
+const D = 'introducer-e2e';
+const zeroSignature = '00'.repeat(384);
+
+function expectHttp(status, message) {
+  return error => {
+    assert.equal(error.status, status);
+    assert.match(error.message, message);
+    return true;
+  };
+}
+async function unusedPort() {
+  const socket = createServer();
+  socket.listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const { port } = socket.address();
+  await new Promise(resolve => socket.close(resolve));
+  return port;
+}
+function inspectDb(path, expectedColumns, forbidden) {
+  const db = new DatabaseSync(path);
+  try {
+    assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
+    assert.deepEqual(tables.map(({ name }) => name), Object.keys(expectedColumns).sort());
+    for (const { name } of tables) {
+      const columns = db.prepare('PRAGMA table_info(' + name + ')').all();
+      assert.deepEqual(columns.map(column => column.name), expectedColumns[name]);
+      const rows = JSON.stringify(db.prepare('SELECT * FROM ' + name).all());
+      for (const secret of forbidden) assert(!rows.includes(secret), name + ' contains cross-boundary data');
+    }
+    for (const raw of [path, path + '-wal']) {
+      // A raw descriptor close in this process can release SQLite's POSIX locks.
+      // Inspect bytes in a separate process while the WAL keeper retains its locks.
+      const bytes = execFileSync(process.execPath, ['--input-type=module', '-e',
+        "import { readFileSync } from 'node:fs'; process.stdout.write(readFileSync(process.argv[1]));", raw],
+      { maxBuffer: 16 * 1024 * 1024 });
+      assert(bytes.length > 32, raw + ' must contain persisted data');
+      for (const secret of forbidden) assert(!bytes.includes(secret), raw + ' contains cross-boundary data');
+    }
+  } finally {
+    db.close();
+  }
+}
+
+try {
+  const buildPaths = await build({ pwaDir: join(root, 'pwa'), stewardDir: join(root, 'stewards-ui') });
+  for (const file of ['index.html', 'member.js', 'community.json']) assert(existsSync(join(buildPaths.pwaDir, file)));
+
+  const pwa = await startPwa({ port: 0, dist: buildPaths.pwaDir });
+  services.push(pwa);
+  const stewardPort = await unusedPort();
+  const coord = await startCoordinator({
+    dataDir: join(root, 'coordinator'), D, clientOrigin: pwa.url,
+    stewardOrigin: 'http://127.0.0.1:' + stewardPort, stewardPubkey: publicKey(adminSeed),
+  });
+  services.push(coord);
+  const directory = await startStewards({
+    port: stewardPort, dataDir: join(root, 'directory'), D, clientOrigin: pwa.url, coordinatorUrl: coord.url,
+    adminSeed: hex(adminSeed), bundleFile: buildPaths.stewardBundle,
+  });
+  services.push(directory);
+  assert.equal(new Set(services.map(service => service.url)).size, 3);
+  const steward = (path, body) => api(directory.url, '/api/stewards/' + path, body);
+  const memberFetch = async (url, options) => {
+    const response = await fetch(url, { ...options, headers: { ...options.headers, Origin: pwa.url } });
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), pwa.url, url);
+    return response;
+  };
+  const memberAPI = (origin, route, body) => api(origin, route, body, memberFetch);
+  const dir = (path, body) => memberAPI(directory.url, '/api/directory/' + path, body);
+  const redeem = async body => (await memberAPI(coord.url, '/v1/redeem', body)).status;
+  const snapshot = epoch => memberAPI(coord.url, '/v1/epochs/' + epoch + '/snapshot');
+  const coordinatorAdmin = (path, body, origin = directory.url) => api(coord.url, '/v1/admin/' + path, body,
+    (url, options) => fetch(url, { ...options, headers: { ...options.headers, Origin: origin,
+      ...signAdminRequest(adminSeed, {
+        deploymentId: D, method: 'POST', path: new URL(url).pathname, body: options.body,
+        timestamp: Math.floor(Date.now() / 1000), nonce: hex(randomBytes(16)),
+      }),
+    } }));
+  const seal = epoch => steward('seal', { epoch });
+
+  assert((await api(coord.url, '/v1/health')).ok && (await api(directory.url, '/api/health')).ok);
+  assert.equal((await api(coord.url, '/v1/manifest')).active_epoch, null);
+  await steward('open-epoch', { epoch: 1 });
+  const manifest = await memberAPI(coord.url, '/v1/manifest');
+  const config = communityConfig(manifest, coord.url, directory.url);
+  writeFileSync(join(buildPaths.pwaDir, 'community.json'), JSON.stringify(config));
+  const epoch1 = await getManifest(config, memberFetch);
+  assert.equal(epoch1.active_epoch, 1);
+  assert.throws(() => trustManifest({ ...config, manifestFingerprint: '00'.repeat(32) }, manifest), /fingerprint/iu);
+  const wrongSpki = structuredClone(manifest);
+  wrongSpki.epochs[0].spki = wrongSpki.epochs[0].spki.replace(/^../u, '00');
+  assert.throws(() => trustManifest(config, wrongSpki), /epoch manifest/iu);
+
+  for (const [url, mime, text] of [
+    [pwa.url, 'text/html', 'Community membership'],
+    [pwa.url + '/member.js', 'text/javascript'],
+    [pwa.url + '/community.json', 'application/json', manifest.F],
+    [pwa.url + '/manifest.webmanifest', 'application/manifest+json', 'standalone'],
+    [pwa.url + '/sw.js', 'text/javascript', 'proxeny-shell'],
+    [directory.url, 'text/html', 'Steward console'],
+    [directory.url + '/stewards.js', 'text/javascript'],
+  ]) {
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    assert(response.headers.get('Content-Type').includes(mime));
+    const content = await response.text();
+    assert(content.length > 100);
+    if (text) assert(content.includes(text));
+  }
+  for (const [file, mime, size, hash] of [
+    ['semaphore-16.wasm', 'application/wasm', 1843806, '06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c'],
+    ['semaphore-16.zkey', 'application/octet-stream', 3408199, '948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5'],
+  ]) {
+    const response = await fetch(pwa.url + '/artifacts/' + file);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Content-Type'), mime);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    assert.equal(bytes.length, size);
+    assert.equal(digest(bytes), hash);
+  }
+  for (const [url, method, origin, status] of [
+    [directory.url + '/api/directory/issue', 'POST', pwa.url, 204],
+    [directory.url + '/api/directory/issue', 'POST', coord.url, 403],
+    [directory.url + '/api/stewards/setup', 'GET', pwa.url, 405],
+    [coord.url + '/v1/redeem', 'POST', pwa.url, 204],
+    [coord.url + '/v1/redeem', 'POST', directory.url, 403],
+    [coord.url + '/v1/admin/seal', 'POST', directory.url, 204],
+    [coord.url + '/v1/admin/seal', 'POST', pwa.url, 403],
+    [coord.url + '/v1/board/posts', 'POST', pwa.url, 204],
+    [coord.url + '/v1/board/posts', 'POST', directory.url, 403],
+    [coord.url + '/v1/epochs/1/polls', 'GET', pwa.url, 204],
+    [coord.url + '/v1/epochs/1/polls', 'GET', directory.url, 403],
+  ]) {
+    const response = await fetch(url, {
+      method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': method },
+    });
+    assert.equal(response.status, status, url);
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), status === 204 ? origin : null);
+  }
+  await assert.rejects(api(directory.url, '/api/stewards/setup', undefined,
+    (url, options) => fetch(url, { ...options, headers: { Origin: pwa.url } })), expectHttp(403, /Steward origin/u));
+  await assert.rejects(api(coord.url, '/v1/admin/seal', { epoch: 1 }), expectHttp(403, /Administrator/u));
+  await assert.rejects(coordinatorAdmin('seal', { epoch: 1 }, pwa.url), expectHttp(403, /Origin/u));
+
+  const adminPath = '/v1/admin/seal';
+  const adminBody = JSON.stringify({ epoch: 1 });
+  const signedHeaders = signAdminRequest(adminSeed, {
+    deploymentId: D, method: 'POST', path: adminPath, body: adminBody,
+    timestamp: Math.floor(Date.now() / 1000), nonce: hex(randomBytes(16)),
+  });
+  const signedSeal = body => fetch(coord.url + adminPath, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Origin: directory.url, ...signedHeaders }, body,
+  });
+  // A changed byte must fail before nonce consumption; the original request still succeeds.
+  const tampered = await signedSeal(adminBody + ' ');
+  assert.equal(tampered.status, 403);
+  assert.match((await tampered.json()).error, /signature/u);
+  const signed = await signedSeal(adminBody);
+  assert.equal(signed.status, 200);
+  assert.equal((await signed.json()).added, 0);
+  const replay = await signedSeal(adminBody);
+  assert.equal(replay.status, 403);
+  assert.match((await replay.json()).error, /nonce already used/u);
+  console.log('Three origins, static bundles, signed deployment roster and route-specific CORS passed');
+
+  const setup = await steward('setup');
+  assert.equal(setup.deploymentId, D);
+  assert.equal(setup.admin_pubkey, publicKey(adminSeed));
+  assert.equal(setup.shares.length, 5);
+  const directoryPath = join(root, 'directory', 'directory.sqlite');
+  const coordinatorPath = join(root, 'coordinator', 'coordinator.sqlite');
+  const people = [];
+  const communitySecrets = [];
+  async function onboard(person_ref) {
+    const phrase = generatePhrase();
+    const entropy = decodePhrase(phrase);
+    assert.equal(entropy.length, 16);
+    const { seed, auth_pubkey } = directoryIdentity(entropy, D);
+    const pseudonym_id = newPseudonym();
+    const escrow = await encryptEscrow(D, setup.PK_stewards, { person_ref, pseudonym_id });
+    assert(!escrow.ciphertext_hex.includes(Buffer.from(person_ref).toString('hex')));
+    await assert.rejects(steward('onboard', { pseudonym_id, auth_pubkey, escrow, person_ref }), expectHttp(400, /fields/u));
+    assert.deepEqual(await steward('onboard', { pseudonym_id, auth_pubkey, escrow }), { pseudonym_id, standing: 'active' });
+    const person = { person_ref, phrase, entropy, seed, auth_pubkey, pseudonym_id, escrow };
+    people.push(person);
+    assert.deepEqual(await lookupMember(config, entropy, memberFetch), { pseudonym_id, standing: 'active' });
+    return person;
+  }
+  const alice = await onboard('Alice Example');
+  const bob = await onboard('Bob Example');
+  assert.equal((await steward('escrow')).length, 2);
+  assert.equal(directory.db.prepare('SELECT COUNT(*) AS n FROM members').get().n, 2);
+
+  const { nonce } = await dir('challenge', { auth_pubkey: alice.auth_pubkey });
+  const lookup = { auth_pubkey: alice.auth_pubkey, nonce };
+  const lookupMsg = lookupRequest(D, alice.auth_pubkey, nonce);
+  await assert.rejects(dir('lookup', { ...lookup, auth_sig: signValue(bob.seed, lookupMsg) }), expectHttp(401, /signature/u));
+  lookup.auth_sig = signValue(alice.seed, lookupMsg);
+  assert.equal((await dir('lookup', lookup)).pseudonym_id, alice.pseudonym_id);
+  await assert.rejects(dir('lookup', lookup), expectHttp(401, /expired or used/u));
+
+  function privacy() {
+    const names = people.map(person => person.person_ref);
+    const fingerprints = people.flatMap(person => [person.phrase, hex(person.entropy)]);
+    const directoryForbidden = [...names, ...fingerprints,
+      ...people.flatMap(person => [1, 2].map(epoch => membershipCommitment(person.entropy, D, epoch)))];
+    inspectDb(directoryPath, {
+      settings: ['name', 'value'], members: ['pseudonym_id', 'auth_pubkey', 'standing', 'created_at'],
+      issuance_ledger: ['pseudonym_id', 'epoch', 'blinded_msg_hash', 'blind_sig'],
+      escrow_blobs: ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      epoch_keys: ['epoch', 'spki', 'private_key', 'key_id', 'opens', 'closes', 'board_key'],
+      challenges: ['nonce', 'auth_pubkey', 'expires'],
+    }, directoryForbidden);
+    const boardKeys = directory.db.prepare('SELECT board_key FROM epoch_keys').all().map(row => row.board_key);
+    inspectDb(coordinatorPath, {
+      admin_nonces: ['scope', 'nonce', 'expires'],
+      settings: ['name', 'value'], epochs: ['epoch', 'spki', 'key_id', 'opens', 'closes', 'fingerprint'],
+      spent: ['epoch', 'token_hash'], pending: ['epoch', 'token_hash', 'commitment'],
+      members: ['epoch', 'position', 'commitment'], history: ['epoch', 'sequence', 'entry'],
+      checkpoints: ['epoch', 'sequence', 'envelope'],
+      nullifiers: ['epoch', 'scope_hash', 'nullifier'],
+      board_posts: ['post_id', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
+      responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      mailbox: ['msg_id', 'epoch', 'tag_hex', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      intros: ['hid', 'epoch', 'req_sig_pub', 'resp_sig_pub', 'req_ephem_pub', 'req_iv_hex', 'req_ciphertext_hex',
+        'req_pkg_hash', 'resp_ephem_pub', 'resp_iv_hex', 'resp_ciphertext_hex', 'resp_pkg_hash', 'req_accepted',
+        'resp_accepted', 'committed', 'req_acked', 'resp_acked', 'created_at'],
+      polls: ['poll_id', 'epoch', 'option_count', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
+      votes: ['epoch', 'poll_id', 'nullifier', 'option_index'],
+    }, [...names, ...fingerprints, ...people.flatMap(person => [person.pseudonym_id, person.auth_pubkey]),
+      ...communitySecrets, ...boardKeys]);
+  }
+  privacy();
+  console.log('Onboarded Alice and Bob. Database schemas, rows and WAL files preserve the role boundaries');
+
+  async function issuance(person, manifest, entropy = person.entropy) {
+    const { active_epoch: epoch } = manifest;
+    const { spki, key_id } = manifest.epochs[epoch - 1];
+    const key = await importEpochKey(spki, key_id);
+    const blind = blindRenewal(entropy, D, epoch, key);
+    const request = issueRequest(D, epoch, key_id, person.pseudonym_id, blind.blinded_msg);
+    return { epoch, key, blind, request, auth_sig: signValue(person.seed, request) };
+  }
+  const sendIssue = ({ request, auth_sig }) => dir('issue', { request, auth_sig });
+  const redemption = async (person, { epoch, key, blind }, blind_sig) => ({
+    epoch, token_msg: blind.token_msg, token_sig: await unblindRenewal(blind, blind_sig, key),
+    commitment: membershipCommitment(person.entropy, D, epoch),
+  });
+
+  const aliceIssue = await issuance(alice, epoch1);
+  // Simulate losing the reply after the server has committed the signed response.
+  const discarded = await memberFetch(directory.url + '/api/directory/issue', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ request: aliceIssue.request, auth_sig: aliceIssue.auth_sig }),
+  });
+  assert.equal(discarded.status, 200);
+  await discarded.body.cancel();
+  const saved = directory.db.prepare('SELECT blinded_msg_hash, blind_sig FROM issuance_ledger WHERE epoch = 1 AND pseudonym_id = ?')
+    .get(alice.pseudonym_id);
+  assert.equal(saved.blinded_msg_hash, digest(unhex(aliceIssue.blind.blinded_msg, 384)));
+  const [retry, concurrentRetry] = await Promise.all([sendIssue(aliceIssue), sendIssue(aliceIssue)]);
+  assert.equal(retry.blind_sig, saved.blind_sig);
+  assert.deepEqual(concurrentRetry, retry);
+  const otherBlind = await issuance(alice, epoch1, randomBytes(16));
+  await assert.rejects(sendIssue(otherBlind), expectHttp(409, /different blind/u));
+  const bobIssue = await issuance(bob, epoch1);
+  await assert.rejects(sendIssue({ ...bobIssue, auth_sig: aliceIssue.auth_sig }), expectHttp(401, /signature/u));
+  const bobSigned = await sendIssue(bobIssue);
+  assert.match(retry.board_key, /^[a-f0-9]{64}$/u);
+  assert.equal(bobSigned.board_key, retry.board_key);
+  await assert.rejects(unblindRenewal(aliceIssue.blind, bobSigned.blind_sig, aliceIssue.key), /verification/u);
+  const alice1 = await redemption(alice, aliceIssue, retry.blind_sig);
+  const bob1 = await redemption(bob, bobIssue, bobSigned.blind_sig);
+
+  const hypothetical = '123456';
+  const unknown = { epoch: 1, token_msg: 'aa'.repeat(32), token_sig: zeroSignature, commitment: hypothetical };
+  assert.equal(await redeem(unknown), 'invalid');
+  assert.equal(await redeem({ ...alice1, token_sig: zeroSignature }), 'invalid');
+  assert.equal(await redeem(alice1), 'accepted');
+  assert.equal(await redeem({ ...alice1, token_sig: zeroSignature }), 'accepted');
+  assert.equal(await redeem({ ...unknown, commitment: alice1.commitment }), 'already-enrolled');
+  assert.equal(await redeem({ ...alice1, commitment: hypothetical }), 'used');
+  assert.equal(await redeem(bob1), 'accepted');
+  assert.equal(await redeem({ ...alice1, commitment: bob1.commitment }), 'already-enrolled');
+  await assert.rejects(redeem({ ...alice1, commitment: '01' }), expectHttp(400, /^Invalid commitment$/u));
+  assert.equal((await snapshot(1)).members.length, 0);
+
+  assert.equal((await seal(1)).added, 2);
+  const first = await snapshot(1);
+  assert.deepEqual(new Set(first.members), new Set([alice1.commitment, bob1.commitment]));
+  for (const { commitment } of [alice1, bob1]) {
+    assert(verifySnapshot(epoch1, 1, first, commitment).proof);
+  }
+  const emptySeal = await seal(1);
+  assert.equal(emptySeal.added, 0);
+  assert.deepEqual(emptySeal.checkpoint, first.checkpoint);
+  assert.equal(coord.query('SELECT COUNT(*) AS n FROM pending').n, 0);
+  assert.equal(await redeem(alice1), 'already-enrolled');
+  assert.equal(coord.query('SELECT COUNT(*) AS n FROM spent').n, 2);
+  // Rust commits history and its checkpoint atomically; verify the durable envelope.
+  const savedCheckpoint = coord.query('SELECT envelope FROM checkpoints WHERE epoch = 1 AND sequence = ?', first.log.length);
+  assert.deepEqual(JSON.parse(savedCheckpoint.envelope), first.checkpoint);
+  assert.deepEqual((await snapshot(1)).checkpoint, first.checkpoint);
+  console.log('Epoch 1 RSA-PSS blind issuance, lost reply, retry priority, shuffled seal and committed checkpoint passed');
+
+  const carol = await onboard('Carol Example');
+  assert.equal((await enrollMember(config, epoch1, carol.entropy, carol.pseudonym_id, memberFetch)).status, 'accepted');
+  assert.equal((await seal(1)).added, 1);
+  const rolling = await snapshot(1);
+  const carol1 = membershipCommitment(carol.entropy, D, 1);
+  assert.deepEqual(rolling.log.slice(0, first.log.length), first.log);
+  assert.deepEqual(rolling.members, [...first.members, carol1]);
+  assert.equal(rolling.log.at(-1)[6], 'append');
+  assert(verifySnapshot(epoch1, 1, rolling, carol1, first.checkpoint).included);
+  assert.throws(() => verifySnapshot(epoch1, 1, first, carol1, rolling.checkpoint), /rollback or fork/u);
+  const shifted = structuredClone(rolling);
+  shifted.members.reverse();
+  assert.throws(() => verifySnapshot(epoch1, 1, shifted, carol1), /Ordered members/u);
+  const forgedCheckpoint = structuredClone(rolling);
+  forgedCheckpoint.checkpoint[1] = '00'.repeat(64);
+  assert.throws(() => verifySnapshot(epoch1, 1, forgedCheckpoint, carol1), /signed checkpoint/u);
+  console.log('Carol enrolled mid-epoch. Rolling Append, signed prefix, rollback and tamper checks passed');
+
+  const requests = new Map();
+  const communityFetch = async (url, options) => {
+    if (options.body) {
+      const body = JSON.parse(options.body);
+      assert(!Object.hasOwn(body, 'board_key'));
+      requests.set(new URL(url).pathname, body);
+    }
+    return memberFetch(url, options);
+  };
+  const boardKey1 = retry.board_key;
+  const aliceCommunity = communityClient(config, epoch1, alice.entropy, boardKey1, communityFetch);
+  const bobCommunity = communityClient(config, epoch1, bob.entropy, bobSigned.board_key, communityFetch);
+  const carolBoardKey = (await issueMember(config, epoch1, carol.entropy, carol.pseudonym_id, memberFetch)).board_key;
+  const carolCommunity = communityClient(config, epoch1, carol.entropy, carolBoardKey, communityFetch);
+  const coordinator = (route, body) => memberAPI(coord.url, '/v1/' + route, body);
+  const postFields = { category: 'Mentorship', title: 'Portfolio critique circle', body: 'Trade feedback on three draft case studies.' };
+  communitySecrets.push(...Object.values(postFields));
+  const { post_id } = await aliceCommunity.postBoard(postFields);
+  const postRequest = requests.get('/v1/board/posts');
+  assert(await verifyProof(postRequest.proof));
+  const [alicePost] = await aliceCommunity.board();
+  const [bobPost] = await bobCommunity.board();
+  assert.deepEqual(alicePost, { ...bobPost, own: true });
+  assert.equal(bobPost.own, false);
+  assert.equal(alicePost.post_id, post_id);
+  for (const [key, value] of Object.entries(postFields)) assert.equal(alicePost[key], value);
+
+  const rejectPost = (changes, status, message) =>
+    assert.rejects(coordinator('board/posts', { ...postRequest, ...changes }), expectHttp(status, message));
+  await rejectPost({ proof: { ...postRequest.proof, points: Array(8).fill('0') } }, 403, /Invalid Semaphore proof/u);
+  await rejectPost({ proof: { ...postRequest.proof, scope: '1' } }, 403, /scope or message/u);
+  await rejectPost({ proof: { ...postRequest.proof, message: '1' } }, 403, /scope or message/u);
+  await rejectPost({ slot: 4 }, 400, /slot/u);
+  await rejectPost({ period: '2000-01-01' }, 400, /period/u);
+  await rejectPost({ ciphertext_hex: (postRequest.ciphertext_hex[0] === '0' ? '1' : '0') + postRequest.ciphertext_hex.slice(1) },
+    403, /scope or message/u);
+  const staleProof = await proveMembership(alice.entropy, D, 1, first.members, postRequest.proof.message, postRequest.proof.scope);
+  assert(await verifyProof(staleProof));
+  await rejectPost({ proof: staleProof }, 403, /latest sealed root/u);
+  await rejectPost({}, 409, /^Already spent$/u);
+  assert.equal((await coordinator('epochs/1/board')).length, 1);
+
+  // A duplicate object ID rolls back the nullifier claimed for the unused slot.
+  const nextScope = scopeHash(D, 1, 'request', postRequest.period, 1);
+  const nextProof = await proveMembership(alice.entropy, D, 1, rolling.members, postRequest.proof.message, nextScope);
+  await rejectPost({ slot: 1, proof: nextProof }, 409, /Object ID/u);
+  assert.equal(coord.query('SELECT COUNT(*) AS n FROM nullifiers').n, 1);
+  console.log('Real Groth16 board proof, encrypted reads, forged signals, stale roots and atomic nullifier rollback passed');
+
+  const responseText = 'I can review the interaction design case study Wednesday.';
+  communitySecrets.push(responseText);
+  const { response_id } = await bobCommunity.respond(bobPost, responseText);
+  const responseRequest = requests.get('/v1/responses');
+  assert(await verifyProof(responseRequest.proof));
+  assert(!Object.hasOwn(responseRequest, 'post_id'));
+  const [responseRow] = await coordinator('epochs/1/responses');
+  assert.equal(responseRow.response_id, response_id);
+  assert(!Object.hasOwn(responseRow, 'post_id'));
+  assert(!JSON.stringify(responseRow).includes(post_id));
+  assert(!Object.hasOwn(coord.query('SELECT * FROM responses'), 'post_id'));
+  const [response] = await aliceCommunity.responses([alicePost]);
+  assert.equal(response.post_id, post_id);
+  assert.equal(response.response_id, response_id);
+  assert.equal(response.text, responseText);
+  assert.deepEqual(await carolCommunity.responses([{ ...alicePost, own: true }]), []);
+
+  const requester = aliceCommunity.introduction(alicePost, response);
+  const responder = bobCommunity.introduction(bobPost);
+  assert.equal(requester.hid, responder.hid);
+  const contacts = ['alice@example.com', 'bob@example.com'];
+  communitySecrets.push(...contacts);
+  const noPackages = async (expected) => {
+    const status = await aliceCommunity.status(requester);
+    assert.equal(status.committed, 0);
+    assert(!Object.hasOwn(status, 'req_package'));
+    assert(!Object.hasOwn(status, 'resp_package'));
+    for (const [field, value] of Object.entries(expected)) assert.equal(status[field], value);
+    return status;
+  };
+  assert.equal((await aliceCommunity.deposit(requester, contacts[0])).committed, 0);
+  const halfDeposit = await noPackages({ has_req_deposit: true, has_resp_deposit: false });
+  await assert.rejects(aliceCommunity.accept(requester, halfDeposit), expectHttp(409, /must deposit/u));
+  assert.equal((await bobCommunity.deposit(responder, contacts[1])).committed, 0);
+  const enter = requests.get('/v1/intros/deposit');
+  assert(await verifyProof(enter.proof));
+  assert(!Object.hasOwn(enter, 'post_id'));
+  const bothDeposited = await noPackages({ has_req_deposit: true, has_resp_deposit: true });
+  await assert.rejects(bobCommunity.ack(responder), expectHttp(409, /must accept/u));
+  assert.equal((await aliceCommunity.accept(requester, bothDeposited)).committed, 0);
+  const halfAccept = await noPackages({ req_accepted: 1, resp_accepted: 0 });
+  await assert.rejects(coordinator('intros/accept', { ...requests.get('/v1/intros/accept'), role: 'responder' }),
+    expectHttp(403, /signature/u));
+  assert.equal((await bobCommunity.accept(responder, halfAccept)).committed, 1);
+  const committed = await aliceCommunity.status(requester);
+  assert.equal(committed.committed, 1);
+  assert.equal(await aliceCommunity.reveal(requester, committed), contacts[1]);
+  assert.equal(await bobCommunity.reveal(responder, committed), contacts[0]);
+  privacy();
+  await aliceCommunity.ack(requester);
+  const ackedOnce = await bobCommunity.status(responder);
+  assert.equal(ackedOnce.req_acked, 1);
+  assert(ackedOnce.req_package);
+  assert(!Object.hasOwn(ackedOnce, 'resp_package'));
+  await bobCommunity.ack(responder);
+  const acked = await aliceCommunity.status(requester);
+  assert.equal(acked.resp_acked, 1);
+  assert(!Object.hasOwn(acked, 'req_package'));
+  assert(!Object.hasOwn(acked, 'resp_package'));
+  const escrowed = coord.query('SELECT * FROM intros WHERE hid = ?', requester.hid);
+  for (const role of ['req', 'resp']) {
+    for (const field of ['ephem_pub', 'iv_hex', 'ciphertext_hex']) assert.equal(escrowed[role + '_' + field], null);
+  }
+  console.log('Anonymous response, trial decryption, mutual introduction commitment and signed package deletion passed');
+
+  const question = 'Which space should host our next meetup?';
+  const options = ['Rooftop greenhouse', 'Library makerspace'];
+  communitySecrets.push(question, ...options);
+  const { poll_id } = await aliceCommunity.createPoll(question, options);
+  assert(await verifyProof(requests.get('/v1/polls').proof));
+  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, tallies: [0, 0], total_votes: 0 }]);
+  await aliceCommunity.vote(poll_id, 0);
+  const aliceVote = requests.get('/v1/polls/vote');
+  assert(await verifyProof(aliceVote.proof));
+  await assert.rejects(coordinator('polls/vote', { ...aliceVote, option_index: 1 }), expectHttp(403, /scope or message/u));
+  await assert.rejects(coordinator('polls/vote', { ...aliceVote, option_index: 2 }), expectHttp(400, /out of range/u));
+  const bobVote = { epoch: 1, poll_id, option_index: 1, proof: await proveMembership(bob.entropy, D, 1, rolling.members,
+    voteMessage(D, 1, poll_id, 1), pollScope(D, 1, poll_id)) };
+  const bobVotes = await Promise.allSettled([coordinator('polls/vote', bobVote), coordinator('polls/vote', bobVote)]);
+  assert.equal(bobVotes.filter(result => result.status === 'fulfilled').length, 1);
+  expectHttp(409, /^Already spent$/u)(bobVotes.find(result => result.status === 'rejected').reason);
+  assert(await verifyProof(bobVote.proof));
+  assert.notEqual(aliceVote.proof.nullifier, bobVote.proof.nullifier);
+  await assert.rejects(aliceCommunity.vote(poll_id, 1), expectHttp(409, /^Already spent$/u));
+  assert.equal(requests.get('/v1/polls/vote').proof.nullifier, aliceVote.proof.nullifier);
+  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, tallies: [1, 1], total_votes: 2 }]);
+  assert.equal(coord.query('SELECT COUNT(*) AS n FROM votes').n, 2);
+  privacy();
+  console.log('Encrypted poll definitions, anonymous votes, stable per-poll nullifiers and live tallies passed');
+
+  const escrow = (await steward('escrow')).find(blob => blob.blob_id === bob.escrow.blob_id);
+  const proofs = setup.shares.map(share => makeDecryptionShare(D, escrow, share));
+  const publicShares = setup.shares.map(({ index, publicShare }) => ({ index, publicShare }));
+  await assert.rejects(decryptEscrow(D, escrow, proofs.slice(0, 2), publicShares), /three steward shares/u);
+  const expected = { person_ref: bob.person_ref, pseudonym_id: bob.pseudonym_id };
+  for (const [i, firstShare] of proofs.entries()) {
+    for (const [offset, secondShare] of proofs.slice(i + 1).entries()) {
+      for (const thirdShare of proofs.slice(i + offset + 2)) {
+        assert.deepEqual(await decryptEscrow(D, escrow, [firstShare, secondShare, thirdShare], publicShares), expected);
+      }
+    }
+  }
+  const quorum = [proofs[0], proofs[2], proofs[4]];
+  const recovered = await decryptEscrow(D, escrow, quorum, publicShares);
+  const forgedShare = { ...quorum[0], z: quorum[0].z === '1' ? '2' : '1' };
+  await assert.rejects(decryptEscrow(D, escrow, [forgedShare, ...quorum.slice(1)], publicShares), /Invalid DLEQ proof/u);
+  await assert.rejects(decryptEscrow(D, escrow, [quorum[0], quorum[0], quorum[1]], publicShares), /Duplicate steward/u);
+  const changedCiphertext = { ...escrow, iv_hex: escrow.iv_hex === '00'.repeat(12) ? '11'.repeat(12) : '00'.repeat(12) };
+  await assert.rejects(decryptEscrow(D, changedCiphertext, quorum, publicShares), /Invalid DLEQ proof/u);
+  const quorumShares = [setup.shares[0], setup.shares[2], setup.shares[4]];
+  const revokeSigs = quorumShares.map(share => signRevocation(D, recovered.pseudonym_id, share));
+  await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id }), expectHttp(400, /fields/u));
+  await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: revokeSigs.slice(0, 2) }),
+    expectHttp(403, /three steward revocation signatures/u));
+  await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: [revokeSigs[0], revokeSigs[0], revokeSigs[1]] }),
+    expectHttp(403, /Duplicate steward/u));
+  await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: [{ ...revokeSigs[0], z: revokeSigs[0].z === '1' ? '2' : '1' }, ...revokeSigs.slice(1)] }),
+    expectHttp(403, /Invalid steward revocation signature/u));
+  await assert.rejects(steward('revoke', { pseudonym_id: alice.pseudonym_id, signatures: revokeSigs }),
+    expectHttp(403, /Invalid steward revocation signature/u));
+  await steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: revokeSigs });
+  await assert.rejects(sendIssue(bobIssue), expectHttp(403, /^revoked$/u));
+  console.log('All ten steward quorums recovered Bob. Two shares, duplicates, forged DLEQ and unsigned revocations were rejected');
+
+  const opened = await steward('open-epoch', { epoch: 2 });
+  assert.deepEqual(await steward('open-epoch', { epoch: 2 }), opened);
+  const epoch2 = await getManifest(config, memberFetch);
+  assert.equal(epoch2.active_epoch, 2);
+  assert.notEqual(epoch2.epochs[1].key_id, epoch2.epochs[0].key_id);
+  await assert.rejects(coordinatorAdmin('epochs', { epoch: 2, spki: epoch2.epochs[0].spki }),
+    expectHttp(409, /already pinned/u));
+  assert.deepEqual((await snapshot(1)).checkpoint, rolling.checkpoint);
+  assert.equal(await redeem({ ...alice1, epoch: 2 }), 'invalid');
+  assert.equal(await redeem(alice1), 'already-enrolled');
+
+  for (const person of [alice, carol]) {
+    const member = await lookupMember(config, person.entropy, memberFetch);
+    assert.equal(member.standing, 'active');
+    assert.notEqual(membershipCommitment(person.entropy, D, 2), membershipCommitment(person.entropy, D, 1));
+    assert.equal((await enrollMember(config, epoch2, person.entropy, member.pseudonym_id, memberFetch)).status, 'accepted');
+  }
+  assert.equal((await lookupMember(config, bob.entropy, memberFetch)).standing, 'revoked');
+  await assert.rejects(enrollMember(config, epoch2, bob.entropy, bob.pseudonym_id, memberFetch), expectHttp(403, /^revoked$/u));
+  assert.equal((await seal(2)).added, 2);
+  assert.equal((await checkMembership(config, epoch2, alice.entropy, 2, null, memberFetch)).included, true);
+  assert.equal((await checkMembership(config, epoch2, carol.entropy, 2, null, memberFetch)).included, true);
+  const excluded = await checkMembership(config, epoch2, bob.entropy, 2, null, memberFetch);
+  assert.equal(excluded.included, false);
+  assert.equal(excluded.count, 2);
+  const boardKey2 = (await issueMember(config, epoch2, alice.entropy, alice.pseudonym_id, memberFetch)).board_key;
+  assert.notEqual(boardKey2, boardKey1);
+  await assert.rejects(issueMember(config, epoch2, bob.entropy, bob.pseudonym_id, memberFetch), expectHttp(403, /^revoked$/u));
+  const alice2Community = communityClient(config, epoch2, alice.entropy, boardKey2, communityFetch);
+  const bob2Community = communityClient(config, epoch2, bob.entropy, boardKey1, communityFetch);
+  const nextPost = { category: 'Housing', title: 'October short-term sublet', body: 'A quiet furnished room near the green line.' };
+  communitySecrets.push(...Object.values(nextPost));
+  await alice2Community.postBoard(nextPost);
+  assert.equal((await alice2Community.board())[0].title, nextPost.title);
+  assert.deepEqual(await bob2Community.board(), []);
+  await assert.rejects(bob2Community.postBoard(nextPost), /absent from the sealed epoch/u);
+  const { members: members2 } = await snapshot(2);
+  const period2 = utcPeriod();
+  await assert.rejects(proveMembership(bob.entropy, D, 2, members2, messageHash(D, 2, 'request', 'x'),
+    scopeHash(D, 2, 'request', period2, 0)), /absent from the sealed epoch/u);
+  await rejectPost({}, 409, /Epoch is not active/u);
+  const directoryRows = await steward('members');
+  assert.deepEqual(directoryRows.find(person => person.pseudonym_id === bob.pseudonym_id).issued_epochs, [1]);
+  assert.deepEqual(directoryRows.find(person => person.pseudonym_id === carol.pseudonym_id).issued_epochs, [1, 2]);
+  console.log('Epoch 2 cutover, pinned distinct RSA key, independent commitments and Bob’s exclusion passed');
+
+  await coord.close();
+  services[1] = await startCoordinator({
+    dataDir: join(root, 'coordinator'), D, clientOrigin: pwa.url, stewardOrigin: directory.url,
+    stewardPubkey: publicKey(adminSeed), bind: new URL(coord.url).host,
+  });
+  assert.deepEqual((await snapshot(1)).checkpoint, rolling.checkpoint);
+  const restored = decodePhrase(alice.phrase);
+  assert.equal(directoryIdentity(restored, D).auth_pubkey, alice.auth_pubkey);
+  assert.equal((await lookupMember(config, restored, memberFetch)).pseudonym_id, alice.pseudonym_id);
+  for (const epoch of [1, 2]) assert((await checkMembership(config, epoch2, restored, epoch, null, memberFetch)).included);
+  assert.equal((await issuance({ ...alice, entropy: restored }, epoch1)).blind.blinded_msg, aliceIssue.blind.blinded_msg);
+  const restoredKey = (await issueMember(config, epoch2, restored, alice.pseudonym_id, memberFetch)).board_key;
+  assert.equal(restoredKey, boardKey2);
+  const restoredCommunity = communityClient(config, epoch2, restored, restoredKey, communityFetch);
+  assert.equal((await restoredCommunity.board())[0].own, true);
+  for (const [object_type, object_id, route] of [
+    ['board_post', post_id, 'board'], ['poll', poll_id, 'polls'],
+  ]) {
+    const hidden = await steward('hide', { epoch: 1, object_type, object_id });
+    assert.equal(hidden.hidden, true);
+    assert.deepEqual(await coordinator('epochs/1/' + route), []);
+  }
+  privacy();
+  console.log('Coordinator restart, phrase-only restore, signed moderation and final schema, row and WAL privacy checks passed');
+  console.log('All end-to-end assertions passed');
+} finally {
+  try {
+    await Promise.all(services.map(service => service.close ? service.close() : new Promise(resolve => {
+      service.server.close(() => {
+        service.db?.close();
+        resolve();
+      });
+      service.server.closeAllConnections();
+    })));
+  } finally {
+    await terminateZk();
+  }
+}

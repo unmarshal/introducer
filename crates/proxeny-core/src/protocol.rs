@@ -5,17 +5,17 @@ pub use community::{EncryptedWrite, IntroDeposit, ObjectKind, PollVote};
 
 use ark_bn254::{Fq, Fr};
 use ark_ff::{BigInt, PrimeField};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
+    Rejection,
     crypto::{
-        canonical, canonical_decimal, digest, hash_value, is_hex, parse_epoch_key, unhex,
-        valid_epoch, valid_public_key, verify_value, EpochKey, MAX_SAFE_INTEGER, RSA_BYTES,
+        EpochKey, MAX_SAFE_INTEGER, RSA_BYTES, canonical, canonical_decimal, digest, hash_value,
+        is_hex, parse_epoch_key, unhex, valid_epoch, valid_public_key, verify_value,
     },
     groth16,
-    tree::{epoch_manifest, Commitment, Epoch, History, MAX_ENTRIES, MAX_LEAVES},
-    Rejection,
+    tree::{Commitment, Epoch, History, MAX_ENTRIES, MAX_LEAVES, epoch_manifest},
 };
 
 pub fn fields<'a>(
@@ -44,6 +44,10 @@ pub fn integer(value: &Value) -> Option<i64> {
     if n.fract() != 0.0 || n.abs() > MAX_SAFE_INTEGER as f64 {
         return None;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "checked integral and within MAX_SAFE_INTEGER"
+    )]
     Some(n as i64)
 }
 
@@ -58,19 +62,19 @@ impl EpochNumber {
         Ok(Self(number))
     }
 
-    pub fn get(self) -> i64 {
+    pub const fn get(self) -> i64 {
         self.0
     }
 }
 
 pub fn epoch(value: &Value) -> Result<EpochNumber, Rejection> {
     integer(value)
-        .ok_or(Rejection::bad("Invalid epoch"))
+        .ok_or_else(|| Rejection::bad("Invalid epoch"))
         .and_then(EpochNumber::new)
 }
 
 pub fn text<'a>(value: &'a Value, error: &'static str) -> Result<&'a str, Rejection> {
-    value.as_str().ok_or(Rejection::bad(error))
+    value.as_str().ok_or_else(|| Rejection::bad(error))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +84,7 @@ pub enum WriteAccess {
 }
 
 impl WriteAccess {
-    pub fn check(self) -> Result<(), Rejection> {
+    pub const fn check(self) -> Result<(), Rejection> {
         match self {
             Self::Writable => Ok(()),
             Self::Paused => Err(Rejection::new(402, "Writes are paused")),
@@ -88,7 +92,7 @@ impl WriteAccess {
     }
 }
 
-fn within_window(config: &Epoch, now: i64) -> bool {
+const fn within_window(config: &Epoch, now: i64) -> bool {
     config.opens <= now && now < config.closes
 }
 
@@ -102,7 +106,7 @@ pub enum Redemption {
 }
 
 impl Redemption {
-    pub fn status(&self) -> &'static str {
+    pub const fn status(&self) -> &'static str {
         match self {
             Self::Accept | Self::Retry => "accepted",
             Self::AlreadyEnrolled => "already-enrolled",
@@ -299,7 +303,7 @@ pub fn plan_epoch_registration(input: EpochRegistration<'_>) -> Result<EpochPlan
                     return Err(Rejection::new(
                         409,
                         "Epoch validity window is already pinned",
-                    ))
+                    ));
                 }
             }
         }
@@ -315,7 +319,8 @@ pub fn plan_epoch_registration(input: EpochRegistration<'_>) -> Result<EpochPlan
         if opens >= closes {
             return Err(invalid);
         }
-        if epoch != active + 1 || epoch > MAX_ENTRIES as i64 {
+        let max_entries = i64::try_from(MAX_ENTRIES).expect("MAX_ENTRIES fits i64");
+        if epoch != active + 1 || epoch > max_entries {
             return Err(Rejection::new(409, "Epochs must open in order"));
         }
         if input.key_availability == EpochKeyAvailability::Pinned {
@@ -567,14 +572,14 @@ impl Role {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Requester => "requester",
             Self::Responder => "responder",
         }
     }
 
-    pub fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             Self::Requester => 0,
             Self::Responder => 1,
@@ -721,7 +726,7 @@ pub(crate) enum RateLimitKind {
 }
 
 impl RateLimitKind {
-    fn policy(self) -> (&'static str, i64) {
+    const fn policy(self) -> (&'static str, i64) {
         match self {
             Self::Request => ("request", 4),
             Self::Respond => ("respond", 8),
@@ -842,9 +847,12 @@ pub fn nullifier_text(value: Fr) -> String {
 pub fn aggregate_poll_tallies(mut polls: Vec<Value>, votes: &[(String, usize, u64)]) -> Vec<Value> {
     let mut by_id = std::collections::BTreeMap::new();
     for (index, poll) in polls.iter_mut().enumerate() {
-        let count = poll["option_count"]
-            .as_u64()
-            .expect("stored poll option count") as usize;
+        let count = usize::try_from(
+            poll["option_count"]
+                .as_u64()
+                .expect("stored poll option count"),
+        )
+        .expect("option count fits usize");
         by_id.insert(
             poll["poll_id"].as_str().expect("stored poll ID").to_owned(),
             index,
@@ -932,9 +940,11 @@ mod tests {
         assert_eq!(mint.checkpoint[6], seal.checkpoint[6]);
         assert_eq!(mint.checkpoint[7], "2");
         assert_eq!(mint.checkpoint[8], "3");
-        assert!(plan_mid_epoch_mint("d", "f", state.clone(), 1)
-            .unwrap()
-            .is_none());
+        assert!(
+            plan_mid_epoch_mint("d", "f", state.clone(), 1)
+                .unwrap()
+                .is_none()
+        );
         let empty = plan_seal("d", "f", state, vec![]).unwrap();
         assert!(empty.update.is_none());
         assert_eq!(empty.checkpoint, append.checkpoint);

@@ -1,12 +1,12 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
+    Rejection,
     crypto::{digest, hash_value, is_hex, verify_value},
     groth16,
     protocol::{
         self, Envelope, EnvelopeKind, EpochNumber, Intro, IntroAction, RateLimitKind, Role,
     },
-    Rejection,
 };
 
 const CONTACT_SIZE: usize = 1024;
@@ -21,7 +21,7 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
-    pub fn id_field(self) -> &'static str {
+    pub const fn id_field(self) -> &'static str {
         match self {
             Self::Board => "post_id",
             Self::Response => "response_id",
@@ -30,7 +30,7 @@ impl ObjectKind {
         }
     }
 
-    fn budget(self) -> RateLimitKind {
+    const fn budget(self) -> RateLimitKind {
         match self {
             Self::Board => RateLimitKind::Request,
             Self::Response => RateLimitKind::Respond,
@@ -39,7 +39,7 @@ impl ObjectKind {
         }
     }
 
-    fn padded_size(self) -> usize {
+    const fn padded_size(self) -> usize {
         match self {
             Self::Board => 4096,
             Self::Response => 1024,
@@ -47,7 +47,7 @@ impl ObjectKind {
         }
     }
 
-    fn extra_fields(self) -> &'static [&'static str] {
+    const fn extra_fields(self) -> &'static [&'static str] {
         match self {
             Self::Board => &[],
             Self::Response => &["ephem_pub"],
@@ -365,7 +365,7 @@ pub fn hex_field<'a>(
     value
         .as_str()
         .filter(|v| is_hex(v, size))
-        .ok_or(Rejection::bad(error))
+        .ok_or_else(|| Rejection::bad(error))
 }
 
 fn write_epoch(body: &Value) -> Result<EpochNumber, Rejection> {

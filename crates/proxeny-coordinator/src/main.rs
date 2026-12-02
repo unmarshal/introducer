@@ -12,7 +12,7 @@ use proxeny_core::{
 };
 
 #[derive(Parser)]
-#[command(about = "Introducer community coordinator")]
+#[command(about = "Proxeny community coordinator")]
 struct Cli {
     #[command(subcommand)]
     command: Command,

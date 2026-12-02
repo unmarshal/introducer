@@ -2,11 +2,11 @@ use std::{error::Error as _, io::Write, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use axum::{
-    body::{to_bytes, Body, Bytes},
-    extract::{MatchedPath, Request},
-    http::{header, HeaderMap, Method, StatusCode, Uri},
-    response::Response,
     Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{MatchedPath, Request},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    response::Response,
 };
 use http_body_util::LengthLimitError;
 use hyper::server::conn::http1;
@@ -15,11 +15,11 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use proxeny_core::{
-    crypto::{canonical_decimal, is_hex},
-    protocol::{community::TAG_BYTES, AdminRequest, EpochNumber},
     Rejection,
+    crypto::{canonical_decimal, is_hex},
+    protocol::{AdminRequest, EpochNumber, community::TAG_BYTES},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Semaphore, task, time};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -60,14 +60,14 @@ pub enum Access {
 }
 
 impl Access {
-    pub fn method(self) -> Method {
+    pub const fn method(self) -> Method {
         match self {
             Self::Read(_) => Method::GET,
             Self::ClientWrite | Self::StewardWrite => Method::POST,
         }
     }
 
-    pub fn origin_policy(self) -> CorsOriginPolicy {
+    pub const fn origin_policy(self) -> CorsOriginPolicy {
         match self {
             Self::Read(policy) => policy,
             Self::ClientWrite => CorsOriginPolicy::Client,
@@ -75,7 +75,7 @@ impl Access {
         }
     }
 
-    fn preflight_headers(self) -> &'static str {
+    const fn preflight_headers(self) -> &'static str {
         match self {
             Self::Read(_) | Self::ClientWrite => "Content-Type",
             Self::StewardWrite => ALLOWED_ADMIN_HEADERS,
@@ -100,6 +100,7 @@ impl CorsOriginPolicy {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct RoutePath<'a> {
     pattern: &'a str,
     raw: &'a str,
@@ -119,12 +120,15 @@ impl<'a> RoutePath<'a> {
         self.pattern
             .split('/')
             .zip(self.raw.split('/'))
-            .find_map(|(segment, raw)| (segment == name).then_some(raw))
+            .find_map(|(segment, raw)| {
+                let parameter = segment.strip_prefix('{')?.strip_suffix('}')?;
+                (parameter == name).then_some(raw)
+            })
             .expect("parameter in matched route")
     }
 }
 
-pub fn route_not_found() -> Rejection {
+pub const fn route_not_found() -> Rejection {
     Rejection::new(404, "Route not found")
 }
 
@@ -140,7 +144,7 @@ pub async fn blocking_response(work: impl FnOnce() -> Response + Send + 'static)
     // Store locks, SQLite and proof verification must stay off the async workers.
     match task::spawn_blocking(work).await {
         Ok(response) => response,
-        Err(error) => error_response(error.into()),
+        Err(error) => error_response(&error.into()),
     }
 }
 
@@ -151,7 +155,7 @@ async fn read_body(body: Body) -> Result<Bytes, Rejection> {
         Ok(Err(error))
             if error
                 .source()
-                .is_some_and(|source| source.is::<LengthLimitError>()) =>
+                .is_some_and(<dyn std::error::Error>::is::<LengthLimitError>) =>
         {
             Err(Rejection::new(413, "Request is too large"))
         }
@@ -318,12 +322,13 @@ pub fn with_cors(mut response: Response, origin: OriginCheck) -> Response {
 }
 
 pub fn value_response(value: Result<Value>) -> Response {
-    value
-        .map(|value| json_response(200, value))
-        .unwrap_or_else(error_response)
+    value.map_or_else(
+        |error| error_response(&error),
+        |value| json_response(200, &value),
+    )
 }
 
-pub fn json_response(status: u16, value: Value) -> Response {
+pub fn json_response(status: u16, value: &Value) -> Response {
     let response = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
@@ -349,18 +354,18 @@ fn with_security_headers(mut response: Response) -> Response {
     response
 }
 
-pub fn error_response(error: anyhow::Error) -> Response {
+pub fn error_response(error: &anyhow::Error) -> Response {
     // A rejection with additional context is a failed server invariant.
     if let Some(error) = error
         .chain()
         .next()
         .and_then(|e| e.downcast_ref::<Rejection>())
     {
-        return json_response(error.status, json!({"error": error.message}));
+        return json_response(error.status, &json!({"error": error.message}));
     }
     eprintln!("Coordinator request failed: {error:#}");
     json_response(
         StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-        json!({"error": "Internal service error"}),
+        &json!({"error": "Internal service error"}),
     )
 }

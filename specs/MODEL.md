@@ -1,8 +1,8 @@
 # Event enrollment model — review packet
 
-Contract: [EVENT.md](EVENT.md). Run `bash ./run.sh` or `just models`.
+Contract: [EVENT.md](EVENT.md). Run `bash specs/check.sh` or `just models`.
 A local application now implements the event transitions; see
-[its integration and crash tests](../app/README.md). Those tests are not a formal
+[its integration and crash tests](https://github.com/unmarshal/proxeny/blob/epoch-0-archive/app/README.md). Those tests are not a formal
 implementation-refinement proof of this model.
 Superseded models were removed and remain available in Git at `34fc879`.
 
@@ -22,7 +22,7 @@ no tombstone deletion, and eventual progress rather than wall-clock guarantees.
 
 ## Reading the model
 
-Domain terms are in the [shared glossary](../UBIQUITOUS_LANGUAGE.md).
+Domain terms are in the [shared glossary](../docs/UBIQUITOUS_LANGUAGE.md).
 The following terms describe verification, not extra production components:
 
 | Term | Meaning here |

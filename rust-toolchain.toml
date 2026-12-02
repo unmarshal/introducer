@@ -1,0 +1,6 @@
+# Single source of truth for the Rust toolchain. The flake reads this file via
+# rust-overlay's `fromRustupToolchainFile`, so cargo inside and outside Nix agree.
+[toolchain]
+channel = "1.91.1"
+components = ["clippy", "rustfmt", "rust-src"]
+profile = "minimal"

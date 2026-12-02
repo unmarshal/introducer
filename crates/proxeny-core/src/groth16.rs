@@ -1,4 +1,4 @@
-// Exported from poc/artifacts/semaphore-16.zkey and compared to proof v4.14.0.
+// Exported from pwa/artifacts/semaphore-16.zkey and compared to proof v4.14.0.
 const ALPHA_1: [&str; 2] = [
     "16428432848801857252194528405604668803277877773566238944394625302971855135431",
     "16846502678714586896801519656441059708016666274385668027902869494772365009666",
@@ -60,7 +60,7 @@ use std::sync::OnceLock;
 
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ff::{BigInt, BigInteger, PrimeField};
-use ark_groth16::{prepare_verifying_key, Groth16, PreparedVerifyingKey, Proof, VerifyingKey};
+use ark_groth16::{Groth16, PreparedVerifyingKey, Proof, VerifyingKey, prepare_verifying_key};
 use tiny_keccak::{Hasher, Keccak};
 
 use super::{crypto::decimal_less_than, tree::FIELD};

@@ -1,8 +1,9 @@
 [package]
 name = "proxeny-coordinator"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
 proxeny-core = { path = "../proxeny-core" }
@@ -20,3 +21,6 @@ rusqlite = { version = "=0.32.1", features = ["bundled"] }
 serde_json = { version = "=1.0.145", features = ["float_roundtrip", "preserve_order"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "time", "sync"] }
 url = "2.5"
+
+[lints]
+workspace = true

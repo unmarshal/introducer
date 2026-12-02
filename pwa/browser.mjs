@@ -1,0 +1,352 @@
+import {
+  canonical, decodePhrase, derive, directoryIdentity, generatePhrase, hex, isHex, randomBytes, unhex, utf8ToBytes,
+} from '../sdk/crypto.mjs';
+import { api, ApiError, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
+import { trustManifest } from '../sdk/history.mjs';
+import { byId, message, node } from '../sdk/ui.mjs';
+import { openPins, readPin, savePin } from './pins.mjs';
+import { communityUi } from './community-ui.mjs';
+
+let config;
+let pins;
+let entropy;
+let confirmation;
+let busy = false;
+let communityBusy = false;
+let redeemedEpoch = null;
+let storageKey;
+let community;
+let communityEpoch;
+let keepOnDevice = false;
+const boardKeys = new Map();
+const locked = () => !entropy;
+const restoreButton = byId('restore').querySelector('button[type=submit]');
+function badge(text, warning = false) {
+  byId('badge').textContent = text;
+  byId('badge').classList.toggle('warn', warning);
+}
+function storedWrap() {
+  return localStorage.getItem(storageKey);
+}
+function passwordUnlockEnabled() {
+  return !Array.isArray(config?.unlockMethods) || config.unlockMethods.includes('password');
+}
+function showUnlock() {
+  if (!passwordUnlockEnabled()) {
+    byId('unlock').hidden = true;
+    return;
+  }
+  try { byId('unlock').hidden = !storedWrap(); }
+  catch { byId('unlock').hidden = true; }
+}
+function resetPhraseForm() {
+  byId('phrase').value = '';
+  byId('backup').hidden = true;
+  byId('words').replaceChildren();
+  byId('restore').hidden = false;
+  byId('unlock').hidden = true;
+  restoreButton.textContent = 'Restore phrase';
+}
+function activate(material, saved = false) {
+  entropy = material;
+  keepOnDevice = saved;
+  resetPhraseForm();
+  const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
+  seed.fill(0);
+  byId('auth-key').value = auth_pubkey;
+  byId('access').hidden = true;
+  byId('identity').hidden = false;
+  byId('renew').disabled = false;
+  community.unlock();
+  badge('Checking membership…');
+  void refresh();
+}
+function lock() {
+  if (busy || communityBusy || locked()) return;
+  entropy.fill(0);
+  entropy = undefined;
+  keepOnDevice = false;
+  boardKeys.clear();
+  communityEpoch = undefined;
+  community.lock();
+  redeemedEpoch = null;
+  byId('identity').hidden = true;
+  byId('auth-key').value = '';
+  byId('pseudonym').textContent = 'Awaiting registration';
+  byId('access').hidden = false;
+  byId('history').replaceChildren();
+  byId('active-epoch').textContent = '';
+  byId('history-empty').textContent = 'Unlock to verify signed checkpoints and check your inclusion.';
+  byId('history-empty').hidden = false;
+  byId('pin-note').hidden = true;
+  byId('renew').disabled = true;
+  byId('save').reset();
+  showUnlock();
+  badge('Locked');
+  message('');
+}
+async function wrappingKey(passphrase, salt, usage) {
+  const material = await crypto.subtle.importKey('raw', utf8ToBytes(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
+    material, { name: 'AES-GCM', length: 256 }, false, [usage]);
+}
+const wrapContext = () => canonical(['proxeny-device-wrap-v1', config.deploymentId, config.manifestFingerprint]);
+
+async function cachedBoardKey(epoch, boardKey) {
+  const context = ['proxeny-board-cache-v1', config.deploymentId, config.manifestFingerprint, String(epoch)];
+  const key = derive(entropy, context, 32);
+  const id = storageKey + ':board:' + byId('auth-key').value + ':' + epoch;
+  try {
+    if (boardKey) {
+      if (!keepOnDevice) return;
+      const box = await encryptPadded(key, boardKey, 80, context);
+      localStorage.setItem(id, JSON.stringify(box));
+      return;
+    }
+    const saved = localStorage.getItem(id);
+    if (saved) {
+      const recovered = await decryptPadded(key, JSON.parse(saved), 80, context);
+      if (isHex(recovered, 32)) return recovered;
+    }
+  } catch { /* An unavailable cache can be recovered through issuance. */ }
+  finally { key.fill(0); }
+}
+
+async function pinRoster(manifest) {
+  const key = manifest.D + ':roster';
+  for (;;) {
+    const previous = await readPin(pins, key);
+    const fingerprints = manifest.epochs.map(epoch => epoch.fingerprint);
+    const active = manifest.active_epoch ?? 0;
+    if (previous !== null) {
+      const pin = trustManifest(config, JSON.parse(previous));
+      if ((pin.active_epoch ?? 0) > active ||
+          pin.epochs.some(({ fingerprint }, i) => fingerprint !== fingerprints[i])) {
+        throw new Error('Deployment or epoch roster changed behind a local pin.');
+      }
+    }
+    const saved = await savePin(pins, key, previous, JSON.stringify(manifest));
+    if (saved !== 'retry') return saved === 'saved';
+  }
+}
+async function checkAndPin(manifest, epoch) {
+  const key = manifest.D + ':epoch:' + epoch;
+  for (;;) {
+    const previous = await readPin(pins, key);
+    const pin = previous === null ? null : JSON.parse(previous);
+    if (previous !== null && !pin) throw new Error('Invalid saved checkpoint.');
+    const result = await checkMembership(config, manifest, entropy, epoch, pin);
+    const saved = await savePin(pins, key, previous, JSON.stringify(result.checkpoint));
+    if (saved !== 'retry') return { epoch, ...result, persisted: saved === 'saved' };
+  }
+}
+function renderHistory(results, active) {
+  byId('active-epoch').textContent = active ? 'Current epoch ' + active : 'No active epoch';
+  byId('history-empty').hidden = results.length > 0;
+  byId('history-empty').textContent = 'No active epoch is available yet.';
+  byId('history').replaceChildren(...results.map(result => {
+    const row = node('li');
+    const details = node('div');
+    const checkpoint = node('small', result.count + ' sealed · Checkpoint ' + result.checkpointId.slice(0, 12), 'muted');
+    checkpoint.title = result.checkpointId;
+    details.append(node('strong', 'Epoch ' + result.epoch), checkpoint);
+    row.append(details, node('span', result.included ? 'Verified inclusion' : 'Leaf absent', 'badge'));
+    return row;
+  }));
+}
+async function refresh(manual = false) {
+  if (locked() || busy) return;
+  busy = true;
+  byId('renew').disabled = true;
+  byId('lock').disabled = true;
+  try {
+    const manifest = await getManifest(config);
+    const rosterPinned = await pinRoster(manifest);
+    const active = manifest.active_epoch;
+    if (communityEpoch !== active) {
+      communityEpoch = undefined;
+      community.update(undefined, active);
+    }
+    const results = await Promise.all(manifest.epochs.filter(({ epoch }) => epoch <= active)
+      .map(({ epoch }) => checkAndPin(manifest, epoch)));
+    renderHistory(results, active);
+    const persisted = rosterPinned && results.every(result => result.persisted);
+    byId('pin-note').textContent = persisted ? 'Verified checkpoints are pinned on this device.' :
+      'Local pin storage is unavailable. Verification applies to the history just fetched.';
+    byId('pin-note').hidden = false;
+    if (!active) {
+      badge('Waiting for an epoch');
+      return;
+    }
+
+    const current = results.at(-1);
+    const included = current.included;
+    const status = included
+      ? (results.slice(0, -1).some(result => result.included) ? 'Renewed in Epoch ' : 'Enrolled in Epoch ') + active
+      : null;
+    const member = await lookupMember(config, entropy);
+    byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
+    if (included) {
+      badge(status);
+      message(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
+      if (!boardKeys.has(active)) {
+        let key = await cachedBoardKey(active);
+        if (!key && member.standing === 'active') {
+          ({ board_key: key } = await issueMember(config, manifest, entropy, member.pseudonym_id));
+          await cachedBoardKey(active, key);
+        }
+        if (key) boardKeys.set(active, key);
+      }
+      if (boardKeys.has(active) && communityEpoch !== active) {
+        communityEpoch = active;
+        const client = communityClient(config, manifest, entropy, boardKeys.get(active), undefined,
+          { membership: () => checkAndPin(manifest, active) });
+        community.update(client, active);
+      }
+    } else if (member.standing === 'unregistered') {
+      badge('Awaiting onboarding');
+      message('Share your public key with the registrar to activate enrollment.');
+    } else if (member.standing === 'revoked') {
+      badge('Revoked — excluded from Epoch ' + active, true);
+      message('');
+    } else {
+      let redemption = 'accepted';
+      if (manual || redeemedEpoch !== active) {
+        try {
+          const result = await enrollMember(config, manifest, entropy, member.pseudonym_id);
+          redemption = result.status;
+          boardKeys.set(active, result.board_key);
+          await cachedBoardKey(active, result.board_key);
+        }
+        catch (error) {
+          if (error instanceof ApiError && error.status === 403 && error.message === 'revoked') {
+            badge('Revoked — excluded from Epoch ' + active, true);
+            return;
+          }
+          throw error;
+        }
+      }
+      if (redemption !== 'accepted' && redemption !== 'already-enrolled') throw new Error('Redemption returned ' + redemption);
+      redeemedEpoch = active;
+      badge('Awaiting seal · Epoch ' + active);
+      message('Redemption received. Membership will appear after the next Coordinator seal.');
+    }
+  } catch (error) {
+    badge('Membership check interrupted', true);
+    message(error.message, true);
+  } finally {
+    busy = false;
+    byId('renew').disabled = locked();
+    byId('lock').disabled = communityBusy;
+  }
+}
+
+byId('generate').addEventListener('click', () => {
+  confirmation?.fill(0);
+  const phrase = generatePhrase();
+  confirmation = decodePhrase(phrase);
+  byId('words').replaceChildren(...phrase.split(' ').map(word => node('li', word)));
+  byId('backup').hidden = false;
+  byId('restore').hidden = true;
+  byId('unlock').hidden = true;
+  message('');
+});
+byId('confirm').addEventListener('click', () => {
+  resetPhraseForm();
+  restoreButton.textContent = 'Confirm phrase';
+  byId('phrase').focus();
+});
+byId('restore').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!locked() || busy) return;
+  try {
+    const material = decodePhrase(byId('phrase').value);
+    if (confirmation && !confirmation.every((byte, i) => byte === material[i])) {
+      material.fill(0);
+      throw new Error('These words do not match the generated phrase.');
+    }
+    confirmation?.fill(0);
+    confirmation = undefined;
+    message('');
+    activate(material);
+  } catch (error) {
+    message(error.message, true);
+  }
+});
+byId('unlock').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (!locked() || busy) return;
+  busy = true;
+  const input = byId('unlock-passphrase');
+  const passphrase = input.value;
+  input.value = '';
+  let material;
+  try {
+    const record = JSON.parse(storedWrap());
+    const salt = unhex(record.salt, 16);
+    const iv = unhex(record.iv, 12);
+    const key = await wrappingKey(passphrase, salt, 'decrypt');
+    const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: wrapContext() }, key, unhex(record.wrapped, 32));
+    material = new Uint8Array(bytes);
+    message('');
+  } catch {
+    message('Could not unlock saved membership. Check the passphrase or restore your recovery words.', true);
+  } finally {
+    busy = false;
+  }
+  if (material && locked()) activate(material, true);
+  else material?.fill(0);
+});
+byId('save').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (locked()) return;
+  const input = byId('save-passphrase');
+  const passphrase = input.value;
+  input.value = '';
+  const material = entropy;
+  try {
+    const salt = randomBytes(16);
+    const iv = randomBytes(12);
+    const key = await wrappingKey(passphrase, salt, 'encrypt');
+    if (material !== entropy) return;
+    const bytes = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: wrapContext() }, key, material);
+    if (material !== entropy) return;
+    localStorage.setItem(storageKey, JSON.stringify({ salt: hex(salt), iv: hex(iv), wrapped: hex(new Uint8Array(bytes)) }));
+    keepOnDevice = true;
+    await Promise.all([...boardKeys].map(([epoch, key]) => cachedBoardKey(epoch, key)));
+    if (material !== entropy) return;
+    message('Encrypted membership saved on this device.');
+  } catch (error) {
+    message(error.message, true);
+  }
+});
+byId('lock').addEventListener('click', lock);
+byId('renew').addEventListener('click', () => refresh(true));
+byId('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(byId('auth-key').value);
+    message('Public key copied.');
+  } catch {
+    byId('auth-key').select();
+    message('Public key selected. Copy it to share with the registrar.');
+  }
+});
+async function initialize() {
+  config = await api('', './community.json');
+  byId('community').textContent = config.communityName;
+  document.title = config.communityName + ' · Introducer';
+  pins = await openPins();
+  storageKey = 'introducer-wrap:' + config.deploymentId;
+  community = communityUi(config, working => {
+    communityBusy = working;
+    byId('lock').disabled = busy || communityBusy;
+  });
+  byId('generate').disabled = false;
+  restoreButton.disabled = false;
+  byId('save').hidden = !passwordUnlockEnabled();
+  showUnlock();
+  setInterval(() => void refresh(), 4000);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+await initialize().catch(error => message('Could not load community settings. ' + error.message, true));
