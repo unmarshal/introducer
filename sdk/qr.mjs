@@ -21,3 +21,5 @@ export function inviteQrSvg(url) {
   // Only integer module coordinates enter markup; no input text is interpolated.
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${extent} ${extent}" role="img" aria-label="Scan invitation" shape-rendering="crispEdges"><rect width="${extent}" height="${extent}" fill="white"/><path d="${cells.join('')}" fill="black"/></svg>`;
 }
+
+export const renderQrSvg = inviteQrSvg;

@@ -1,3 +1,4 @@
+import { adminUi } from './admin-ui.mjs';
 import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
 import { byId, node } from '../sdk/ui.mjs';
 import { buildIntroductionList, introductionId, parseRespondedPosts, respondedStorageKey, selectIntroduction } from './intro-list.mjs';
@@ -35,7 +36,7 @@ export function buildCommentTree(comments) {
   return roots;
 }
 
-const sections = ['membership', 'board', 'introductions', 'polls'];
+const sections = ['membership', 'board', 'introductions', 'polls', 'admin'];
 const enable = (id, value) => { byId(id).querySelector('button[type=submit]').disabled = !value; };
 function isTypingTarget(target) {
   if (!(target instanceof Element)) return false;
@@ -65,8 +66,11 @@ function formText(labelText, name, rows = 2) {
   return label;
 }
 
-export function communityUi(config, changeBusy) {
+export function communityUi(config, changeBusy, refreshMembership) {
   let selected = 'membership';
+  let memberRole = 'member';
+  let admin;
+  const adminPanel = adminUi({ run, getAdmin: () => admin, getCommunity: () => client, refreshMembership });
   let client;
   let introductions = [];
   let selectedIntroId;
@@ -115,6 +119,7 @@ export function communityUi(config, changeBusy) {
     notice.classList.toggle('error', error);
   }
   function select(section, focus = false) {
+    if (section === 'admin' && memberRole !== 'admin') section = 'membership';
     selected = section;
     if (unlocked) {
       try { sessionStorage.setItem(tabStorageKey, section); }
@@ -132,6 +137,7 @@ export function communityUi(config, changeBusy) {
       reloadSelected = true;
       return;
     }
+    if (section === 'admin') void run(adminPanel.load);
     if (section === 'membership' && client) void run(loadPersonas);
     if (section === 'board') void run(loadBoard);
     if (section === 'polls') void run(loadPolls);
@@ -142,9 +148,10 @@ export function communityUi(config, changeBusy) {
     tab.addEventListener('keydown', event => {
       const offsets = { ArrowRight: 1, ArrowLeft: -1 };
       let next;
-      if (Object.hasOwn(offsets, event.key)) next = (index + offsets[event.key] + tabs.length) % tabs.length;
+      const count = memberRole === 'admin' ? tabs.length : tabs.length - 1;
+      if (Object.hasOwn(offsets, event.key)) next = (index + offsets[event.key] + count) % count;
       else if (event.key === 'Home') next = 0;
-      else if (event.key === 'End') next = tabs.length - 1;
+      else if (event.key === 'End') next = count - 1;
       else return;
       event.preventDefault();
       select(sections[next], true);
@@ -234,6 +241,7 @@ export function communityUi(config, changeBusy) {
   }
 
   function canModerate() {
+    if (memberRole === 'admin') return true;
     return persona?.status === 'active' && persona.active_in_epoch
       && moderatorHashes.has(persona.persona_pk_hash);
   }
@@ -257,8 +265,20 @@ export function communityUi(config, changeBusy) {
       host.replaceChildren(controls);
     }
     footer.append(button(objectType === 'poll' ? 'Hide poll' : 'Hide', () => confirm('hide',
-      () => active.modHide(actor, { objectType, objectId })), 'secondary compact mod-control'));
+      () => memberRole === 'admin'
+        ? admin.adminHide({ epoch: visibleEpoch, objectType, objectId })
+        : active.modHide(actor, { objectType, objectId })), 'secondary compact mod-control'));
     if (author?.status !== 'active') return;
+    if (memberRole === 'admin') {
+      const isMod = moderatorHashes.has(author.persona_pk_hash);
+      const label = isMod ? 'Revoke mod' : 'Make mod';
+      footer.append(button(label, () => confirm(label.toLowerCase(), () => isMod
+        ? admin.adminRevokeModerator(author.persona_pk_hash)
+        : admin.adminGrantModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
+      footer.append(button('Mute @' + author.handle, () => confirm('mute',
+        () => admin.adminMutePersona(author.persona_pk_hash)), 'secondary compact mod-control'));
+      return;
+    }
     if (author.persona_pk_hash === actor.persona_pk_hash) return;
     if (moderatorHashes.has(author.persona_pk_hash)) return;
     footer.append(button('Mute @' + author.handle, () => confirm('mute',
@@ -858,7 +878,8 @@ export function communityUi(config, changeBusy) {
     }
     clearPendingG();
 
-    if (/^[1-4]$/u.test(event.key)) {
+    if (/^[1-5]$/u.test(event.key)) {
+      if (event.key === '5' && memberRole !== 'admin') return;
       event.preventDefault();
       select(sections[Number(event.key) - 1], true);
       return;
@@ -944,6 +965,20 @@ export function communityUi(config, changeBusy) {
   }, 5000);
 
   return {
+    setMemberRole(role, nextAdmin) {
+      const changed = memberRole !== role;
+      memberRole = role;
+      // Preserve the client reference during background membership refreshes.
+      if (changed || !admin) admin = nextAdmin;
+      byId('tab-admin').hidden = memberRole !== 'admin';
+      if (changed) {
+        if (role !== 'admin') {
+          adminPanel.clear();
+          for (const control of document.querySelectorAll('.mod-control, .mod-confirmation')) control.remove();
+        }
+        select(selected);
+      }
+    },
     unlock(memberAuthPubkey, tab = 'membership') {
       authPubkey = memberAuthPubkey;
       unlocked = true;
@@ -952,6 +987,10 @@ export function communityUi(config, changeBusy) {
       select(tab === 'restore' ? readSavedTab() : 'membership');
     },
     lock() {
+      memberRole = 'member';
+      admin = undefined;
+      byId('tab-admin').hidden = true;
+      adminPanel.clear();
       unlocked = false;
       try { sessionStorage.removeItem(tabStorageKey); }
       catch { /* Ignore unavailable sessionStorage. */ }

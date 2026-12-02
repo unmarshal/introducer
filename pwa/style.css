@@ -228,3 +228,21 @@ button.comment-toggle { padding: 7px 6px; font-size: .82rem; }
   color: var(--muted);
 }
 .mod-control { font-size: .75rem; }
+
+.admin-table { overflow-x: auto; }
+#admin-panel .card { min-width: 0; }
+#admin-panel table { width: 100%; min-width: 34rem; font-size: .85rem; }
+#admin-panel td { padding: .4rem; white-space: nowrap; }
+@media print {
+  :root:has(#admin-qr-cards .qr-card),
+  body:has(#admin-qr-cards .qr-card),
+  #admin-invites-card:has(.qr-card) { background: white; color: black; color-scheme: light; }
+  body:has(#admin-qr-cards .qr-card) > :not(main),
+  body:has(#admin-qr-cards .qr-card) main > :not(#admin-panel),
+  #admin-panel > :not(#admin-invites-card),
+  #admin-invites-card > :not(#admin-qr-cards) { display: none !important; }
+  body:has(#admin-qr-cards .qr-card) main,
+  #admin-panel:has(.qr-card), #admin-invites-card:has(.qr-card) {
+    display: block; margin: 0; padding: 0; border: 0; max-width: none;
+  }
+}

@@ -28,10 +28,12 @@
         <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1">Board</button>
         <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1">Introductions</button>
         <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1">Polls</button>
+        <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden>Admin</button>
       </nav>
       <button id="lock" type="button" class="secondary compact" hidden>Lock</button>
     </div>
     <p id="community-status" class="notice" role="status" hidden></p>
+    <p id="admin-invite-banner" class="notice" role="status" hidden>Admin invitation detected — unlock your membership to activate admin access.</p>
     <div class="layout" id="membership-panel" role="tabpanel" aria-labelledby="tab-membership">
       <div class="feed">
         <section class="card" id="access">
@@ -143,6 +145,40 @@
           <button type="submit" disabled>Publish encrypted poll</button>
         </form>
       </section>
+    </div>
+    <div class="layout" id="admin-panel" role="tabpanel" aria-labelledby="tab-admin" hidden>
+      <section class="card">
+        <div class="section-heading"><h2>Epoch &amp; Seal</h2><button id="admin-refresh" type="button" class="secondary compact">Refresh</button></div>
+        <p id="admin-epoch"></p><p id="admin-counts" class="muted"></p>
+        <div class="actions"><button id="admin-seal" type="button" disabled>Seal pending members</button><button id="admin-open" type="button" class="secondary">Open next epoch</button></div>
+        <div id="admin-epoch-confirm" class="actions inline-confirmation"></div>
+      </section>
+      <section class="card" id="admin-invites-card">
+        <h2>Invites &amp; QR cards</h2>
+        <form id="admin-mint-invites" class="stack">
+          <label>Count <input name="count" type="number" min="1" max="200" value="1" required></label>
+          <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="8760" value="168" required></label>
+          <button type="submit">Mint invites</button>
+        </form>
+        <button id="admin-print" type="button" class="secondary" hidden>Print QR sheet</button>
+        <div id="admin-qr-cards" class="qr-cards"></div>
+        <div class="admin-table"><table><thead><tr><th>Batch</th><th>Open</th><th>Claimed</th><th>Revoked</th><th>Action</th></tr></thead><tbody id="admin-batches"></tbody></table></div>
+        <div id="admin-invite-confirm" class="actions inline-confirmation"></div>
+      </section>
+      <section class="card"><h2>Moderators</h2><p id="admin-mod-note" class="muted"></p><div id="admin-moderators"></div><div id="admin-mod-confirm" class="actions inline-confirmation"></div></section>
+      <section class="card"><h2>Admins</h2><div id="admin-members"></div><div id="admin-member-confirm" class="actions inline-confirmation"></div>
+        <form id="admin-mint-grant" class="stack">
+          <label>Label (optional) <input name="label" maxlength="64"></label>
+          <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="720" value="48" required></label>
+          <button type="submit">Mint Admin Promotion Link</button>
+        </form>
+        <div id="admin-promotion-result" hidden><label>Promotion link <input id="admin-promotion-link" readonly></label><button id="admin-copy-link" type="button" class="secondary">Copy link</button></div>
+      </section>
+      <section class="card"><details><summary>Hide by ID</summary>
+        <form id="admin-hide" class="stack"><label>Object <select name="object_type"><option value="board_post">Board post</option><option value="board_comment">Board comment</option><option value="poll">Poll</option></select></label>
+          <label>ID <input name="object_id" pattern="[0-9a-f]{32}" required></label><button type="submit">Hide</button>
+        </form>
+      </details></section>
     </div>
   </main>
 </body>

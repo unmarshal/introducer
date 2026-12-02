@@ -1148,3 +1148,200 @@ console.log('Existing directory invite-schema migration passed');
   }
 }
 console.log('Moderator decisions, signed requests, persistence, revocation, replay protection, SDK and CORS passed');
+
+// Community admin authority is bound to the directory key, independent of personas.
+{
+  const { execFileSync } = await import('node:child_process');
+  const { directoryIdentity, communityAdminSigValue, claimAdminGrantSigValue, unhex } = await import('../sdk/crypto.mjs');
+  const { adminClient, claimAdminGrant, extractAdminGrantCode, lookupMember } = await import('../sdk/member.mjs');
+  const { DirectoryRole, AdminGrantStatus, parseCommunityAdminEnvelope, parseMintAdminGrantPayload,
+    parseClaimAdminRequest, parseRevokeAdminPayload, decideCommunityAdminAction, decideRevokeAdmin, decideClaimAdminGrant, decideRevokeMemberStanding } = await import('../stewards/core.mjs');
+  assert(Object.isFrozen(DirectoryRole));
+  assert(Object.isFrozen(AdminGrantStatus));
+  assert.deepEqual(communityAdminSigValue('D', '/p', 123, 'n', {}), ['proxeny-community-admin-v1', 'D', '/p', '123', 'n', hashValue({})]);
+  assert.deepEqual(claimAdminGrantSigValue('D', 'h', 123, 'n'), ['proxeny-claim-admin-v1', 'D', 'h', '123', 'n']);
+  assert.deepEqual(parseMintAdminGrantPayload({}), { label: '', expires_in_hours: 48 });
+  assert.deepEqual(parseMintAdminGrantPayload({ label: '  ops  ', expires_in_hours: 720 }), { label: 'ops', expires_in_hours: 720 });
+  for (const payload of [{ label: null }, { label: 'x'.repeat(65) }, { expires_in_hours: 0 },
+    { expires_in_hours: 721 }, { expires_in_hours: 1.5 }, { expires_in_hours: null }, { unknown: 1 }]) {
+    assert.throws(() => parseMintAdminGrantPayload(payload), { status: 400 });
+  }
+  for (const member of [undefined, { standing: 'revoked' }, { standing: 'active' }]) {
+    for (const isAdmin of [false, true]) {
+      if (member?.standing === 'active' && isAdmin) decideCommunityAdminAction({ member, isAdmin });
+      else assert.throws(() => decideCommunityAdminAction({ member, isAdmin }), { status: 403 });
+    }
+  }
+  const state = { targetMember: { standing: 'active' }, targetIsAdmin: true, activeAdminCount: 2 };
+  decideRevokeAdmin(state);
+  assert.throws(() => decideRevokeAdmin({ ...state, targetMember: undefined }), { status: 404 });
+  assert.throws(() => decideRevokeAdmin({ ...state, targetIsAdmin: false }), { status: 404 });
+  for (const count of [0, 1]) assert.throws(() => decideRevokeAdmin({ ...state, activeAdminCount: count }), { status: 409 });
+  assert.throws(() => decideRevokeMemberStanding({ ...state, activeAdminCount: 1 }), { status: 409 });
+  decideRevokeMemberStanding({ ...state, targetIsAdmin: false, activeAdminCount: 1 });
+  decideRevokeMemberStanding({ ...state, targetMember: { standing: 'revoked' }, activeAdminCount: 1 });
+  const claimState = { grant: { status: 'open', expires_at: 100 }, member: { standing: 'active' }, alreadyAdmin: false, now: 99 };
+  assert.deepEqual(decideClaimAdminGrant(claimState), { action: 'grant' });
+  assert.deepEqual(decideClaimAdminGrant({ ...claimState, alreadyAdmin: true }), { action: 'noop' });
+  for (const patch of [{ member: undefined }, { member: { standing: 'revoked' } }, { grant: undefined }, { now: 100 }]) {
+    assert.throws(() => decideClaimAdminGrant({ ...claimState, ...patch }), { status: 403 });
+  }
+  assert.throws(() => decideClaimAdminGrant({ ...claimState, grant: { status: 'claimed', expires_at: 100 } }), { status: 409 });
+  assert.equal(extractAdminGrantCode('#admin=' + 'ab'.repeat(16)), 'ab'.repeat(16));
+  for (const hash of [null, '#invite=' + 'ab'.repeat(16), '#admin=' + 'AB'.repeat(16), '#admin=bad']) assert.equal(extractAdminGrantCode(hash), null);
+  assert.throws(() => parseRevokeAdminPayload({ pseudonym_id: 'x' }), { status: 400 });
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'proxeny-admin-'));
+  const origin = 'https://member.example';
+  const materials = [randomBytes(16), randomBytes(16), randomBytes(16)];
+  const identities = materials.map(entropy => directoryIdentity(entropy, D));
+  const ids = ['a1', 'b2', 'c3'].map(byte => byte.repeat(16));
+  const routes = ['setup', 'seal', 'epochs/open', 'invites/mint', 'invites/revoke', 'moderators/grant',
+    'moderators/revoke', 'hide', 'mute-persona', 'grants/mint', 'admins/revoke'];
+  const forwarded = [];
+  let service;
+  let beforePersonas;
+  const probe = await listen(0, async (req, res, path) => {
+    if (path === '/v1/manifest') return send(res, { D, active_epoch: null });
+    if (path === '/v1/epochs/1/personas') {
+      await beforePersonas?.();
+      return send(res, [{ persona_pk_hash: 'ab'.repeat(32), status: 'active', active_in_epoch: true }]);
+    }
+    forwarded.push(path);
+    return send(res, { applied: true });
+  });
+  const options = { port: 0, dataDir, D, clientOrigin: origin, coordinatorUrl: probe.url, autoSealIntervalSeconds: 0 };
+  const signed = (path, payload = {}, index = 0, patch = {}, domain = D) => {
+    const request = { auth_pubkey: identities[index].auth_pubkey, timestamp: Math.floor(Date.now() / 1000), nonce: hex(randomBytes(16)), payload, ...patch };
+    return { ...request, signature: signValue(identities[index].seed,
+      communityAdminSigValue(domain, path, request.timestamp, request.nonce, request.payload)) };
+  };
+  const call = (path, body) => api(service.url, path, body, (url, init) => fetch(url, { ...init, headers: { ...init.headers, Origin: origin } }));
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, ['stewards/server.mjs', args[0], '--data-dir', dataDir, ...args.slice(1)], { encoding: 'utf8' }));
+  try {
+    service = await startStewards(options);
+    identities.forEach((key, index) => service.db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)').run(ids[index], key.auth_pubkey, 'active', 1));
+    assert.deepEqual(cli('grant-admin', ids[0], 'Primary'), { pseudonym_id: ids[0], role: 'admin', label: 'Primary' });
+    const config = { deploymentId: D, directoryUrl: service.url };
+    let admin = adminClient(config, materials[0]);
+    assert.equal((await lookupMember(config, materials[0])).role, 'admin');
+    assert.equal((await lookupMember(config, materials[1])).role, 'member');
+    const setup = await admin.adminSetup();
+    assert.deepEqual(Object.keys(setup.admins[0]).sort(), ['granted_at', 'label', 'pseudonym_id', 'standing']);
+    assert(!JSON.stringify(setup).includes(identities[0].auth_pubkey));
+    assert(!Object.hasOwn(setup, 'shares'));
+    for (const name of ['admins', 'admin_grants', 'admin_nonces']) assert.equal(service.db.prepare('SELECT strict FROM pragma_table_list WHERE name = ?').get(name).strict, 1);
+    const path = '/api/admin/setup';
+    const envelope = signed(path);
+    parseCommunityAdminEnvelope(envelope);
+    for (const patch of [{ payload: [] }, { payload: null }, { payload: new Date() }, { auth_pubkey: '00'.repeat(32) },
+      { timestamp: 1.1 }, { nonce: 'AB'.repeat(16) }, { signature: '00' }]) assert.throws(() => parseCommunityAdminEnvelope({ ...envelope, ...patch }), { status: 400 });
+    const replayed = await Promise.allSettled([call(path, envelope), call(path, envelope)]);
+    assert.equal(replayed.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(replayed.find(result => result.status === 'rejected').reason.status, 403);
+    await assert.rejects(call(path, envelope), { status: 403 });
+    for (const body of [{ ...signed(path), signature: '00'.repeat(64) }, signed(path, {}, 0, {}, 'other'),
+      { ...signed(path), payload: { extra: true } }, signed('/api/admin/seal'), signed(path, {}, 0, { timestamp: 1 }),
+      signed(path, {}, 0, { timestamp: Math.floor(Date.now() / 1000) + 600 })]) await assert.rejects(call(path, body), { status: 403 });
+    for (const route of routes) {
+      const routePath = '/api/admin/' + route;
+      await assert.rejects(call(routePath, signed(routePath, {}, 1)), { status: 403 });
+      const response = await fetch(service.url + routePath, { method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' } });
+      assert.equal(response.status, 204);
+      assert.equal(response.headers.get('access-control-allow-origin'), origin);
+    }
+    const denied = await fetch(service.url + path, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(signed(path, {}, 1)) });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get('access-control-allow-origin'), origin);
+    assert.equal((await fetch(service.url + path, { method: 'OPTIONS', headers: { Origin: 'https://bad.example', 'Access-Control-Request-Method': 'POST' } })).status, 403);
+    await assert.rejects(admin.adminRevokeAdmin(ids[0]), { status: 409 });
+    const quorum = await api(service.url, '/api/stewards/setup');
+    // Use the same quorum wire shape as the existing steward revocation tests.
+    const validSignatures = quorum.shares.slice(0, quorum.threshold).map(share => signRevocation(D, ids[0], share));
+    await assert.rejects(api(service.url, '/api/stewards/revoke', { pseudonym_id: ids[0], signatures: validSignatures }), { status: 409 });
+    const minted = await admin.adminMintInvites({ count: 2, expires_in_hours: 1 });
+    assert.equal(minted.invites.length, 2);
+    assert.equal((await admin.adminRevokeBatch(minted.batch_id)).revoked, 2);
+    await admin.adminSeal(1);
+    await assert.rejects(admin.adminSeal(0), { status: 400 });
+    await admin.adminHide({ epoch: 1, objectType: 'board_comment', objectId: 'ef'.repeat(16) });
+    await admin.adminMutePersona('ab'.repeat(32));
+    service.db.prepare('INSERT INTO settings VALUES (?, ?)').run('active_epoch', '1');
+    service.db.prepare('INSERT INTO epoch_keys VALUES (?, ?, ?, ?, ?, ?, ?)').run(1, 'spki', 'private', 'key', 1, 2, 'ab'.repeat(32));
+    await admin.adminGrantModerator('ab'.repeat(32));
+    await admin.adminRevokeModerator('ab'.repeat(32));
+    beforePersonas = () => {
+      cli('grant-admin', ids[1]);
+      cli('revoke-admin', ids[0]);
+    };
+    await assert.rejects(admin.adminGrantModerator('ab'.repeat(32)), { status: 403 });
+    assert.equal(service.db.prepare('SELECT COUNT(*) AS n FROM moderators').get().n, 0);
+    beforePersonas = undefined;
+    cli('grant-admin', ids[0], 'Primary');
+    cli('revoke-admin', ids[1]);
+    assert(forwarded.includes('/v1/admin/hide'));
+    assert(forwarded.includes('/v1/admin/mute-persona'));
+    const grant = await admin.adminMintGrant({ label: 'Second' });
+    const stored = service.db.prepare('SELECT * FROM admin_grants').get();
+    assert.equal(stored.code_hash, digest(unhex(grant.code, 16)));
+    assert(!JSON.stringify(stored).includes(grant.code));
+    const claims = await Promise.allSettled(materials.slice(1).map(entropy => claimAdminGrant(config, entropy, grant.code)));
+    assert.equal(claims.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(claims.find(result => result.status === 'rejected').reason.status, 409);
+    const winner = claims[0].status === 'fulfilled' ? 1 : 2;
+    const claimed = service.db.prepare('SELECT * FROM admin_grants').get();
+    assert.equal(claimed.status, 'claimed');
+    assert.equal(claimed.claimed_auth_pubkey, identities[winner].auth_pubkey);
+    await assert.rejects(claimAdminGrant(config, materials[winner], grant.code), { status: 409 });
+    const noop = await admin.adminMintGrant({});
+    assert.equal((await claimAdminGrant(config, materials[0], noop.code)).label, 'Primary');
+    assert.equal(cli('list-admins').length, 2);
+    const invalidGrant = await admin.adminMintGrant({});
+    service.db.prepare('UPDATE admin_grants SET expires_at = 0 WHERE code_hash = ?').run(digest(unhex(invalidGrant.code, 16)));
+    await assert.rejects(claimAdminGrant(config, materials[1], invalidGrant.code), { status: 403 });
+    const now = Math.floor(Date.now() / 1000);
+    const claimRequest = { code: noop.code, auth_pubkey: identities[1].auth_pubkey, timestamp: now, nonce: hex(randomBytes(16)), signature: '00'.repeat(64) };
+    parseClaimAdminRequest(claimRequest);
+    assert.throws(() => parseClaimAdminRequest({ ...claimRequest, code: 'bad' }), { status: 400 });
+    await assert.rejects(call('/api/directory/claim-admin', claimRequest), { status: 403 });
+    const preflight = await fetch(service.url + '/api/directory/claim-admin', { method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' } });
+    assert.equal(preflight.status, 204);
+    service.db.prepare('INSERT INTO admin_nonces VALUES (?, ?)').run('expired', 0);
+    const future = signed(path, {}, 0, { timestamp: now + 250 });
+    await call(path, future);
+    assert.equal(service.db.prepare('SELECT expires FROM admin_nonces WHERE nonce = ?').get(future.nonce).expires, future.timestamp + 300);
+    assert.equal(service.db.prepare('SELECT 1 FROM admin_nonces WHERE nonce = ?').get('expired'), undefined);
+    await new Promise(resolve => service.server.close(resolve)); service.db.close();
+    service = await startStewards(options);
+    config.directoryUrl = service.url;
+    admin = adminClient(config, materials[0]);
+    assert.equal((await admin.adminSetup()).admins.length, 2);
+    await assert.rejects(call(path, future), { status: 403 });
+    assert.equal(service.db.prepare('SELECT status FROM admin_grants WHERE code_hash = ?').get(stored.code_hash).status, 'claimed');
+    service.db.prepare("UPDATE members SET standing = 'revoked' WHERE pseudonym_id = ?").run(ids[0]);
+    for (const route of routes) {
+      const routePath = '/api/admin/' + route;
+      await assert.rejects(call(routePath, signed(routePath)), { status: 403 });
+    }
+    await assert.rejects(claimAdminGrant(config, materials[0], noop.code), { status: 403 });
+    service.db.prepare("UPDATE members SET standing = 'active' WHERE pseudonym_id = ?").run(ids[0]);
+    assert.equal(cli('revoke-admin', ids[winner]).role, 'member');
+    await assert.rejects(adminClient(config, materials[winner]).adminSetup(), { status: 403 });
+    assert.throws(() => cli('revoke-admin', ids[0]));
+    cli('grant-admin', ids[winner]);
+    const lastAdminRace = await Promise.allSettled([admin.adminRevokeAdmin(ids[0]),
+      adminClient(config, materials[winner]).adminRevokeAdmin(ids[winner])]);
+    assert.equal(lastAdminRace.filter(result => result.status === 'fulfilled').length, 1);
+    assert.equal(lastAdminRace.find(result => result.status === 'rejected').reason.status, 409);
+    assert.equal(cli('list-admins').length, 1);
+    const survivor = cli('list-admins')[0].pseudonym_id;
+    await assert.rejects(adminClient(config, materials[ids.indexOf(survivor)]).adminRevokeAdmin(survivor), { status: 409 });
+  } finally {
+    if (service) { await new Promise(resolve => service.server.close(resolve)); service.db.close(); }
+    await new Promise(resolve => probe.server.close(resolve));
+    identities.forEach(identity => identity.seed.fill(0));
+    materials.forEach(material => material.fill(0));
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

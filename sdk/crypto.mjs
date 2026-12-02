@@ -310,3 +310,9 @@ export async function unblindRenewal({ token_msg, blind }, blindSig, { key, modu
   requireValue(valid, 'Unblinded RSA-PSS signature failed verification');
   return bytesToHex(signature);
 }
+
+export const communityAdminSigValue = (D, path, timestamp, nonce, payload) =>
+  ['proxeny-community-admin-v1', D, path, String(timestamp), nonce, hashValue(payload)];
+
+export const claimAdminGrantSigValue = (D, codeHash, timestamp, nonce) =>
+  ['proxeny-claim-admin-v1', D, codeHash, String(timestamp), nonce];

@@ -17,7 +17,7 @@ import {
 import { listen, send } from '../sdk/http.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
-import { api, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import { api, adminClient, claimAdminGrant, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import { commentPayloadDigest, paddedSizes } from '../sdk/community-format.mjs';
 import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from '../sdk/zk.mjs';
@@ -331,11 +331,26 @@ try {
     }
     const person = { person_ref, phrase, entropy, seed, auth_pubkey, pseudonym_id, escrow };
     people.push(person);
-    assert.deepEqual(await lookupMember(config, entropy, memberFetch), { pseudonym_id, standing: 'active' });
+    assert.deepEqual(await lookupMember(config, entropy, memberFetch), { pseudonym_id, standing: 'active', role: 'member' });
     return person;
   }
   const alice = await onboard('Alice Example');
   const bob = await onboard('Bob Example', 'named');
+  const bootstrapAdmin = person => JSON.parse(execFileSync(process.execPath,
+    ['stewards/server.mjs', 'grant-admin', '--data-dir', join(root, 'directory'), person.pseudonym_id, 'Primary'], { encoding: 'utf8' }));
+  bootstrapAdmin(alice);
+  const aliceAdmin = adminClient(config, alice.entropy, memberFetch);
+  const bobAdmin = adminClient(config, bob.entropy, memberFetch);
+  assert.equal((await lookupMember(config, alice.entropy, memberFetch)).role, 'admin');
+  await assert.rejects(bobAdmin.adminSetup(), expectHttp(403, /Admin role/u));
+  await assert.rejects(aliceAdmin.adminRevokeAdmin(alice.pseudonym_id), expectHttp(409, /last active admin/u));
+  const promotion = await aliceAdmin.adminMintGrant({ label: 'Second' });
+  assert.equal((await claimAdminGrant(config, bob.entropy, promotion.code, memberFetch)).role, 'admin');
+  assert.equal((await bobAdmin.adminSetup()).admins.length, 2);
+  await assert.rejects(claimAdminGrant(config, bob.entropy, promotion.code, memberFetch), expectHttp(409, /already used/u));
+  await aliceAdmin.adminRevokeAdmin(bob.pseudonym_id);
+  // Existing moderator-only browser checks run before the admin UI bootstrap below.
+  directory.db.prepare('DELETE FROM admins WHERE auth_pubkey = ?').run(alice.auth_pubkey);
   assert.equal((await steward('escrow')).length, 2);
   assert.equal(directory.db.prepare('SELECT COUNT(*) AS n FROM members').get().n, 2);
   const unusedCode = batch.invites[1].code;
@@ -365,6 +380,9 @@ try {
       challenges: ['nonce', 'auth_pubkey', 'expires'],
       moderators: ['persona_pk_hash', 'granted_at'],
       mod_nonces: ['nonce', 'expires'],
+      admins: ['auth_pubkey', 'label', 'granted_at'],
+      admin_grants: ['code_hash', 'label', 'status', 'created_at', 'expires_at', 'claimed_at', 'claimed_auth_pubkey'],
+      admin_nonces: ['nonce', 'expires'],
       invites: ['code_hash', 'batch_id', 'status', 'pseudonym_id', 'escrow_blob_id', 'claimed_auth_pubkey', 'created_at', 'expires_at', 'claimed_at'],
     }, directoryForbidden);
     const epochKeys = directory.db.prepare('SELECT epoch, board_key FROM epoch_keys').all();
@@ -1041,7 +1059,7 @@ try {
   if (process.env.PROXENY_PLAYWRIGHT_MODULE) {
     const { browserChecks } = await import('./browser.mjs');
     await browserChecks({ pwaUrl: pwa.url, stewardUrl: directory.url, config, branding, alice, carol,
-      aliceClient: restoredCommunity, peerClient: invitedCommunity,
+      aliceClient: restoredCommunity, peerClient: invitedCommunity, bootstrapAdmin, bob,
       outputDir: process.env.PROXENY_BROWSER_OUTPUT ?? join(root, 'browser-output') });
   }
   console.log('All end-to-end assertions passed');

@@ -43,13 +43,14 @@ export function summarizeEpochSeal({ activeEpoch, issuedCount, sealedCount, acti
 /**
  * Pure lookup decision given a saved challenge row, signature validity, and member row.
  */
-export function decideLookup({ challenge, authPubkey, now, signatureValid, member }) {
+export function decideLookup({ challenge, authPubkey, now, signatureValid, member, role = DirectoryRole.Member }) {
   demand(challenge?.auth_pubkey === authPubkey && challenge.expires > now, 'Challenge expired or used', 401);
   demand(signatureValid, 'Directory signature is invalid', 401);
+  demand(Object.values(DirectoryRole).includes(role), 'Invalid directory role');
 
   return {
     deleteNonce: challenge.nonce,
-    result: member ?? { pseudonym_id: null, standing: 'unregistered' },
+    result: member ? { ...member, role } : { pseudonym_id: null, standing: 'unregistered' },
   };
 }
 
@@ -274,4 +275,73 @@ export function decideModMuteTarget(target) {
     default:
       throw new HttpError(502, 'Invalid persona status');
   }
+}
+
+export const DirectoryRole = Object.freeze({ Member: 'member', Admin: 'admin' });
+export const AdminGrantStatus = Object.freeze({ Open: 'open', Claimed: 'claimed' });
+export const AdminGrantAction = Object.freeze({ Noop: 'noop', Grant: 'grant' });
+
+function parseAdminCredentials(raw, actionFields) {
+  fields(raw, ['auth_pubkey', 'timestamp', 'nonce', 'signature', ...actionFields]);
+  demand(validPublicKey(raw.auth_pubkey), 'Invalid directory public key');
+  demand(Number.isSafeInteger(raw.timestamp), 'Invalid timestamp');
+  demand(isHex(raw.nonce, 16), 'Invalid nonce');
+  demand(isHex(raw.signature, 64), 'Invalid signature');
+}
+
+export function parseCommunityAdminEnvelope(raw) {
+  parseAdminCredentials(raw, ['payload']);
+  demand(raw.payload !== null && typeof raw.payload === 'object', 'Invalid payload');
+  demand(Object.getPrototypeOf(raw.payload) === Object.prototype, 'Invalid payload');
+  return { ...raw };
+}
+
+export function parseMintAdminGrantPayload(payload) {
+  fields(payload, [], ['label', 'expires_in_hours']);
+  const label = payload.label === undefined ? '' : payload.label;
+  demand(typeof label === 'string', 'Invalid label');
+  demand(label.trim().length <= 64, 'Invalid label');
+  const hours = payload.expires_in_hours === undefined ? 48 : payload.expires_in_hours;
+  demand(Number.isInteger(hours), 'Invalid expiry hours');
+  demand(hours >= 1 && hours <= 720, 'Invalid expiry hours');
+  return { label: label.trim(), expires_in_hours: hours };
+}
+
+export function parseClaimAdminRequest(raw) {
+  parseAdminCredentials(raw, ['code']);
+  demand(isHex(raw.code, 16), 'Invalid admin grant code');
+  return { ...raw };
+}
+
+export function parseRevokeAdminPayload(payload) {
+  fields(payload, ['pseudonym_id']);
+  demand(isHex(payload.pseudonym_id, 16), 'Invalid pseudonym');
+  return { pseudonym_id: payload.pseudonym_id };
+}
+
+export function decideCommunityAdminAction({ member, isAdmin }) {
+  demand(member?.standing === 'active', 'Active membership required', 403);
+  demand(isAdmin === true, 'Admin role required', 403);
+}
+
+export function decideRevokeAdmin({ targetMember, targetIsAdmin, activeAdminCount }) {
+  demand(targetMember, 'Member not found', 404);
+  demand(targetIsAdmin === true, 'Admin not found', 404);
+  demand(activeAdminCount > 1, 'Cannot remove the last active admin', 409);
+}
+
+export function decideClaimAdminGrant({ grant, member, alreadyAdmin, now }) {
+  demand(member?.standing === 'active', 'Active membership required', 403);
+  demand(grant, 'Admin grant invalid or expired', 403);
+  demand(grant.expires_at > now, 'Admin grant invalid or expired', 403);
+  demand(grant.status !== AdminGrantStatus.Claimed, 'Admin grant already used', 409);
+  demand(grant.status === AdminGrantStatus.Open, 'Admin grant invalid or expired', 403);
+  return { action: alreadyAdmin === true ? AdminGrantAction.Noop : AdminGrantAction.Grant };
+}
+
+export function decideRevokeMemberStanding({ targetMember, targetIsAdmin, activeAdminCount }) {
+  demand(targetMember, 'Unknown pseudonym', 404);
+  if (targetMember.standing !== 'active') return;
+  if (targetIsAdmin !== true) return;
+  decideRevokeAdmin({ targetMember, targetIsAdmin, activeAdminCount });
 }

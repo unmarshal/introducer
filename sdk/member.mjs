@@ -1,6 +1,6 @@
 import {
   blindRenewal, claimRequest, inviteCodeHash, directoryIdentity, importEpochKey, isHex, issueRequest, lookupRequest, membershipCommitment, requireValue, signValue,
-  unblindRenewal,
+  unblindRenewal, communityAdminSigValue, claimAdminGrantSigValue, digest, hex, randomBytes, unhex,
 } from './crypto.mjs';
 import { trustManifest, verifySnapshot } from './history.mjs';
 
@@ -126,4 +126,53 @@ export async function claimInvite(config, entropy, inviteCode, fetcher) {
   } finally {
     seed.fill(0);
   }
+}
+
+export function extractAdminGrantCode(hash) {
+  if (typeof hash !== 'string') return null;
+  const code = hash.startsWith('#admin=') ? hash.slice(7) : null;
+  return isHex(code, 16) ? code : null;
+}
+
+export async function claimAdminGrant(config, entropy, code, fetcher) {
+  const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const nonce = hex(randomBytes(16));
+    const codeHash = digest(unhex(code, 16));
+    const signature = signValue(seed, claimAdminGrantSigValue(config.deploymentId, codeHash, timestamp, nonce));
+    return await api(config.directoryUrl, '/api/directory/claim-admin', { code, auth_pubkey, timestamp, nonce, signature }, fetcher);
+  } finally { seed.fill(0); }
+}
+
+export async function adminCall(config, entropy, path, payload, fetcher) {
+  requireValue(/^\/api\/admin\/[a-z/-]+$/u.test(path), 'Invalid community admin path');
+  const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
+  try {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const nonce = hex(randomBytes(16));
+    const signature = signValue(seed, communityAdminSigValue(config.deploymentId, path, timestamp, nonce, payload));
+    return await api(config.directoryUrl, path, { auth_pubkey, timestamp, nonce, signature, payload }, fetcher);
+  } finally { seed.fill(0); }
+}
+
+// Directory authority is independent of epoch enrollment and persona roles.
+export function adminClient(config, entropy, fetcher) {
+  const call = (route, payload = {}) => adminCall(config, entropy, '/api/admin/' + route, payload, fetcher);
+  return {
+    adminSetup: () => call('setup'),
+    adminSeal: epoch => call('seal', { epoch }),
+    adminOpenEpoch: epoch => call('epochs/open', { epoch }),
+    adminMintInvites: options => call('invites/mint', options),
+    adminRevokeBatch: batch_id => call('invites/revoke', { batch_id }),
+    adminGrantModerator: persona_pk_hash => call('moderators/grant', { persona_pk_hash }),
+    adminRevokeModerator: persona_pk_hash => call('moderators/revoke', { persona_pk_hash }),
+    adminHide: async ({ epoch, objectType, objectId }) => {
+      const activeEpoch = epoch ?? (await call('setup')).active_epoch;
+      return call('hide', { epoch: activeEpoch, object_type: objectType, object_id: objectId });
+    },
+    adminMutePersona: persona_pk_hash => call('mute-persona', { persona_pk_hash }),
+    adminMintGrant: options => call('grants/mint', options),
+    adminRevokeAdmin: pseudonym_id => call('admins/revoke', { pseudonym_id }),
+  };
 }

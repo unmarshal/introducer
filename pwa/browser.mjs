@@ -1,7 +1,7 @@
 import {
   canonical, decodePhrase, derive, directoryIdentity, generatePhrase, hex, isHex, randomBytes, unhex, utf8ToBytes,
 } from '../sdk/crypto.mjs';
-import { api, ApiError, claimInvite, extractInviteCode, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import { api, ApiError, adminClient, claimAdminGrant, extractAdminGrantCode, claimInvite, extractInviteCode, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
 import { trustManifest } from '../sdk/history.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
@@ -11,6 +11,8 @@ import { communityUi } from './community-ui.mjs';
 
 let config;
 let pendingInvite;
+let pendingAdminGrant;
+let memberRole = 'member';
 let inviteNotice;
 let pins;
 let entropy;
@@ -116,6 +118,7 @@ function lock() {
   boardKeys.clear();
   handleSalt = undefined;
   communityEpoch = undefined;
+  memberRole = 'member';
   community.lock();
   redeemedEpoch = null;
   byId('identity').hidden = true;
@@ -291,6 +294,21 @@ async function refresh(refreshMode) {
         }
       }
     }
+    if (pendingAdminGrant && member.standing === 'active') {
+      try {
+        const grant = await awaitCurrent(claimAdminGrant(config, material, pendingAdminGrant));
+        member = { ...member, role: grant.role };
+        pendingAdminGrant = undefined;
+        byId('admin-invite-banner').hidden = true;
+      } catch (error) {
+        if (!(error instanceof ApiError) || ![403, 409].includes(error.status)) throw error;
+        pendingAdminGrant = undefined;
+        byId('admin-invite-banner').hidden = true;
+        inviteNotice = error.message;
+      }
+    }
+    memberRole = member.standing === 'active' && member.role === 'admin' ? 'admin' : 'member';
+    community.setMemberRole(memberRole, memberRole === 'admin' ? adminClient(config, entropy) : undefined);
     byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
     byId('manual-onboarding').hidden = member.standing !== 'unregistered';
     if (!active) {
@@ -478,12 +496,26 @@ byId('copy').addEventListener('click', async () => {
     message('Public key selected. Copy it to share with the registrar.');
   }
 });
-async function initialize() {
-  pendingInvite = extractInviteCode(window.location.hash);
-  if (pendingInvite) {
-    history.replaceState(null, '', window.location.pathname + window.location.search);
+function captureInvitation() {
+  const adminCode = extractAdminGrantCode(window.location.hash);
+  const inviteCode = extractInviteCode(window.location.hash);
+  if (!adminCode && !inviteCode) return;
+  history.replaceState(null, '', window.location.pathname + window.location.search);
+  if (adminCode) {
+    pendingAdminGrant = adminCode;
+    byId('admin-invite-banner').hidden = false;
+  }
+  if (inviteCode) {
+    pendingInvite = inviteCode;
     byId('invite-banner').hidden = false;
   }
+}
+window.addEventListener('hashchange', () => {
+  captureInvitation();
+  if (community && !locked()) void refresh('manual');
+});
+async function initialize() {
+  captureInvitation();
   config = parseCommunityConfig(await api('', './community.json'));
   const root = document.documentElement;
   if (config.theme.mode === 'auto') delete root.dataset.theme;
@@ -505,7 +537,7 @@ async function initialize() {
   community = communityUi(config, working => {
     communityBusy = working;
     byId('lock').disabled = busy || communityBusy;
-  });
+  }, () => void refresh('manual'));
   byId('generate').disabled = false;
   restoreButton.disabled = false;
   byId('save').hidden = !passwordUnlockEnabled();

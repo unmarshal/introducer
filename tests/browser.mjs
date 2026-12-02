@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { generatePhrase } from '../sdk/crypto.mjs';
+import { decodePhrase, generatePhrase } from '../sdk/crypto.mjs';
+
+import { adminClient } from '../sdk/member.mjs';
 
 // Optional: point PROXENY_PLAYWRIGHT_MODULE at an existing Playwright installation.
 // No browser automation dependency is added to the SDK or production bundles.
-export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alice, carol, aliceClient, peerClient, outputDir }) {
+export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alice, carol, aliceClient, peerClient, bootstrapAdmin, outputDir }) {
   const { chromium } = await import(process.env.PROXENY_PLAYWRIGHT_MODULE);
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PROXENY_CHROMIUM_BIN });
   const errors = [];
@@ -422,6 +424,103 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     assert.equal(issues, 1);
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
     console.log('Chromium: Persona claim/reroll, signed post, anonymous toggle, steward mute, permanent burn/rotation and encrypted salt cache recovery passed');
+    // Bootstrap the existing member through the CLI; no browser Basic Auth is configured.
+    assert.equal(await page.locator('#tab-admin').isVisible(), false);
+    assert.equal(await newcomer.locator('#tab-admin').isVisible(), false);
+    const ordinaryAdmin = adminClient(config, carol.entropy);
+    await assert.rejects(ordinaryAdmin.adminSetup(), { status: 403 });
+    bootstrapAdmin(alice);
+    await page.locator('#tab-membership').click();
+    await page.locator('#renew').click();
+    await page.locator('#tab-admin').waitFor({ state: 'visible' });
+    await page.locator('#tab-admin').focus();
+    await page.keyboard.press('5');
+    await page.locator('#admin-epoch').getByText('Active epoch: 2', { exact: true }).waitFor();
+    assert.equal(await page.locator('#admin-members button').isDisabled(), true);
+    await page.locator('#admin-open').click();
+    await page.locator('#admin-epoch-confirm').getByText('Open epoch 3?', { exact: true }).waitFor();
+    await page.locator('#admin-epoch-confirm').getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.locator('#admin-mint-invites input[name=count]').fill('1');
+    await page.locator('#admin-mint-invites button').click();
+    await page.locator('#admin-qr-cards .qr-card').waitFor();
+    const inviteUrl = await page.locator('#admin-qr-cards small').textContent();
+    assert.equal(await page.locator('#admin-qr-cards svg').count(), 1);
+    await page.emulateMedia({ media: 'print' });
+    assert.equal(await page.locator('#admin-mint-invites').isVisible(), false);
+    assert.equal(await page.locator('#admin-qr-cards').isVisible(), true);
+    assert.equal(await page.locator('#member-tabs').isVisible(), false);
+    await page.screenshot({ path: join(outputDir, 'admin-qr-print.png'), fullPage: true });
+    await page.emulateMedia({ media: 'screen' });
+
+    const bobPhrase = generatePhrase();
+    const bobPage = await context.newPage();
+    bobPage.on('pageerror', error => errors.push(error.message));
+    await bobPage.goto(inviteUrl);
+    await bobPage.locator('#phrase').fill(bobPhrase);
+    await bobPage.locator('#restore button[type=submit]').click();
+    await bobPage.getByText('Awaiting seal · Epoch 2', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await bobPage.locator('#tab-admin').isVisible(), false);
+    await page.locator('#admin-seal').click();
+    await page.locator('#lock:enabled').waitFor();
+    await bobPage.locator('#renew').click();
+    await bobPage.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
+
+    const adminPost = await peerClient.postBoard({ category: config.categories[0], title: 'Admin inline actions',
+      body: 'An attributed post for role management.', attribution: 'persona' });
+    await page.locator('#tab-board').click();
+    const adminCard = page.locator('#board-posts article').filter({ hasText: 'Admin inline actions' });
+    await adminCard.locator('.post-toggle').click();
+    await adminCard.getByRole('button', { name: 'Make mod', exact: true }).click();
+    await adminCard.getByRole('button', { name: 'Confirm make mod', exact: true }).click();
+    await adminCard.getByRole('button', { name: 'Revoke mod', exact: true }).waitFor();
+    assert.match(await adminCard.textContent(), /@patient-kestrel/u);
+    assert.equal(await adminCard.getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).isVisible(), true);
+    assert.equal(await page.locator('#persona-bar .mod-tag').count(), 0);
+    await page.locator('#tab-admin').click();
+    await page.locator('#admin-moderators').getByText('@patient-kestrel', { exact: true }).waitFor();
+    await page.locator('#admin-mint-grant input[name=label]').fill('Second admin');
+    await page.locator('#admin-mint-grant button').click();
+    await page.locator('#admin-promotion-result').waitFor({ state: 'visible' });
+    const promotionLink = await page.locator('#admin-promotion-link').inputValue();
+    assert.match(promotionLink, /#admin=[0-9a-f]{32}$/u);
+    await page.evaluate(() => {
+      window.copiedAdminLink = null;
+      Object.defineProperty(navigator.clipboard, 'writeText', { configurable: true, value: async text => { window.copiedAdminLink = text; } });
+    });
+    await page.locator('#admin-copy-link').click();
+    await page.waitForFunction(() => window.copiedAdminLink !== null);
+    assert.equal(await page.evaluate(() => window.copiedAdminLink), promotionLink);
+    await bobPage.locator('#lock').click();
+    await bobPage.goto(promotionLink);
+    await bobPage.locator('#admin-invite-banner').waitFor({ state: 'visible' });
+    assert.equal(new URL(bobPage.url()).hash, '');
+    await bobPage.locator('#phrase').fill(bobPhrase);
+    await bobPage.locator('#restore button[type=submit]').click();
+    await bobPage.locator('#tab-admin').waitFor({ state: 'visible' });
+    assert.equal(await bobPage.locator('#admin-invite-banner').isVisible(), false);
+    await bobPage.locator('#tab-admin').click();
+    await bobPage.locator('#admin-members').getByText(/Second admin/u).waitFor();
+    const bobAdminClient = adminClient(config, decodePhrase(bobPhrase));
+    const aliceAdmin = adminClient(config, alice.entropy);
+    const adminSetup = await bobAdminClient.adminSetup();
+    assert.equal(adminSetup.admins.length, 2);
+    await page.locator('#tab-board').click();
+    await adminCard.getByRole('button', { name: 'Hide', exact: true }).click();
+    await adminCard.getByRole('button', { name: 'Confirm hide', exact: true }).click();
+    await adminCard.waitFor({ state: 'detached' });
+    assert(!(await peerClient.board()).some(post => post.post_id === adminPost.post_id));
+    await aliceAdmin.adminRevokeAdmin(adminSetup.admins.find(item => item.label === 'Second admin').pseudonym_id);
+    await assert.rejects(aliceAdmin.adminRevokeAdmin(alice.pseudonym_id), { status: 409 });
+    await assert.rejects(bobAdminClient.adminSetup(), { status: 403 });
+    await bobPage.locator('#tab-membership').click();
+    await bobPage.locator('#renew').click();
+    await bobPage.locator('#tab-admin').waitFor({ state: 'hidden' });
+    await page.locator('#tab-admin').click();
+    await page.locator('#admin-members button:disabled').waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal((await styles()).overflow, false);
+    await page.screenshot({ path: join(outputDir, 'admin-mobile.png'), fullPage: true });
+    console.log('Chromium: auth-key Admin tab, invites/QR printing, seal, inline Make mod, promotion link redemption, admin Hide and last-admin protection passed');
     assert.deepEqual(errors, []);
     console.log('Chromium: local moderation decryption, Hide and Hide by ID, clean three-column QR print layout passed');
   } finally { await browser.close(); }

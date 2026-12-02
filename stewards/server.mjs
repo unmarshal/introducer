@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   claimRequest, inviteCodeHash, digest, hex, isHex, lookupRequest, randomBytes, RSA_BYTES, unhex, validDeployment, validEpoch,
-  signAdminRequest, validPublicKey, verifyValue,
+  signAdminRequest, validPublicKey, verifyValue, communityAdminSigValue, claimAdminGrantSigValue,
 } from '../sdk/crypto.mjs';
 import { createStewards, parseQuorumPolicy, parseStewardQuorum, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
 import {
@@ -16,11 +16,21 @@ import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAut
 import { ModRole, PersonaLifecycle, parseModActor, parseModHideRequest, parseModMuteRequest,
   parseModeratorGrant, decideModHide, decideModMute, decideModMuteTarget, requireModTimestamp } from './core.mjs';
 import { modHideSigValue, modMuteSigValue } from '../sdk/persona.mjs';
+import { DirectoryRole, AdminGrantAction, parseCommunityAdminEnvelope, parseMintAdminGrantPayload,
+  parseClaimAdminRequest, parseRevokeAdminPayload, decideCommunityAdminAction, decideRevokeAdmin, decideClaimAdminGrant, decideRevokeMemberStanding } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 import { deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
 
 const DIRECTORY_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS admins (auth_pubkey TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', granted_at INTEGER NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS admin_grants (
+    code_hash TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('open', 'claimed')),
+    created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, claimed_at INTEGER, claimed_auth_pubkey TEXT
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS admin_nonces (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL) STRICT;
+
   CREATE TABLE IF NOT EXISTS moderators (persona_pk_hash TEXT PRIMARY KEY, granted_at INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS mod_nonces (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL) STRICT;
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -82,6 +92,7 @@ const STATIC_ASSETS = new Map([
 
 const PUBLIC_DIRECTORY_ROUTES = new Map([
   ['/api/directory/claim', 'POST'],
+  ['/api/directory/claim-admin', 'POST'],
   ['/api/directory/challenge', 'POST'],
   ['/api/directory/lookup', 'POST'],
   ['/api/directory/issue', 'POST'],
@@ -243,13 +254,17 @@ export async function startStewards({
     return { epoch, personas };
   }
 
-  async function handleGrantModerator(body) {
+  async function handleGrantModerator(body, authorize = () => {}) {
     const { persona_pk_hash } = parseModeratorGrant(body);
     const { epoch, personas } = await activePersonas();
     demand(epoch === getActiveEpoch(), 'Active epoch changed', 409);
     const persona = personas.find(row => row.persona_pk_hash === persona_pk_hash);
     demand(persona?.status === PersonaLifecycle.Active, 'Moderator persona must be active', 403);
-    db.prepare('INSERT OR IGNORE INTO moderators VALUES (?, ?)').run(persona_pk_hash, nowSeconds());
+    transaction(db, () => {
+      // A directory role can be revoked while the Coordinator lookup is in flight.
+      authorize();
+      db.prepare('INSERT OR IGNORE INTO moderators VALUES (?, ?)').run(persona_pk_hash, nowSeconds());
+    });
     return { persona_pk_hash, role: ModRole.Moderator };
   }
 
@@ -303,6 +318,111 @@ export async function startStewards({
     decideModMute({ ...actor, targetPkHash: persona_pk_hash, targetRole: moderatorRole(persona_pk_hash) });
     decideModMuteTarget(personas.find(row => row.persona_pk_hash === persona_pk_hash));
     return callCoordinator('/admin/mute-persona', { persona_pk_hash });
+  }
+
+  const isAdmin = key => Boolean(db.prepare('SELECT 1 FROM admins WHERE auth_pubkey = ?').get(key));
+  const activeAdminCount = () => countActiveAdmins(db);
+
+  function consumeAdminNonce(request, now) {
+    // Keep nonces through the inclusive signature window, including future timestamps.
+    db.prepare('DELETE FROM admin_nonces WHERE expires < ?').run(now);
+    const inserted = db.prepare('INSERT OR IGNORE INTO admin_nonces VALUES (?, ?)')
+      .run(request.nonce, request.timestamp + 300);
+    demand(inserted.changes === 1, 'Admin nonce already used', 403);
+  }
+
+  function requireCommunityAdmin(authPubkey) {
+    decideCommunityAdminAction({
+      member: db.prepare('SELECT standing FROM members WHERE auth_pubkey = ?').get(authPubkey),
+      isAdmin: isAdmin(authPubkey),
+    });
+  }
+
+  function consumeCommunityAdmin(path, body) {
+    const request = parseCommunityAdminEnvelope(body);
+    const { auth_pubkey, timestamp, nonce, signature, payload } = request;
+    const now = nowSeconds();
+    requireModTimestamp(timestamp, now);
+    demand(verifyValue(auth_pubkey, communityAdminSigValue(D, path, timestamp, nonce, payload), signature),
+      'Invalid community admin signature', 403);
+    transaction(db, () => consumeAdminNonce(request, now));
+    requireCommunityAdmin(auth_pubkey);
+    return request;
+  }
+
+  function handleClaimAdmin(body) {
+    const request = parseClaimAdminRequest(body);
+    const { code, auth_pubkey, timestamp, nonce, signature } = request;
+    const now = nowSeconds();
+    const codeHash = digest(unhex(code, 16));
+    requireModTimestamp(timestamp, now);
+    demand(verifyValue(auth_pubkey, claimAdminGrantSigValue(D, codeHash, timestamp, nonce), signature),
+      'Invalid admin grant signature', 403);
+    return transaction(db, () => {
+      consumeAdminNonce(request, now);
+      const grant = db.prepare('SELECT * FROM admin_grants WHERE code_hash = ?').get(codeHash);
+      const member = db.prepare('SELECT standing FROM members WHERE auth_pubkey = ?').get(auth_pubkey);
+      const decision = decideClaimAdminGrant({ grant, member, alreadyAdmin: isAdmin(auth_pubkey), now });
+      // Claim and role assignment share the write lock: a code can promote only one identity.
+      db.prepare("UPDATE admin_grants SET status = 'claimed', claimed_at = ?, claimed_auth_pubkey = ? WHERE code_hash = ?")
+        .run(now, auth_pubkey, codeHash);
+      if (decision.action === AdminGrantAction.Grant) {
+        db.prepare('INSERT INTO admins VALUES (?, ?, ?)').run(auth_pubkey, grant.label, now);
+      }
+      return { role: DirectoryRole.Admin, label: db.prepare('SELECT label FROM admins WHERE auth_pubkey = ?').get(auth_pubkey).label };
+    });
+  }
+
+  function handleMintAdminGrant(payload) {
+    const { label, expires_in_hours } = parseMintAdminGrantPayload(payload);
+    const now = nowSeconds();
+    const expires_at = now + expires_in_hours * 3600;
+    const code = hex(randomBytes(16));
+    db.prepare("INSERT INTO admin_grants (code_hash, label, status, created_at, expires_at) VALUES (?, ?, 'open', ?, ?)")
+      .run(digest(unhex(code, 16)), label, now, expires_at);
+    return { code, label, expires_at };
+  }
+
+  async function epochSetup() {
+    const remote = await callCoordinator('/manifest');
+    let epoch_counts = null;
+    if (remote.active_epoch !== null) {
+      const snapshot = await callCoordinator('/epochs/' + remote.active_epoch + '/snapshot');
+      epoch_counts = summarizeEpochSeal({
+        activeEpoch: remote.active_epoch,
+        issuedCount: db.prepare('SELECT COUNT(*) AS n FROM issuance_ledger WHERE epoch = ?').get(remote.active_epoch).n,
+        sealedCount: Array.isArray(snapshot?.members) ? snapshot.members.length : 0,
+        activeMembersCount: db.prepare("SELECT COUNT(*) AS n FROM members WHERE standing = 'active'").get().n,
+      });
+    }
+    return { active_epoch: remote.active_epoch, epoch_counts };
+  }
+
+  async function handleCommunityAdmin(path, payload, authorize) {
+    switch (path) {
+      case '/api/admin/setup': {
+        fields(payload, []);
+        const epoch = await epochSetup();
+        authorize();
+        return { deploymentId: D, ...epoch, invites: handleListInvites(),
+          moderators: listModerators(), admins: listAdmins(db) };
+      }
+      case '/api/admin/seal': {
+        const { epoch } = fields(payload, ['epoch']);
+        demand(validEpoch(epoch), 'Invalid epoch');
+        return callCoordinator('/admin/seal', { epoch });
+      }
+      case '/api/admin/epochs/open': return handleOpenEpoch(payload, authorize);
+      case '/api/admin/invites/mint': return handleMintInvites(payload);
+      case '/api/admin/invites/revoke': return handleRevokeBatch(payload);
+      case '/api/admin/moderators/grant': return handleGrantModerator(payload, authorize);
+      case '/api/admin/moderators/revoke': return handleRevokeModerator(payload);
+      case '/api/admin/hide': return callCoordinator('/admin/hide', parseHideRequest(payload));
+      case '/api/admin/mute-persona': return callCoordinator('/admin/mute-persona', parseMutePersonaRequest(payload));
+      case '/api/admin/grants/mint': return handleMintAdminGrant(payload);
+      case '/api/admin/admins/revoke': return revokeAdmin(db, parseRevokeAdminPayload(payload).pseudonym_id);
+      default: throw new HttpError(404, 'Unknown admin route');
+    }
   }
 
   // --- Public Standing Directory handlers ---
@@ -365,6 +485,7 @@ export async function startStewards({
         now: nowSeconds(),
         signatureValid,
         member,
+        role: isAdmin(auth_pubkey) ? DirectoryRole.Admin : DirectoryRole.Member,
       });
 
       db.prepare('DELETE FROM challenges WHERE nonce = ?').run(decision.deleteNonce);
@@ -470,9 +591,10 @@ export async function startStewards({
     });
   }
 
-  async function handleOpenEpoch(body) {
+  async function handleOpenEpoch(body, authorize = () => {}) {
     const { epoch } = fields(body, ['epoch']);
     const remote = await callCoordinator('/manifest');
+    authorize();
 
     const plan = decideOpenEpoch({
       remoteD: remote.D,
@@ -540,9 +662,14 @@ export async function startStewards({
       throw new HttpError(403, error.message);
     }
 
-    const updated = db.prepare("UPDATE members SET standing = 'revoked' WHERE pseudonym_id = ?").run(pseudonym_id);
-    demand(updated.changes === 1, 'Unknown pseudonym', 404);
-    return { pseudonym_id, standing: 'revoked' };
+    return transaction(db, () => {
+      const targetMember = db.prepare('SELECT * FROM members WHERE pseudonym_id = ?').get(pseudonym_id);
+      decideRevokeMemberStanding({ targetMember,
+        targetIsAdmin: targetMember ? isAdmin(targetMember.auth_pubkey) : false,
+        activeAdminCount: activeAdminCount() });
+      db.prepare("UPDATE members SET standing = 'revoked' WHERE pseudonym_id = ?").run(pseudonym_id);
+      return { pseudonym_id, standing: 'revoked' };
+    });
   }
 
   function handleListMembers() {
@@ -569,6 +696,13 @@ export async function startStewards({
         return sendFile(res, resolved, contentType);
       }
 
+      if (path.startsWith('/api/admin/')) {
+        if (cors(req, res, { origins: [clientOrigin], methods: ['POST'] })) return;
+        const request = consumeCommunityAdmin(path, await readJson(req));
+        return send(res, await handleCommunityAdmin(path, request.payload,
+          () => requireCommunityAdmin(request.auth_pubkey)));
+      }
+
       if (PUBLIC_DIRECTORY_ROUTES.has(path)) {
         if (cors(req, res, { origins: [clientOrigin], methods: [PUBLIC_DIRECTORY_ROUTES.get(path)] })) {
           return;
@@ -578,6 +712,7 @@ export async function startStewards({
         const body = await readJson(req);
         if (path === '/api/mod/hide') return send(res, await handleModHide(body));
         if (path === '/api/mod/mute-persona') return send(res, await handleModMute(body));
+        if (path === '/api/directory/claim-admin') return send(res, handleClaimAdmin(body));
         if (path === '/api/directory/claim') return send(res, handleClaim(body));
         if (path === '/api/directory/challenge') return send(res, handleChallenge(body));
         if (path === '/api/directory/lookup') return send(res, handleLookup(body));
@@ -597,23 +732,8 @@ export async function startStewards({
       demand(sameOrigin, 'Steward origin required', 403);
 
       if (path === '/api/stewards/setup') {
-        const remote = await callCoordinator('/manifest');
-        let epoch_counts = null;
-        if (remote.active_epoch !== null) {
-          const snapshot = await callCoordinator('/epochs/' + remote.active_epoch + '/snapshot');
-          const issuedCount = db.prepare('SELECT COUNT(*) AS n FROM issuance_ledger WHERE epoch = ?')
-            .get(remote.active_epoch).n;
-          const activeMembersCount = db.prepare("SELECT COUNT(*) AS n FROM members WHERE standing = 'active'")
-            .get().n;
-          epoch_counts = summarizeEpochSeal({
-            activeEpoch: remote.active_epoch,
-            issuedCount,
-            sealedCount: Array.isArray(snapshot?.members) ? snapshot.members.length : 0,
-            activeMembersCount,
-          });
-        }
         return send(res, { deploymentId: D, admin_pubkey: adminKey.publicKey, ...setup,
-          active_epoch: remote.active_epoch, directory_epoch: getActiveEpoch(), epoch_counts });
+          ...await epochSetup(), directory_epoch: getActiveEpoch() });
       }
       if (path === '/api/stewards/members') return send(res, handleListMembers());
       if (path === '/api/stewards/escrow') {
@@ -685,6 +805,62 @@ export async function startStewards({
   }
 }
 
+function countActiveAdmins(db) {
+  return db.prepare("SELECT COUNT(*) AS n FROM admins JOIN members USING (auth_pubkey) WHERE standing = 'active'").get().n;
+}
+
+function listAdmins(db) {
+  return db.prepare(`SELECT pseudonym_id, label, standing, granted_at
+    FROM admins JOIN members USING (auth_pubkey) ORDER BY granted_at, pseudonym_id`).all();
+}
+
+function revokeAdmin(db, pseudonym_id) {
+  return transaction(db, () => {
+    const targetMember = db.prepare('SELECT * FROM members WHERE pseudonym_id = ?').get(pseudonym_id);
+    const targetIsAdmin = Boolean(targetMember && db.prepare('SELECT 1 FROM admins WHERE auth_pubkey = ?').get(targetMember.auth_pubkey));
+    decideRevokeAdmin({ targetMember, targetIsAdmin, activeAdminCount: countActiveAdmins(db) });
+    db.prepare('DELETE FROM admins WHERE auth_pubkey = ?').run(targetMember.auth_pubkey);
+    return { pseudonym_id, role: DirectoryRole.Member };
+  });
+}
+
+function runAdminCli(args) {
+  const [command, ...options] = args;
+  let dataDir = process.env.DATA_DIR ?? fileURLToPath(new URL('../.demo-data/stewards/', import.meta.url));
+  const positional = [];
+  for (let i = 0; i < options.length; i++) {
+    if (options[i] === '--data-dir') {
+      demand(options[i + 1] && !options[i + 1].startsWith('--'), 'Missing data directory');
+      dataDir = options[++i];
+    } else positional.push(options[i]);
+  }
+  demand(['grant-admin', 'revoke-admin', 'list-admins'].includes(command), 'Unknown command');
+  const expected = command === 'list-admins' ? 0 : 1;
+  demand(positional.length >= expected && positional.length <= expected + (command === 'grant-admin' ? 1 : 0), 'Invalid command arguments');
+  if (expected) parseRevokeAdminPayload({ pseudonym_id: positional[0] });
+  const db = openDb(join(dataDir, 'directory.sqlite'), DIRECTORY_SCHEMA);
+  try {
+    if (command === 'list-admins') return listAdmins(db);
+    const [pseudonym_id, rawLabel] = positional;
+    if (command === 'revoke-admin') return revokeAdmin(db, pseudonym_id);
+    const { label } = parseMintAdminGrantPayload({ label: rawLabel });
+    return transaction(db, () => {
+      const member = db.prepare('SELECT auth_pubkey, standing FROM members WHERE pseudonym_id = ?').get(pseudonym_id);
+      demand(member, 'Member not found', 404);
+      demand(member.standing === 'active', 'Active membership required', 403);
+      db.prepare('INSERT OR REPLACE INTO admins VALUES (?, ?, ?)').run(member.auth_pubkey, label, nowSeconds());
+      return { pseudonym_id, role: DirectoryRole.Admin, label };
+    });
+  } finally { db.close(); }
+}
+
 if (import.meta.main) {
-  announce('Steward app', await startStewards());
+  if (process.argv.length === 2) announce('Steward app', await startStewards());
+  else {
+    try { console.log(JSON.stringify(runAdminCli(process.argv.slice(2)))); }
+    catch (error) {
+      console.error(JSON.stringify({ error: error.message, status: error.status ?? 500 }));
+      process.exitCode = 1;
+    }
+  }
 }
