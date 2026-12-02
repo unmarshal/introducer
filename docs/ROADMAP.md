@@ -1,6 +1,6 @@
-# Introducer Roadmap & Ideas
+# Proxeny Roadmap & Ideas
 
-This roadmap tracks the path from the verified 3-entity PoC to a production multi-community platform.
+This roadmap tracks the path from the verified 3-entity PoC and reference Rust crates to a production multi-community ecosystem ([proxeny.net](https://proxeny.net) open protocol & [proxeny.io](https://proxeny.io) managed hosting).
 
 ---
 
@@ -9,8 +9,11 @@ This roadmap tracks the path from the verified 3-entity PoC to a production mult
 - **Epoch-0 Event Enrollment Baseline** ([specs/EVENT.md](../specs/EVENT.md), [app/](../app/README.md), [interop/](../interop/README.md)): Phrase-derived Semaphore v4 identity, bearer invitations, Rust/SQLite coordinator, public LeanIMT log, strict Ed25519 checkpoints, IndexedDB CAS pins, WebAuthn PRF / AES-GCM local custody, and 71/71 TLC checks.
 - **3-Entity Split-Origin PoC** ([poc/](../poc/README.md), [poc/ThreeServicePoc.tla](../poc/ThreeServicePoc.tla)):
   - Static `community.json`-driven Member PWA.
-  - Blind Coordinator (zero PII/pseudonyms, RSA-PSS-SHA384 token verification, rolling `Append` seals, epoch cutovers).
+  - Blind Coordinator (zero PII/pseudonyms, RSA-PSS-SHA384 token verification, rolling `Append` seals, epoch cutovers, per-epoch E2EE board/responses/mailbox/intros/polls).
   - Standing Directory + Steward Web App (random `pseudonym_id`s, RFC 9474 blind-signed epoch tokens, 3-of-5 Baby Jubjub DLEQ escrow, 3-of-5 Schnorr quorum revocation).
+- **Pure-Rust Protocol Core & Single-Tenant Reference Coordinator** ([crates/introducer-core/](../crates/introducer-core/), [crates/introducer-coordinator/](../crates/introducer-coordinator/)):
+  - Functional-core Rust library with LeanIMT (`light-poseidon`), strict Ed25519, RFC 9474 RSA-PSS-SHA384, and pure-Rust `ark-groth16` BN254 Semaphore v4 proof verification (no Node sidecar required).
+  - Clean Tokio + Axum single-tenant reference Coordinator binary for self-hosted communities.
 
 ---
 

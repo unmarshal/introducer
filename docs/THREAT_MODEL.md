@@ -1,6 +1,6 @@
-# Introducer Threat Model & Guarantees
+# Proxeny Threat Model & Guarantees
 
-This document summarizes what Introducer cryptographically guarantees, what happens under each partial or joint compromise, and what it **explicitly does not guarantee**.
+This document summarizes what Proxeny *(formerly Introducer)* cryptographically guarantees, what happens under each partial or joint compromise, and what it **explicitly does not guarantee**.
 
 ---
 
@@ -34,7 +34,7 @@ This document summarizes what Introducer cryptographically guarantees, what happ
 
 ## 3. Explicit Non-Guarantees & Residual Risks
 
-Introducer intentionally avoids claiming guarantees it cannot enforce:
+Proxeny intentionally avoids claiming guarantees it cannot enforce:
 
 1. **Quarterly cutoff lag (Option 1 removal):** Flipping `standing = revoked` stops future renewals, but a revoked person's current-quarter leaf remains valid until cutover `T` (plus fixed grace `[T, U)` for pre-existing introduction tickets). Rely on board moderation, tight per-period budgets, and sponsor revocation during the remainder of the quarter.
 2. **Pre-cut revocation race:** If a member fetches their blind-signed Epoch `e + 1` token during the renewal window *before* being revoked, that blind token cannot be selectively cancelled (by design of blindness). Keep the renewal window tight (1–2 weeks before `T`).

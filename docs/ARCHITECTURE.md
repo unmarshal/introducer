@@ -1,12 +1,12 @@
-# Introducer Architecture
+# Proxeny Architecture
 
-Introducer has standardized on a **3-entity split-origin architecture** (implemented and verified end-to-end in [poc/](../poc/README.md)), built on top of the frozen Epoch-0 event enrollment baseline ([specs/EVENT.md](../specs/EVENT.md), [app/](../app/README.md)).
+Proxeny *(formerly Introducer)* has standardized on a **3-entity split-origin architecture** (implemented and verified end-to-end in [poc/](../poc/README.md) with the pure-Rust protocol core and single-tenant reference Coordinator in [crates/](../crates/)), built on top of the frozen Epoch-0 event enrollment baseline ([specs/EVENT.md](../specs/EVENT.md), [app/](../app/README.md)).
 
 ---
 
 ## 1. Three Deployed Services & Four Trust Boundaries
 
-Rather than concentrating accounts, keys, and content on one server, Introducer splits state across four independent boundaries (deployed as three separate services plus offline/threshold-encrypted steward custody):
+Rather than concentrating accounts, keys, and content on one server, Proxeny splits state across four independent boundaries (deployed as three separate services plus offline/threshold-encrypted steward custody):
 
 | Boundary | Reference Implementation | Holds | Never Sees |
 |---|---|---|---|

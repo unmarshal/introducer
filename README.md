@@ -1,16 +1,19 @@
-# Introducer
+# Proxeny
 
-**An operator-blind referral network for private discovery and mutually consented introductions.**
+**An operator-blind referral network and open protocol for private discovery and mutually consented introductions.**
 
-Introducer lets members of a trusted community post opportunities, respond privately, and exchange contact details only on mutual consent — **without the server ever knowing who the members are, what topics they follow, or which member took which action**.
+Proxeny *(formerly Introducer)* lets members of a trusted community post opportunities, respond privately, and exchange contact details only on mutual consent — **without the server ever knowing who the members are, what topics they follow, or which member took which action**.
+
+- **Open Protocol & Specifications:** [proxeny.net](https://proxeny.net) *(Apache-2.0)*
+- **Managed Coordinator Hosting:** [proxeny.io](https://proxeny.io)
 
 ---
 
-## Why Introducer?
+## Why Proxeny?
 
 Traditional private communities force a tradeoff: either a central server holds the member directory, interests, and message metadata, or the group has no way to enforce membership, rate limits, and bad-actor removal.
 
-Introducer separates **identity custody**, **membership standing**, and **anonymous protocol execution** across independent boundaries:
+Proxeny separates **identity custody**, **membership standing**, and **anonymous protocol execution** across independent boundaries:
 
 ```mermaid
 flowchart LR
@@ -47,10 +50,11 @@ flowchart LR
 
 ## Project Status
 
-Introducer has **standardized on the 3-entity architecture** (static `community.json` Member PWA + Standing Directory & 3-of-5 Steward Web App + Blind Coordinator). The late-December event enrollment subset in [specs/EVENT.md](specs/EVENT.md) and [app/](app/README.md) remains frozen as the Epoch-0 baseline while the full 3-entity stack moves from [poc/](poc/README.md) into production.
+Proxeny has **standardized on the 3-entity architecture** (static `community.json` Member PWA + Standing Directory & 3-of-5 Steward Web App + Blind Coordinator). The late-December event enrollment subset in [specs/EVENT.md](specs/EVENT.md) and [app/](app/README.md) remains frozen as the Epoch-0 baseline while the full 3-entity stack moves from [poc/](poc/README.md) and [crates/](crates/) into production. *(Note: Frozen Epoch-0 specs and initial Rust crate names retain the original `introducer` identifiers during the transition.)*
 
 | Area | Status | Location |
 |---|---|---|
+| **Pure-Rust Protocol Core & Reference Coordinator** (pure functional core: LeanIMT, strict Ed25519, RFC 9474 RSA-PSS-SHA384, pure-Rust `ark-groth16` Semaphore v4 verifier + single-tenant Tokio/Axum Coordinator) | **Built & Verified** | [crates/introducer-core/](crates/introducer-core/), [crates/introducer-coordinator/](crates/introducer-coordinator/) |
 | **3-Service End-to-End PoC** (static `community.json` PWA + Blind Coordinator + Steward App & Standing Directory with 3-of-5 DLEQ escrow & Schnorr quorum revocation) | **Adopted Architecture · E2E- & TLC-Verified** (52,121 distinct states) | [poc/](poc/README.md), [poc/ThreeServicePoc.tla](poc/ThreeServicePoc.tla) |
 | **Event Enrollment Baseline (Epoch 0)** (phrase derivation, bearer invites, Rust/SQLite coordinator, public log, Ed25519 checkpoints, browser verifier & IndexedDB CAS pins) | **Frozen Normative Baseline** (71/71 TLC checks, 240 coordinator tests, 14/14 Playwright tests, JS/Python/Rust interop vectors) | [specs/EVENT.md](specs/EVENT.md), [specs/HISTORY.md](specs/HISTORY.md), [app/](app/README.md), [interop/](interop/README.md) |
 | **Local Key Custody & Split-Origin CORS** (WebAuthn PRF + AES-GCM fallback, PWA manifest, `INTRODUCER_CLIENT_ORIGIN`) | **Built & Verified** | [app/web/custody.js](app/web/custody.js), [spikes/pwa-custody/](spikes/pwa-custody/README.md) |
