@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 use super::{Community, PendingWrite, enrollment, immediate, utc_date};
 use proxeny_core::{
     Rejection,
+    protocol::persona::{
+        EpochPresence, MutePersonaRequest, PersonaActivation, PersonaBurn, PersonaBurnDecision,
+        PersonaClaim, PersonaMuteDecision, PersonaStatus, decide_persona_activation,
+        decide_persona_burn, decide_persona_mute, decide_persona_post,
+    },
     protocol::{
         self, Deposit, Envelope, Intro, IntroAction, IntroParty, ReadTokenHeader, Role,
         community::{
@@ -17,6 +22,7 @@ use proxeny_core::{
 #[derive(Clone, Copy)]
 pub enum ReadKind {
     Board,
+    Personas,
     Responses,
     Mailbox,
     Polls,
@@ -77,14 +83,18 @@ impl Community<'_> {
             envelope,
             options,
             tag,
+            persona_pk_hash,
             proof,
         } = EncryptedWrite::parse(kind, body, &self.identity.deployment, &period_at(now))?;
         let epoch = proof.epoch.get();
         self.proof_write(&proof, authorize, |tx, _, created| {
+            if let Some(hash) = &persona_pk_hash {
+                decide_persona_post(persona_status(tx, hash)?, persona_active(tx, epoch, hash)?)?;
+            }
             let Envelope { ephem_pub, iv_hex, ciphertext_hex } = envelope;
             let inserted = match kind {
-                ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    params![id, epoch, iv_hex, ciphertext_hex, created])?,
+                ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    params![id, epoch, iv_hex, ciphertext_hex, created, persona_pk_hash])?,
                 ObjectKind::Response => tx.execute("INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                     params![id, epoch, ephem_pub, iv_hex, ciphertext_hex, created])?,
                 ObjectKind::Mailbox => tx.execute("INSERT INTO mailbox VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -97,6 +107,102 @@ impl Community<'_> {
             }
             Ok(json!({field: id}))
         })
+    }
+
+    pub fn claim_persona(
+        &mut self,
+        body: &Value,
+        _now: i64,
+        authorize: impl FnOnce(i64) -> Result<()>,
+    ) -> Result<PendingWrite<'_>> {
+        let claim = PersonaClaim::parse(
+            body,
+            &self.identity.deployment,
+            enrollment::active(self.db)?,
+        )?;
+        let hash = claim.persona_pk_hash.as_str();
+        let handle = claim.handle_hash.as_str();
+        let epoch = claim.proof.epoch.get();
+        self.proof_write(&claim.proof, authorize, |tx, _, created| {
+            if persona_status(tx, hash)?.is_some() {
+                return Err(Rejection::new(409, "Persona already exists").into());
+            }
+            let taken: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM personas WHERE handle_hash = ?)",
+                [handle], |r| r.get(0),
+            )?;
+            if taken {
+                return Err(Rejection::new(409, "Handle already taken").into());
+            }
+            tx.execute(
+                "INSERT INTO personas (persona_pk_hash, handle_hash, iv_hex, ciphertext_hex, created_at) VALUES (?, ?, ?, ?, ?)",
+                params![hash, handle, claim.envelope.iv_hex, claim.envelope.ciphertext_hex, created],
+            )?;
+            tx.execute("INSERT INTO persona_epochs VALUES (?, ?)", params![epoch, hash])?;
+            Ok(json!({"persona_pk_hash": hash, "status": "active"}))
+        })
+    }
+
+    pub fn activate_persona(
+        &mut self,
+        body: &Value,
+        authorize: impl FnOnce(i64) -> Result<()>,
+    ) -> Result<PendingWrite<'_>> {
+        let activation = PersonaActivation::parse(
+            body,
+            &self.identity.deployment,
+            enrollment::active(self.db)?,
+        )?;
+        let hash = activation.persona_pk_hash.as_str();
+        let epoch = activation.proof.epoch.get();
+        decide_persona_activation(
+            persona_status(self.db, hash)?,
+            persona_active(self.db, epoch, hash)?,
+        )?;
+        self.proof_write(&activation.proof, authorize, |tx, _, _| {
+            // Repeat under the write lock: burn/mute may have committed during proof verification.
+            decide_persona_activation(persona_status(tx, hash)?, persona_active(tx, epoch, hash)?)?;
+            tx.execute(
+                "INSERT INTO persona_epochs VALUES (?, ?)",
+                params![epoch, hash],
+            )?;
+            Ok(json!({"persona_pk_hash": hash, "status": "active"}))
+        })
+    }
+
+    pub fn burn_persona(&mut self, body: &Value) -> Result<Value> {
+        let burn = PersonaBurn::parse(body, &self.identity.deployment)?;
+        let hash = burn.persona_pk_hash.as_str();
+        let tx = immediate(self.db)?;
+        match decide_persona_burn(persona_status(&tx, hash)?)? {
+            PersonaBurnDecision::TransitionToBurned => {
+                // Retain the record and handle reservation forever.
+                tx.execute(
+                    "UPDATE personas SET status = 'burned' WHERE persona_pk_hash = ?",
+                    [hash],
+                )?;
+            }
+            PersonaBurnDecision::AlreadyBurned => {}
+        }
+        tx.commit()?;
+        Ok(json!({"persona_pk_hash": hash, "status": "burned"}))
+    }
+
+    pub fn mute_persona(&mut self, body: &Value) -> Result<Value> {
+        let request = MutePersonaRequest::parse(body)?;
+        let hash = request.persona_pk_hash.as_str();
+        let tx = immediate(self.db)?;
+        match decide_persona_mute(persona_status(&tx, hash)?)? {
+            PersonaMuteDecision::TransitionToMuted => {
+                tx.execute(
+                    "UPDATE personas SET status = 'muted' WHERE persona_pk_hash = ?",
+                    [hash],
+                )?;
+            }
+            PersonaMuteDecision::AlreadyMuted => {}
+        }
+        tx.commit()?;
+        Ok(json!({"persona_pk_hash": hash, "status": "muted"}))
     }
 
     pub fn poll_vote(
@@ -201,9 +307,14 @@ impl Community<'_> {
         enrollment::get_epoch(&tx, epoch)?;
         let rows = match kind {
             ReadKind::Board => read_objects(&tx, "SELECT json_object('post_id', post_id, 'epoch', epoch, 'iv_hex', iv_hex,
-                'ciphertext_hex', ciphertext_hex, 'created_at', created_at) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
+                'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'persona_pk_hash', persona_pk_hash) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
             ReadKind::Responses => read_objects(&tx, "SELECT json_object('response_id', response_id, 'epoch', epoch, 'ephem_pub', ephem_pub,
                 'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at) FROM responses WHERE epoch = ? ORDER BY created_at DESC, response_id", [epoch])?,
+            ReadKind::Personas => read_objects(&tx, "SELECT json_object(
+                'persona_pk_hash', p.persona_pk_hash, 'handle_hash', handle_hash, 'status', status,
+                'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at,
+                'active_in_epoch', EXISTS(SELECT 1 FROM persona_epochs e WHERE e.epoch = ? AND e.persona_pk_hash = p.persona_pk_hash))
+                FROM personas p ORDER BY created_at ASC, persona_pk_hash ASC", [epoch])?,
             ReadKind::Mailbox => read_mailbox(&tx, epoch, tag)?,
             ReadKind::Polls => read_polls(&tx, epoch)?,
         };
@@ -356,4 +467,28 @@ fn read_polls(db: &Connection, epoch: i64) -> Result<Vec<Value>> {
 fn authorize_read(db: &Connection, epoch: i64, header: ReadTokenHeader<'_>) -> Result<()> {
     let pinned = enrollment::read_token_hash(db, epoch)?;
     Ok(protocol::verify_read_token(header, pinned.as_deref())?)
+}
+
+fn persona_status(db: &Connection, hash: &str) -> Result<Option<PersonaStatus>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT status FROM personas WHERE persona_pk_hash = ?",
+            [hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.as_deref().map(PersonaStatus::parse).transpose()?)
+}
+
+fn persona_active(db: &Connection, epoch: i64, hash: &str) -> Result<EpochPresence> {
+    let active: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM persona_epochs WHERE epoch = ? AND persona_pk_hash = ?)",
+        params![epoch, hash],
+        |r| r.get(0),
+    )?;
+    Ok(if active {
+        EpochPresence::ActiveInEpoch
+    } else {
+        EpochPresence::InactiveInEpoch
+    })
 }

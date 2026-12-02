@@ -182,5 +182,19 @@ in
           tlc -workers 1 -metadir "$TMPDIR/tlc" specs/ThreeService.tla
           touch "$out"
         '';
+    personas-spec =
+      pkgs.runCommand "proxeny-personas-spec"
+        {
+          nativeBuildInputs = [ pkgs.tlaplus ];
+          strictDeps = true;
+          __darwinAllowLocalNetworking = true;
+        }
+        ''
+          mkdir specs
+          cp ${../specs/Personas.tla} specs/Personas.tla
+          cp ${../specs/Personas.cfg} specs/Personas.cfg
+          tlc -workers 1 -metadir "$TMPDIR/tlc" specs/Personas.tla
+          touch "$out"
+        '';
   };
 }

@@ -8,3 +8,4 @@ export * from './zk.mjs';
 export * from './escrow.mjs';
 export * from './qr.mjs';
 export * from './config.mjs';
+export * from './persona.mjs';

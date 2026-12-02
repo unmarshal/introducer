@@ -5,9 +5,9 @@ import { generatePhrase } from '../sdk/crypto.mjs';
 
 // Optional: point PROXENY_PLAYWRIGHT_MODULE at an existing Playwright installation.
 // No browser automation dependency is added to the SDK or production bundles.
-export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alice, aliceClient, peerClient, outputDir }) {
+export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alice, carol, aliceClient, peerClient, outputDir }) {
   const { chromium } = await import(process.env.PROXENY_PLAYWRIGHT_MODULE);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.PROXENY_CHROMIUM_BIN });
   const errors = [];
   mkdirSync(outputDir, { recursive: true });
   try {
@@ -125,6 +125,10 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await page.locator('#intro-list button').filter({ hasText: 'First private preview' }).click();
     await page.locator('#intro-detail h3').getByText(owned.title, { exact: true }).waitFor();
     await page.locator('#tab-board').click();
+    await page.getByText('Posting as @cedar-harbor', { exact: true }).waitFor();
+    assert.equal(await page.locator('#post-attribution').inputValue(), 'persona');
+    await page.locator('#post-attribution').selectOption('anonymous');
+    assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
     const peerPost = (await aliceClient.board()).find(post => !post.own);
     const card = page.locator('#board-posts article').filter({ has: page.getByRole('heading', { name: peerPost.title, exact: true }) });
     await card.waitFor();
@@ -190,6 +194,76 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     assert(print.widths.every(width => Math.abs(parseFloat(width) - 42 * 96 / 25.4) < 1));
     await steward.screenshot({ path: join(outputDir, 'qr-print.png'), fullPage: true });
     await steward.pdf({ path: join(outputDir, 'qr-print.pdf'), format: 'A4', preferCSSPageSize: true });
+    await steward.emulateMedia({ media: 'screen' });
+    // Mute through the console, then retire and rotate the muted persona from the PWA.
+    const personaCard = steward.locator('#moderation-content article').filter({ hasText: owned.title });
+    await personaCard.getByRole('button', { name: 'Mute persona', exact: true }).click();
+    await steward.getByText('@cedar-harbor muted.', { exact: true }).waitFor();
+    await page.locator('#tab-board').click();
+    await page.getByText('@cedar-harbor (muted)', { exact: true }).first().waitFor();
+    assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
+    await page.locator('#persona-bar summary').click();
+    await page.locator('#persona-bar input').fill('quiet-foundry');
+    await page.getByRole('button', { name: 'Burn and claim new handle', exact: true }).click();
+    await page.getByText('Posting as @quiet-foundry', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal((await aliceClient.myPersona()).handle, 'quiet-foundry');
+    assert.equal(await page.locator('#post-attribution').inputValue(), 'persona');
+    await page.screenshot({ path: join(outputDir, 'persona-rotation.png'), fullPage: true });
+
+    // A newly unclaimed member gets an editable rolled suggestion and a working reroll.
+    const newcomer = await context.newPage();
+    newcomer.on('pageerror', error => errors.push(error.message));
+    await newcomer.goto(pwaUrl);
+    await newcomer.locator('#phrase').fill(carol.phrase);
+    await newcomer.locator('#restore button[type=submit]').click();
+    await newcomer.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
+    await newcomer.locator('#tab-board').click();
+    await newcomer.getByRole('button', { name: 'Claim handle', exact: true }).waitFor();
+    const suggestion = await newcomer.locator('#persona-bar input').inputValue();
+    await newcomer.getByRole('button', { name: 'Reroll', exact: true }).click();
+    assert.notEqual(await newcomer.locator('#persona-bar input').inputValue(), suggestion);
+    await newcomer.locator('#persona-bar input').fill('patient-kestrel');
+    await newcomer.getByRole('button', { name: 'Claim handle', exact: true }).click();
+    await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.locator('#new-post select[name=category]').selectOption(config.categories[0]);
+    await newcomer.locator('#new-post input[name=title]').fill('Persona UI post');
+    await newcomer.locator('#new-post textarea').fill('Posted through the member controls.');
+    await newcomer.locator('#new-post button').click();
+    await newcomer.getByText('Post published.', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal((await peerClient.board()).find(post => post.title === 'Persona UI post').author.handle, 'patient-kestrel');
+
+    // Device storage contains only encrypted salt; deleting its cache recovers it through issuance.
+    await newcomer.locator('#tab-membership').click();
+    await newcomer.locator('#save-passphrase').fill('persona-test-device-passphrase');
+    await newcomer.locator('#save button').click();
+    await newcomer.getByText('Encrypted membership saved on this device.', { exact: true }).waitFor();
+    const cache = await newcomer.evaluate(() => Object.entries(localStorage).filter(([key]) => key.includes(':handle-salt:')));
+    assert.equal(cache.length, 1);
+    const contentResponse = await fetch(stewardUrl + '/api/stewards/content');
+    const salt = (await contentResponse.json()).handle_salt;
+    assert(!cache[0][1].includes(salt));
+    let issues = 0;
+    await newcomer.route('**/api/directory/issue', route => { issues++; return route.continue(); });
+    await newcomer.locator('#lock').click();
+    await newcomer.reload();
+    await newcomer.locator('#unlock-passphrase').fill('persona-test-device-passphrase');
+    await newcomer.locator('#unlock button').click();
+    await newcomer.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
+    assert.equal(issues, 0);
+    await newcomer.locator('#tab-board').click();
+    await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
+    await newcomer.evaluate(() => {
+      for (const key of Object.keys(localStorage)) if (key.includes(':handle-salt:')) localStorage.removeItem(key);
+    });
+    await newcomer.locator('#lock').click();
+    await newcomer.reload();
+    await newcomer.locator('#unlock-passphrase').fill('persona-test-device-passphrase');
+    await newcomer.locator('#unlock button').click();
+    await newcomer.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
+    assert.equal(issues, 1);
+    await newcomer.locator('#tab-board').click();
+    await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
+    console.log('Chromium: Persona claim/reroll, signed post, anonymous toggle, steward mute, permanent burn/rotation and encrypted salt cache recovery passed');
     assert.deepEqual(errors, []);
     console.log('Chromium: local moderation decryption, Hide and Hide by ID, clean three-column QR print layout passed');
   } finally { await browser.close(); }

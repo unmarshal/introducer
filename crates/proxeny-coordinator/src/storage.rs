@@ -54,6 +54,15 @@ pub fn immediate(db: &mut Connection) -> Result<Transaction<'_>> {
 pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
     let tx = immediate(db)?;
     tx.execute_batch(include_str!("storage/schema.sql"))?;
+    let has_persona_column: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('board_posts') WHERE name = 'persona_pk_hash')",
+        [], |row| row.get(0),
+    )?;
+    if !has_persona_column {
+        tx.execute_batch(
+            "ALTER TABLE board_posts ADD COLUMN persona_pk_hash TEXT REFERENCES personas",
+        )?;
+    }
     if setting(&tx, "deployment")?.is_none() {
         set_setting(&tx, "deployment", deployment)?;
         set_setting(&tx, "seed", &hex::encode(random_seed()?))?;

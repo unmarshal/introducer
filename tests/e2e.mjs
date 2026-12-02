@@ -149,7 +149,7 @@ try {
     assert(!JSON.stringify(result).includes('read_token_hash'));
     return result;
   };
-  const communityRoutes = ['board', 'responses', 'mailbox', 'polls', 'intros/' + '12'.repeat(32)];
+  const communityRoutes = ['personas', 'board', 'responses', 'mailbox', 'polls', 'intros/' + '12'.repeat(32)];
   const assertAnonymousReadsDenied = async epoch => {
     for (const route of communityRoutes) {
       await assert.rejects(memberAPI(coord.url, '/v1/epochs/' + epoch + '/' + route),
@@ -167,7 +167,10 @@ try {
 
   assert((await api(coord.url, '/v1/health')).ok && (await api(directory.url, '/api/health')).ok);
   assert.equal((await api(coord.url, '/v1/manifest')).active_epoch, null);
-  assert.deepEqual(await steward('content'), { epoch: null, board_key: null, posts: [], polls: [] });
+  const initialContent = await steward('content');
+  const handleSalt = initialContent.handle_salt;
+  assert.match(handleSalt, /^[a-f0-9]{64}$/u);
+  assert.deepEqual(initialContent, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], polls: [] });
   await steward('open-epoch', { epoch: 1 });
   const manifest = await memberAPI(coord.url, '/v1/manifest');
   assert(!JSON.stringify(manifest).includes('read_token_hash'));
@@ -376,7 +379,9 @@ try {
       members: ['epoch', 'position', 'commitment'], history: ['epoch', 'sequence', 'entry'],
       checkpoints: ['epoch', 'sequence', 'envelope'],
       nullifiers: ['epoch', 'scope_hash', 'nullifier'],
-      board_posts: ['post_id', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
+      personas: ['persona_pk_hash', 'handle_hash', 'status', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      persona_epochs: ['epoch', 'persona_pk_hash'],
+      board_posts: ['post_id', 'persona_pk_hash', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
       mailbox: ['msg_id', 'epoch', 'tag_hex', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
       intros: ['hid', 'epoch', 'req_sig_pub', 'resp_sig_pub', 'req_ephem_pub', 'req_iv_hex', 'req_ciphertext_hex',
@@ -385,7 +390,7 @@ try {
       polls: ['poll_id', 'epoch', 'option_count', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       votes: ['epoch', 'poll_id', 'nullifier', 'option_index'],
     }, [...inviteCodes, ...names, ...fingerprints, ...people.flatMap(person => [person.pseudonym_id, person.auth_pubkey]),
-      ...communitySecrets, ...boardKeys, ...readTokens]);
+      ...communitySecrets, ...boardKeys, ...readTokens, handleSalt, 'handle_salt']);
   }
   privacy();
   console.log('Onboarded Alice and Bob. Database schemas, rows and WAL files preserve the role boundaries');
@@ -417,6 +422,7 @@ try {
   assert.equal(saved.blinded_msg_hash, digest(unhex(aliceIssue.blind.blinded_msg, 384)));
   const [retry, concurrentRetry] = await Promise.all([sendIssue(aliceIssue), sendIssue(aliceIssue)]);
   assert.equal(retry.blind_sig, saved.blind_sig);
+  assert.equal(retry.handle_salt, handleSalt);
   assert.deepEqual(concurrentRetry, retry);
   const otherBlind = await issuance(alice, epoch1, randomBytes(16));
   await assert.rejects(sendIssue(otherBlind), expectHttp(409, /different blind/u));
@@ -685,6 +691,67 @@ try {
   assert.deepEqual(await bobCommunity.polls(), []);
   console.log('Steward content key, ciphertext lists, cross-origin rejection and board/poll hiding passed');
 
+  // Persona lifecycle uses the same Groth16 verifier and the two epoch-wide slots.
+  const personaOptions = { handleSalt };
+  const alicePersonas = communityClient(config, epoch1, alice.entropy, boardKey1, communityFetch, personaOptions);
+  const bobPersonas = communityClient(config, epoch1, bob.entropy, boardKey1, communityFetch, personaOptions);
+  const carolPersonas = communityClient(config, epoch1, carol.entropy, boardKey1, communityFetch, personaOptions);
+  const suggestion = await alicePersonas.myPersona();
+  const alicePersona = await alicePersonas.claimPersona({ handle: suggestion.handle });
+  communitySecrets.push(alicePersona.handle);
+  assert.equal(alicePersona.generation, 0);
+  assert.equal(alicePersona.handle, suggestion.handle);
+  assert(await verifyProof(requests.get('/v1/personas/claim').proof));
+  const attributed = await alicePersonas.postBoard(postFields);
+  assert(await verifyProof(requests.get('/v1/board/posts').proof));
+  const viewed = (await bobPersonas.board()).find(post => post.post_id === attributed.post_id);
+  assert.deepEqual(viewed.author, { handle: alicePersona.handle, status: 'active',
+    persona_pk_hash: alicePersona.persona_pk_hash, own: false });
+  const spentBeforeCollision = coord.query('SELECT count(*) AS n FROM nullifiers').n;
+  await assert.rejects(bobPersonas.claimPersona({ handle: alicePersona.handle }), expectHttp(409, /Handle already taken/u));
+  assert.equal(coord.query('SELECT count(*) AS n FROM nullifiers').n, spentBeforeCollision);
+  await alicePersonas.burnPersona(alicePersona);
+  await alicePersonas.burnPersona(alicePersona);
+  await assert.rejects(alicePersonas.activatePersona(alicePersona), expectHttp(403, /Persona is burned/u));
+  await assert.rejects(alicePersonas.postBoard({ ...postFields, attribution: { mode: 'persona', persona: alicePersona } }),
+    expectHttp(403, /Persona is burned/u));
+  await assert.rejects(alicePersonas.claimPersona({ handle: alicePersona.handle }), expectHttp(409, /Handle already taken/u));
+  const rotatedPersona = await alicePersonas.claimPersona({ handle: 'cedar-harbor' });
+  communitySecrets.push(rotatedPersona.handle);
+  assert.equal(rotatedPersona.generation, 1);
+  assert.equal(requests.get('/v1/personas/claim').slot, 1);
+  await assert.rejects(alicePersonas.claimPersona({ handle: 'spare-kestrel' }), expectHttp(409, /^Already spent$/u));
+  const rotatedPost = await alicePersonas.postBoard(postFields);
+  const retired = (await alicePersonas.board()).find(post => post.post_id === attributed.post_id);
+  assert.equal(retired.author.status, 'burned');
+  assert.equal((await alicePersonas.board()).find(post => post.post_id === rotatedPost.post_id).author.handle, 'cedar-harbor');
+
+  const bobPersona = await bobPersonas.claimPersona({ handle: 'slate-beacon' });
+  const carolPersona = await carolPersonas.claimPersona({ handle: 'amber-cairn' });
+  communitySecrets.push(bobPersona.handle, carolPersona.handle);
+  const carolPost = await carolPersonas.postBoard(postFields);
+  const contentWithPersonas = await steward('content');
+  assert.equal(contentWithPersonas.handle_salt, handleSalt);
+  assert.deepEqual(contentWithPersonas.personas, await coordinator('epochs/1/personas'));
+  await steward('mute-persona', { persona_pk_hash: carolPersona.persona_pk_hash });
+  const beforeMuteRejection = coord.query('SELECT count(*) AS n FROM nullifiers').n;
+  await assert.rejects(carolPersonas.postBoard({ ...postFields, attribution: { mode: 'persona', persona: carolPersona } }),
+    expectHttp(403, /Persona is muted/u));
+  assert.equal(coord.query('SELECT count(*) AS n FROM nullifiers').n, beforeMuteRejection);
+  const anonymousPost = await carolPersonas.postBoard({ ...postFields, attribution: 'anonymous' });
+  const carolRows = await carolPersonas.board();
+  assert.equal(carolRows.find(post => post.post_id === anonymousPost.post_id).author, null);
+  assert.equal(carolRows.find(post => post.post_id === carolPost.post_id).author.status, 'muted');
+  await carolPersonas.burnPersona(carolPersona);
+  await assert.rejects(steward('mute-persona', { persona_pk_hash: carolPersona.persona_pk_hash }),
+    expectHttp(409, /Persona is burned/u));
+  privacy();
+  // Keep the existing hidden-content checks independent of the new lifecycle posts.
+  for (const post of await coordinator('epochs/1/board')) {
+    await steward('hide', { epoch: 1, object_type: 'board', object_id: post.post_id });
+  }
+  console.log('Personas: encrypted claims, reserved handles, permanent burns, immediate rotation, mute and anonymous fallback passed');
+
   const escrow = (await steward('escrow')).find(blob => blob.blob_id === bob.escrow.blob_id);
   const proofs = setup.shares.map(share => makeDecryptionShare(D, escrow, share));
   const publicQuorum = {
@@ -755,12 +822,20 @@ try {
   const boardKey2 = (await issueMember(config, epoch2, alice.entropy, alice.pseudonym_id, memberFetch)).board_key;
   assert.notEqual(boardKey2, boardKey1);
   await assert.rejects(issueMember(config, epoch2, bob.entropy, bob.pseudonym_id, memberFetch), expectHttp(403, /^revoked$/u));
-  const alice2Community = communityClient(config, epoch2, alice.entropy, boardKey2, communityFetch);
+  const alice2Community = communityClient(config, epoch2, alice.entropy, boardKey2, communityFetch, personaOptions);
+  assert.equal((await alice2Community.myPersona()).handle, rotatedPersona.handle);
+  assert.equal((await alice2Community.myPersona()).active_in_epoch, false);
+  await alice2Community.activatePersona(rotatedPersona);
+  assert.equal((await alice2Community.myPersona()).active_in_epoch, true);
+  await assert.rejects(alice2Community.activatePersona(rotatedPersona),
+    expectHttp(409, /already active in this epoch/u));
   const bob2Community = communityClient(config, epoch2, bob.entropy, boardKey1, communityFetch);
+  await assert.rejects(bob2Community.activatePersona(bobPersona), /absent from the sealed epoch/u);
   const nextPost = { category: 'Housing', title: 'October short-term sublet', body: 'A quiet furnished room near the green line.' };
   communitySecrets.push(...Object.values(nextPost));
   await alice2Community.postBoard(nextPost);
   assert.equal((await alice2Community.board())[0].title, nextPost.title);
+  assert.equal((await alice2Community.board())[0].author.handle, rotatedPersona.handle);
   for (const read of [() => bob2Community.board(), () => bob2Community.responses([]),
     () => bob2Community.mailbox(), () => bob2Community.polls(),
     () => bob2Community.status({ hid: '12'.repeat(32) })]) {
@@ -771,6 +846,8 @@ try {
   assert.equal(epoch2Content.board_key, boardKey2);
   assert.equal(epoch2Content.posts.length, 1);
   await assert.rejects(bob2Community.postBoard(nextPost), /absent from the sealed epoch/u);
+  await assert.rejects(bob2Community.postBoard({ ...nextPost, attribution: { mode: 'persona', persona: bobPersona } }),
+    /absent from the sealed epoch/u);
   const { members: members2 } = await snapshot(2);
   const period2 = utcPeriod();
   await assert.rejects(proveMembership(bob.entropy, D, 2, members2, messageHash(D, 2, 'request', 'x'),
@@ -794,8 +871,9 @@ try {
   assert.equal((await issuance({ ...alice, entropy: restored }, epoch1)).blind.blinded_msg, aliceIssue.blind.blinded_msg);
   const restoredKey = (await issueMember(config, epoch2, restored, alice.pseudonym_id, memberFetch)).board_key;
   assert.equal(restoredKey, boardKey2);
-  const restoredCommunity = communityClient(config, epoch2, restored, restoredKey, communityFetch);
+  const restoredCommunity = communityClient(config, epoch2, restored, restoredKey, communityFetch, personaOptions);
   assert.equal((await restoredCommunity.board())[0].own, true);
+  assert.equal((await restoredCommunity.myPersona()).generation, 1);
   for (const [object_type, object_id, route] of [
     ['board_post', post_id, 'board'], ['poll', poll_id, 'polls'],
   ]) {
@@ -803,7 +881,7 @@ try {
     assert.equal(hidden.hidden, true);
     assert.deepEqual(await coordinator('epochs/1/' + route), []);
   }
-  const invitedCommunity = communityClient(config, epoch2, carol.entropy, boardKey2, communityFetch);
+  const invitedCommunity = communityClient(config, epoch2, carol.entropy, boardKey2, communityFetch, personaOptions);
   const invitedPost = { category: 'Mentorship', title: 'Invited member offering feedback', body: 'Bring a draft to discuss.' };
   communitySecrets.push(...Object.values(invitedPost));
   const invitedResult = await invitedCommunity.postBoard(invitedPost);
@@ -814,7 +892,7 @@ try {
   console.log('Coordinator restart, phrase-only restore, signed moderation and final schema, row and WAL privacy checks passed');
   if (process.env.PROXENY_PLAYWRIGHT_MODULE) {
     const { browserChecks } = await import('./browser.mjs');
-    await browserChecks({ pwaUrl: pwa.url, stewardUrl: directory.url, config, branding, alice,
+    await browserChecks({ pwaUrl: pwa.url, stewardUrl: directory.url, config, branding, alice, carol,
       aliceClient: restoredCommunity, peerClient: invitedCommunity,
       outputDir: process.env.PROXENY_BROWSER_OUTPUT ?? join(root, 'browser-output') });
   }

@@ -49,8 +49,22 @@ CREATE TABLE IF NOT EXISTS nullifiers (
     nullifier TEXT NOT NULL,
     PRIMARY KEY (epoch, scope_hash, nullifier)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS personas (
+    persona_pk_hash TEXT PRIMARY KEY,
+    handle_hash TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'burned', 'muted')),
+    iv_hex TEXT NOT NULL,
+    ciphertext_hex TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS persona_epochs (
+    epoch INTEGER NOT NULL REFERENCES epochs,
+    persona_pk_hash TEXT NOT NULL REFERENCES personas,
+    PRIMARY KEY (epoch, persona_pk_hash)
+) STRICT;
 CREATE TABLE IF NOT EXISTS board_posts (
     post_id TEXT PRIMARY KEY,
+    persona_pk_hash TEXT REFERENCES personas,
     epoch INTEGER NOT NULL REFERENCES epochs,
     iv_hex TEXT NOT NULL,
     ciphertext_hex TEXT NOT NULL,

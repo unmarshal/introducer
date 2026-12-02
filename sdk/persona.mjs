@@ -1,0 +1,88 @@
+import { derive, digest, hashValue, isHex, publicKey, requireValue, unhex, validDeployment, validPublicKey } from './crypto.mjs';
+
+export const MAX_PERSONA_SLOTS = 2;
+
+const adjectives = Object.freeze([
+  'iron', 'ash', 'slate', 'amber', 'frost', 'cedar', 'flint', 'silver',
+  'golden', 'copper', 'bronze', 'steel', 'oak', 'pine', 'birch', 'elm',
+  'alder', 'maple', 'willow', 'yew', 'stone', 'granite', 'marble', 'onyx',
+  'opal', 'jade', 'pearl', 'ivory', 'azure', 'indigo', 'cobalt', 'russet',
+  'ochre', 'sage', 'moss', 'fern', 'reed', 'heather', 'laurel', 'olive',
+  'quiet', 'steady', 'patient', 'keen', 'bold', 'calm', 'clear', 'bright',
+  'fair', 'stout', 'true', 'swift', 'fleet', 'noble', 'royal', 'grand',
+  'north', 'south', 'east', 'west', 'dawn', 'dusk', 'winter', 'summer',
+]);
+const nouns = Object.freeze([
+  'kestrel', 'anvil', 'harbor', 'beacon', 'cairn', 'forge', 'guild', 'haven',
+  'tower', 'gate', 'bridge', 'anchor', 'compass', 'lantern', 'shield', 'helm',
+  'falcon', 'eagle', 'osprey', 'heron', 'raven', 'rook', 'wren', 'lark',
+  'finch', 'swift', 'owl', 'tern', 'swan', 'crane', 'hart', 'stag',
+  'fox', 'wolf', 'lynx', 'otter', 'badger', 'marten', 'sable', 'bison',
+  'ridge', 'vale', 'grove', 'glen', 'brook', 'river', 'fjord', 'shore',
+  'isle', 'cape', 'cliff', 'peak', 'crag', 'heath', 'moor', 'field',
+  'meadow', 'garden', 'orchard', 'bower', 'quill', 'loom', 'spindle', 'chisel',
+]);
+
+export function normalizeHandle(raw) {
+  requireValue(typeof raw === 'string', 'Invalid handle');
+  const handle = raw.trim().toLowerCase();
+  requireValue(/^[a-z0-9](?:[a-z0-9-]{1,22}[a-z0-9])$/u.test(handle), 'Invalid handle');
+  requireValue(!handle.includes('--'), 'Invalid handle');
+  return handle;
+}
+
+export function rollHandle(personaPk, attempt = 0) {
+  requireValue(validPublicKey(personaPk), 'Invalid persona public key');
+  requireValue(Number.isSafeInteger(attempt) && attempt >= 0, 'Invalid handle attempt');
+  const bytes = unhex(hashValue(['proxeny-roll-handle-v1', personaPk, String(attempt)]), 32);
+  const base = adjectives[bytes[0] % 64] + '-' + nouns[bytes[1] % 64];
+  return normalizeHandle(base + (attempt === 0 ? '' : '-' + (10 + bytes[2] % 90)));
+}
+
+export function derivePersonaKey(entropy, deploymentId, generation) {
+  requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
+  requireValue(Number.isSafeInteger(generation) && generation >= 0, 'Invalid persona generation');
+  const seed = derive(entropy, ['proxeny-persona-v1', deploymentId, String(generation)], 32);
+  const persona_pk = publicKey(seed);
+  return { seed, persona_pk, persona_pk_hash: digest(unhex(persona_pk, 32)) };
+}
+
+function validateLogInputs(deploymentId, handleSalt) {
+  requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
+  requireValue(isHex(handleSalt, 32), 'Invalid handle salt');
+}
+
+export function deriveHandleHash(deploymentId, handleSalt, handle) {
+  validateLogInputs(deploymentId, handleSalt);
+  return hashValue(['proxeny-handle-id-v1', deploymentId, handleSalt, normalizeHandle(handle)]);
+}
+
+export function derivePersonaLogKey(deploymentId, handleSalt) {
+  validateLogInputs(deploymentId, handleSalt);
+  return derive(unhex(handleSalt, 32), ['proxeny-persona-log-v1', deploymentId], 32);
+}
+
+export const personaClaimAad = (D, personaPkHash, handleHash) =>
+  ['proxeny-persona-claim-v1', D, personaPkHash, handleHash];
+export const personaClaimSigValue = (D, epoch, personaPk, handleHash, ciphertextDigest) =>
+  ['proxeny-persona-claim-sig-v1', D, String(epoch), personaPk, handleHash, ciphertextDigest];
+export const personaActivateSigValue = (D, epoch, personaPk) =>
+  ['proxeny-persona-activate-v1', D, String(epoch), personaPk];
+export const personaBurnSigValue = (D, personaPk) => ['proxeny-persona-burn-v1', D, personaPk];
+export const boardPersonaSigValue = (D, epoch, postId, ciphertextDigest) =>
+  ['proxeny-board-persona-v1', D, String(epoch), postId, ciphertextDigest];
+export const boardPersonaPayloadDigest = (postId, personaPkHash, ciphertextDigest) =>
+  hashValue(['proxeny-board-post-v1', postId, personaPkHash, ciphertextDigest]);
+
+// Pure boundary check shared by member and steward decryption shells.
+export function parsePersonaRecord(D, handleSalt, row, payload) {
+  requireValue(validPublicKey(payload?.persona_pk), 'Invalid persona public key');
+  requireValue(digest(unhex(payload.persona_pk, 32)) === row.persona_pk_hash, 'Persona key hash mismatch');
+  const handle = normalizeHandle(payload.handle);
+  requireValue(payload.handle === handle, 'Noncanonical persona handle');
+  requireValue(deriveHandleHash(D, handleSalt, handle) === row.handle_hash, 'Persona handle hash mismatch');
+  requireValue(['active', 'burned', 'muted'].includes(row.status), 'Invalid persona status');
+  requireValue([0, 1, false, true].includes(row.active_in_epoch), 'Invalid persona epoch membership');
+  return { persona_pk_hash: row.persona_pk_hash, persona_pk: payload.persona_pk, handle,
+    status: row.status, active_in_epoch: Boolean(row.active_in_epoch) };
+}

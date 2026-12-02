@@ -2,6 +2,11 @@ import { x25519 } from '@noble/curves/ed25519.js';
 import {
   canonical, derive, digest, hashValue, hex, isHex, publicKey, randomBytes, requireValue, signValue, unhex, validDeployment, validEpoch, validPublicKey,
 } from './crypto.mjs';
+import {
+  MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
+  derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
+  personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
+} from './persona.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes } from './community-format.mjs';
 
@@ -118,6 +123,7 @@ function isValidPollDefinition(question, options) {
 
 export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   epoch = manifest.active_epoch,
+  handleSalt,
   membership = () => checkMembership(config, manifest, entropy, epoch, null, fetcher),
 } = {}) {
   const { D } = manifest;
@@ -189,15 +195,162 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     throw new Error('Daily limit reached for this action');
   }
 
+  // --- Personas ---
+
+  async function personas() {
+    if (handleSalt === undefined) return [];
+    const key = derivePersonaLogKey(D, handleSalt);
+    try {
+      const rows = await readCoordinator(epochPrefix + 'personas');
+      const owned = new Map();
+      // Every generation requires a permanent claim row, so the log length bounds discovery.
+      for (let generation = 0; generation <= rows.length; generation++) {
+        const derived = derivePersonaKey(entropy, D, generation);
+        owned.set(derived.persona_pk_hash, generation);
+        derived.seed.fill(0);
+      }
+      const result = [];
+      for (const row of rows) {
+        try {
+          const payload = await decryptPadded(key, row, paddedSizes.persona,
+            personaClaimAad(D, row.persona_pk_hash, row.handle_hash));
+          const persona = parsePersonaRecord(D, handleSalt, row, payload);
+          const generation = owned.get(persona.persona_pk_hash);
+          result.push({ ...persona, own: generation !== undefined, generation });
+        } catch {
+          // An invalid encrypted record cannot supply an author identity.
+        }
+      }
+      return result;
+    } finally {
+      key.fill(0);
+    }
+  }
+
+  function nextPersona(list) {
+    const claimed = new Set(list.map(persona => persona.persona_pk_hash));
+    const takenHandles = new Set(list.map(persona => persona.handle));
+    for (let generation = 0; generation <= list.length; generation++) {
+      const key = derivePersonaKey(entropy, D, generation);
+      key.seed.fill(0);
+      if (!claimed.has(key.persona_pk_hash)) {
+        let attempt = 0;
+        let handle = rollHandle(key.persona_pk, attempt);
+        while (takenHandles.has(handle)) {
+          attempt += 1;
+          handle = rollHandle(key.persona_pk, attempt);
+        }
+        return { persona_pk: key.persona_pk, persona_pk_hash: key.persona_pk_hash,
+          generation, handle, status: 'unclaimed',
+          active_in_epoch: false, own: true };
+      }
+    }
+    throw new Error('Persona generation unavailable');
+  }
+
+  async function myPersona(list) {
+    list ??= await personas();
+    const active = list.filter(persona => persona.own && persona.status === 'active')
+      .sort((left, right) => left.generation - right.generation);
+    return active.findLast(persona => persona.active_in_epoch) ?? active.at(-1) ?? nextPersona(list);
+  }
+
+  function ownPersonaKey(persona) {
+    requireValue(persona && Number.isSafeInteger(persona.generation), 'Persona is not owned by this member');
+    const key = derivePersonaKey(entropy, D, persona.generation);
+    if (key.persona_pk !== persona.persona_pk || key.persona_pk_hash !== persona.persona_pk_hash) {
+      key.seed.fill(0);
+      throw new Error('Persona is not owned by this member');
+    }
+    return key;
+  }
+
+  async function submitPersona(route, body, message, slot) {
+    const { personaSlotScope } = await import('./zk.mjs');
+    requireValue(slot === undefined || slot === 0 || slot === 1, 'Invalid persona slot');
+    const group = await membership();
+    const slots = slot === undefined ? Array.from({ length: MAX_PERSONA_SLOTS }, (_, index) => index) : [slot];
+    for (const candidate of slots) {
+      try {
+        return await submitWithProof(route, { ...body, slot: candidate }, message,
+          personaSlotScope(D, epoch, candidate), group);
+      } catch (error) {
+        if (error.status !== 409 || error.message !== 'Already spent') throw error;
+        if (candidate === slots.at(-1)) throw error;
+      }
+    }
+  }
+
+  async function claimPersona({ handle, slot } = {}) {
+    const { personaClaimMessage } = await import('./zk.mjs');
+    const next = nextPersona(await personas());
+    const normalized = normalizeHandle(handle ?? next.handle);
+    const key = ownPersonaKey(next);
+    let logKey;
+    try {
+      logKey = derivePersonaLogKey(D, handleSalt);
+      const handle_hash = deriveHandleHash(D, handleSalt, normalized);
+      const box = await encryptPadded(logKey, { handle: normalized, persona_pk: key.persona_pk },
+        paddedSizes.persona, personaClaimAad(D, key.persona_pk_hash, handle_hash));
+      const ciphertextHash = ciphertextDigest(box, paddedSizes.persona);
+      const persona_sig = signValue(key.seed,
+        personaClaimSigValue(D, epoch, key.persona_pk, handle_hash, ciphertextHash));
+      await submitPersona('/personas/claim', { persona_pk: key.persona_pk, handle_hash, ...box, persona_sig },
+        personaClaimMessage(D, epoch, key.persona_pk_hash, handle_hash, ciphertextHash), slot);
+      return { ...next, handle: normalized, status: 'active', active_in_epoch: true };
+    } finally {
+      key.seed.fill(0);
+      logKey?.fill(0);
+    }
+  }
+
+  async function activatePersona(persona, { slot } = {}) {
+    const { personaActivateMessage } = await import('./zk.mjs');
+    const key = ownPersonaKey(persona);
+    try {
+      const persona_sig = signValue(key.seed, personaActivateSigValue(D, epoch, key.persona_pk));
+      await submitPersona('/personas/activate', { persona_pk: key.persona_pk, persona_sig },
+        personaActivateMessage(D, epoch, key.persona_pk_hash), slot);
+      return { ...persona, active_in_epoch: true };
+    } finally {
+      key.seed.fill(0);
+    }
+  }
+
+  async function burnPersona(persona) {
+    const key = ownPersonaKey(persona);
+    try {
+      const persona_sig = signValue(key.seed, personaBurnSigValue(D, key.persona_pk));
+      return await callCoordinator('/personas/burn', { persona_pk: key.persona_pk, persona_sig });
+    } finally {
+      key.seed.fill(0);
+    }
+  }
+
+  async function resolveAttribution(attribution) {
+    if (attribution === undefined) {
+      const persona = handleSalt === undefined ? null : await myPersona();
+      return persona?.status === 'active' && persona.active_in_epoch ? persona : null;
+    }
+    const mode = typeof attribution === 'string' ? attribution : attribution?.mode;
+    requireValue(mode === 'persona' || mode === 'anonymous', 'Invalid post attribution');
+    if (mode === 'anonymous') return null;
+    const persona = attribution?.persona ?? await myPersona();
+    requireValue(persona?.status !== 'unclaimed', 'Claim a persona first');
+    return persona;
+  }
+
   // --- Board ---
 
-  async function postBoard({ category, title, body }) {
+  async function postBoard({ category, title, body, attribution }) {
     requireValue(config.categories.includes(category) && isNonEmptyText(title) && isNonEmptyText(body), 'Enter a category, title and post');
 
+    const persona = await resolveAttribution(attribution);
     const post_id = hex(randomBytes(16));
     const reqKeys = requestKeys(post_id);
     const intro = introKeys(post_id, 'requester');
     const payload = {
+      ...(persona ? { persona_pk: persona.persona_pk } : {}),
       category,
       title,
       body,
@@ -212,11 +365,21 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const box = await withBoardKey(key =>
       encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post_id)),
     );
-    return submitRateLimited('/board/posts', { post_id, ...box }, 'request', ciphertextDigest(box, paddedSizes.board));
+    const ciphertextHash = ciphertextDigest(box, paddedSizes.board);
+    if (!persona) return submitRateLimited('/board/posts', { post_id, ...box }, 'request', ciphertextHash);
+    const key = ownPersonaKey(persona);
+    try {
+      const persona_sig = signValue(key.seed, boardPersonaSigValue(D, epoch, post_id, ciphertextHash));
+      return await submitRateLimited('/board/posts', { post_id, ...box, persona_pk: key.persona_pk, persona_sig },
+        'request', boardPersonaPayloadDigest(post_id, key.persona_pk_hash, ciphertextHash));
+    } finally {
+      key.seed.fill(0);
+    }
   }
 
-  async function board() {
+  async function board(knownPersonas) {
     const rows = await readCoordinator(epochPrefix + 'board');
+    const authors = new Map((knownPersonas ?? await personas()).map(persona => [persona.persona_pk_hash, persona]));
     return withBoardKey(async key => {
       const posts = [];
       for (const row of rows) {
@@ -241,7 +404,16 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
           zeroizeKeys(reqKeys);
           zeroizeKeys(intro);
 
-          posts.push({ ...post, post_id, created_at, own });
+          let author = null;
+          if (row.persona_pk_hash != null) {
+            if (!validPublicKey(post.persona_pk)) continue;
+            if (digest(unhex(post.persona_pk, 32)) !== row.persona_pk_hash) continue;
+            const persona = authors.get(row.persona_pk_hash);
+            if (!persona) continue;
+            author = { handle: persona.handle, status: persona.status,
+              persona_pk_hash: persona.persona_pk_hash, own: persona.own };
+          }
+          posts.push({ ...post, post_id, created_at, own, author });
         } catch {
           // Ignore undecryptable rows.
         }
@@ -416,6 +588,11 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   return {
+    personas,
+    myPersona,
+    claimPersona,
+    activatePersona,
+    burnPersona,
     postBoard,
     board,
     respond,

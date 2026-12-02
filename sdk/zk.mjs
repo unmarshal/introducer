@@ -41,3 +41,10 @@ export { verifyProof };
 export async function terminateZk() {
   await globalThis.curve_bn128?.terminate?.();
 }
+
+export const personaSlotScope = (D, epoch, slot) =>
+  signal(['proxeny-persona-slot-v1', D, String(epoch), String(slot)]);
+export const personaClaimMessage = (D, epoch, personaPkHash, handleHash, ciphertextDigest) =>
+  signal(['proxeny-persona-claim-v1', D, String(epoch), personaPkHash, handleHash, ciphertextDigest]);
+export const personaActivateMessage = (D, epoch, personaPkHash) =>
+  signal(['proxeny-persona-activate-v1', D, String(epoch), personaPkHash]);

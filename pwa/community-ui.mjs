@@ -1,5 +1,13 @@
+import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
 import { byId, node } from '../sdk/ui.mjs';
 import { buildIntroductionList, introductionId, parseRespondedPosts, respondedStorageKey, selectIntroduction } from './intro-list.mjs';
+
+function authorLabel(author) {
+  if (!author) return 'Anonymous';
+  if (author.status === 'burned') return '@' + author.handle + ' (retired)';
+  if (author.status === 'muted') return '@' + author.handle + ' (muted)';
+  return '@' + author.handle;
+}
 
 const sections = ['membership', 'board', 'introductions', 'polls'];
 const enable = (id, value) => { byId(id).querySelector('button[type=submit]').disabled = !value; };
@@ -27,6 +35,9 @@ export function communityUi(config, changeBusy) {
   let responded = [];
   let storageNotice = '';
   let posts = [];
+  let persona;
+  let takenHandles = new Set();
+  let rerollAttempt = 0;
   let replies = [];
   let pollVersion = '';
   let pollRefreshInFlight = false;
@@ -130,6 +141,7 @@ export function communityUi(config, changeBusy) {
     const active = client;
     const cards = posts.filter(post => filters.has(post.category)).map(post => {
       const card = node('article', undefined, 'feed-item');
+      card.append(node('small', authorLabel(post.author), 'muted'));
       card.append(node('small', post.category, 'muted'), node('h3', post.title), node('p', post.body));
       if (post.own) card.append(node('small', 'Your post', 'muted'));
       const details = node('details');
@@ -176,12 +188,89 @@ export function communityUi(config, changeBusy) {
     }).filter(Boolean);
     byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
   }
+  function renderPersona() {
+    const bar = byId('persona-bar');
+    const attribution = byId('post-attribution');
+    bar.replaceChildren();
+    attribution.replaceChildren();
+    const available = persona?.status === 'active' && persona.active_in_epoch;
+    if (available) {
+      const option = node('option', 'Post as @' + persona.handle);
+      option.value = 'persona';
+      option.defaultSelected = true;
+      attribution.append(option);
+    }
+    const anonymous = node('option', 'Post anonymously');
+    anonymous.value = 'anonymous';
+    anonymous.defaultSelected = !available;
+    attribution.append(anonymous);
+    if (!client || !persona) return;
+
+    const active = client;
+    const current = persona;
+    const handleInput = value => {
+      const label = node('label', 'Handle');
+      const input = node('input');
+      Object.assign(input, { value, maxLength: 24, minLength: 3, autocomplete: 'off' });
+      label.append(input);
+      return { label, input };
+    };
+    if (current.status === 'unclaimed') {
+      const { label, input } = handleInput(current.handle);
+      bar.append(label, button('Reroll', () => {
+        let candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+        while (takenHandles.has(candidate)) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+        input.value = candidate;
+      }));
+      bar.append(button('Claim handle', () => void run(async () => {
+        await active.claimPersona({ handle: input.value });
+        await loadBoard();
+      }, 'Claiming handle…')));
+      return;
+    }
+    if (current.status === 'active' && !current.active_in_epoch) {
+      bar.append(button('Activate @' + current.handle + ' for Epoch ' + visibleEpoch, () => void run(async () => {
+        await active.activatePersona(current);
+        await loadBoard();
+      }, 'Activating persona…')));
+    } else {
+      bar.append(node('span', available ? 'Posting as @' + current.handle : '@' + current.handle + ' (muted)', 'badge'));
+    }
+    const details = node('details');
+    details.append(node('summary', 'Burn & rotate handle'));
+    details.append(node('p', 'Burning permanently retires @' + current.handle + ' forever. Its handle cannot be reclaimed. You can claim or activate two handles per epoch. A replacement can fail if that allowance is used.', 'hint'));
+    const { label, input } = handleInput('');
+    input.placeholder = 'Optional new handle';
+    details.append(label, button('Burn and claim new handle', () => void run(async () => {
+      const handle = input.value.trim() ? normalizeHandle(input.value) : undefined;
+      if (handle && (await active.personas()).some(item => item.handle === handle)) {
+        throw new Error('Handle already taken');
+      }
+      await active.burnPersona(current);
+      try {
+        await active.claimPersona({ handle });
+      } finally {
+        // A failed replacement must still show that the old persona was permanently burned.
+        await loadBoard();
+      }
+    }, 'Burning and rotating persona…'), 'danger compact'));
+    bar.append(details);
+  }
+
   async function loadBoard() {
     const active = client;
-    if (!active) return renderBoard();
-    const current = await active.board();
+    if (!active) { renderPersona(); return renderBoard(); }
+    const personas = await active.personas();
+    const nextPersona = await active.myPersona(personas);
+    const current = await active.board(personas);
     const received = await active.responses(current);
     if (client !== active) return;
+    takenHandles = new Set(personas.map(item => item.handle));
+    persona = nextPersona;
+    if (persona.status === 'unclaimed') {
+      persona = personas.findLast(item => item.own && item.status === 'muted') ?? persona;
+    }
+    renderPersona();
     posts = current;
     replies = received;
     renderBoard();
@@ -333,9 +422,9 @@ export function communityUi(config, changeBusy) {
   byId('refresh-board').addEventListener('click', () => void run(loadBoard, 'Refreshing board…'));
   byId('refresh-intro').addEventListener('click', () => void run(loadIntroductions, 'Refreshing introductions…'));
   byId('refresh-polls').addEventListener('click', () => void run(loadPolls, 'Refreshing tallies…'));
-  onSubmit(byId('new-post'), async ({ category, title, body }) => {
+  onSubmit(byId('new-post'), async ({ category, title, body, attribution }) => {
     if (!client) throw new Error('Board access is unavailable');
-    await client.postBoard({ category, title: title.trim(), body: body.trim() });
+    await client.postBoard({ category, title: title.trim(), body: body.trim(), attribution });
     await loadBoard();
   }, 'Generating post proof…', 'Post published.');
   onSubmit(byId('new-poll'), async ({ question, options }) => {
@@ -372,6 +461,10 @@ export function communityUi(config, changeBusy) {
       for (const id of ['new-post', 'new-poll']) byId(id).reset();
       enable('new-post', false);
       enable('new-poll', false);
+      persona = undefined;
+      takenHandles = new Set();
+      rerollAttempt = 0;
+      renderPersona();
       for (const id of ['board-posts', 'board-responses', 'intro-list', 'intro-detail', 'poll-list']) byId(id).replaceChildren();
       select('membership');
       byId('member-tabs').hidden = true;
@@ -380,6 +473,10 @@ export function communityUi(config, changeBusy) {
     update(next, epoch) {
       if (client === next && visibleEpoch === epoch) return;
       client = next;
+      persona = undefined;
+      takenHandles = new Set();
+      rerollAttempt = 0;
+      renderPersona();
       visibleEpoch = epoch;
       selectedIntroId = undefined;
       introductions = [];

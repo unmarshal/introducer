@@ -27,6 +27,7 @@ let community;
 let communityEpoch;
 let keepOnDevice = false;
 const boardKeys = new Map();
+let handleSalt;
 const locked = () => !entropy;
 const restoreButton = byId('restore').querySelector('button[type=submit]');
 function badge(text, warning = false) {
@@ -81,6 +82,7 @@ function lock() {
   entropy = undefined;
   keepOnDevice = false;
   boardKeys.clear();
+  handleSalt = undefined;
   communityEpoch = undefined;
   community.lock();
   redeemedEpoch = null;
@@ -123,6 +125,27 @@ async function cachedBoardKey(epoch, boardKey, material = entropy) {
       if (isHex(recovered, 32)) return recovered;
     }
   } catch { /* An unavailable cache can be recovered through issuance. */ }
+  finally { key.fill(0); }
+}
+
+async function cachedHandleSalt(value, material = entropy) {
+  const context = ['proxeny-handle-salt-cache-v1', config.deploymentId, config.manifestFingerprint];
+  const key = derive(material, context, 32);
+  const id = storageKey + ':handle-salt:' + byId('auth-key').value;
+  try {
+    if (value !== undefined) {
+      if (keepOnDevice) {
+        const box = await encryptPadded(key, value, 80, context);
+        localStorage.setItem(id, JSON.stringify(box));
+      }
+      return;
+    }
+    const saved = localStorage.getItem(id);
+    if (saved) {
+      const recovered = await decryptPadded(key, JSON.parse(saved), 80, context);
+      if (isHex(recovered, 32)) return recovered;
+    }
+  } catch { /* Issuance recovers an absent or invalid cache. */ }
   finally { key.fill(0); }
 }
 
@@ -253,10 +276,12 @@ async function refresh(refreshMode) {
       if (persisted) refreshDelay = 60_000;
       badge(status);
       membershipMessage(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
-      if (!boardKeys.has(active)) {
-        let key = await awaitCurrent(cachedBoardKey(active, undefined, material));
-        if (!key && member.standing === 'active') {
-          ({ board_key: key } = await awaitCurrent(issueMember(config, manifest, material, member.pseudonym_id)));
+      if (!boardKeys.has(active) || !handleSalt) {
+        let key = boardKeys.get(active) ?? await awaitCurrent(cachedBoardKey(active, undefined, material));
+        handleSalt ??= await awaitCurrent(cachedHandleSalt(undefined, material));
+        if ((!key || !handleSalt) && member.standing === 'active') {
+          ({ board_key: key, handle_salt: handleSalt } = await awaitCurrent(issueMember(config, manifest, material, member.pseudonym_id)));
+          await awaitCurrent(cachedHandleSalt(handleSalt, material));
           await awaitCurrent(cachedBoardKey(active, key, material));
         }
         if (key) boardKeys.set(active, key);
@@ -264,7 +289,7 @@ async function refresh(refreshMode) {
       if (boardKeys.has(active) && communityEpoch !== active) {
         communityEpoch = active;
         const client = communityClient(config, manifest, entropy, boardKeys.get(active), undefined,
-          { membership: () => checkAndPin(manifest, active) });
+          { handleSalt, membership: () => checkAndPin(manifest, active) });
         community.update(client, active);
       }
     } else if (member.standing === 'unregistered') {
@@ -280,6 +305,8 @@ async function refresh(refreshMode) {
           const result = await awaitCurrent(enrollMember(config, manifest, material, member.pseudonym_id));
           redemption = result.status;
           boardKeys.set(active, result.board_key);
+          handleSalt = result.handle_salt;
+          await awaitCurrent(cachedHandleSalt(handleSalt, material));
           await awaitCurrent(cachedBoardKey(active, result.board_key, material));
         }
         catch (error) {
@@ -400,6 +427,7 @@ byId('save').addEventListener('submit', async event => {
     localStorage.setItem(storageKey, JSON.stringify({ salt: hex(salt), iv: hex(iv), wrapped: hex(new Uint8Array(bytes)) }));
     keepOnDevice = true;
     await Promise.all([...boardKeys].map(([epoch, key]) => cachedBoardKey(epoch, key)));
+    if (handleSalt) await cachedHandleSalt(handleSalt);
     if (material !== entropy) return;
     message('Encrypted membership saved on this device.');
   } catch (error) {

@@ -83,8 +83,12 @@
       </section>
       <div class="feed">
         <section class="card">
-          <h2>New post</h2>
+          <div id="persona-bar" class="stack" aria-live="polite"></div>
+          <h2>Post to board</h2>
           <form id="new-post" class="stack">
+            <label>Attribution <select name="attribution" id="post-attribution">
+              <option value="anonymous">Post anonymously</option>
+            </select></label>
             <label>Category <select name="category" required></select></label>
             <label>Title <input name="title" maxlength="160" required></label>
             <label>Post <textarea name="body" rows="4" required></textarea></label>

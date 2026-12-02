@@ -66,6 +66,16 @@ pub struct ProofWrite<'a> {
 }
 
 impl<'a> ProofWrite<'a> {
+    pub const fn new(epoch: EpochNumber, proof: &'a Value, scope: String, message: String) -> Self {
+        Self {
+            epoch,
+            proof,
+            scope,
+            message,
+            period: None,
+        }
+    }
+
     fn rate_limited(
         body: &'a Value,
         deployment: &str,
@@ -110,6 +120,7 @@ pub struct EncryptedWrite<'a> {
     pub envelope: Envelope,
     pub options: Option<i64>,
     pub tag: Option<&'a str>,
+    pub persona_pk_hash: Option<String>,
     pub proof: ProofWrite<'a>,
 }
 
@@ -131,7 +142,11 @@ impl<'a> EncryptedWrite<'a> {
             "ciphertext_hex",
         ];
         required.extend_from_slice(kind.extra_fields());
-        protocol::fields(body, &required, &[])?;
+        let optional: &[&str] = match kind {
+            ObjectKind::Board => &["persona_pk", "persona_sig"],
+            ObjectKind::Response | ObjectKind::Mailbox | ObjectKind::Poll => &[],
+        };
+        protocol::fields(body, &required, optional)?;
         let id = hex_field(&body[field], 16, "Invalid object ID")?;
         let epoch = write_epoch(body)?;
         let envelope_kind = match kind {
@@ -170,6 +185,17 @@ impl<'a> EncryptedWrite<'a> {
         } else {
             digest(&hex::decode(&envelope.ciphertext_hex).expect("validated ciphertext hex"))
         };
+        let persona = if matches!(kind, ObjectKind::Board) {
+            protocol::persona::verify_board_persona(body, deployment, epoch, id, &payload_digest)?
+        } else {
+            None
+        };
+        let payload_digest = match &persona {
+            Some(hash) => {
+                protocol::persona::board_persona_payload_digest(id, hash, &payload_digest)
+            }
+            None => payload_digest,
+        };
         let proof = ProofWrite::rate_limited(
             body,
             deployment,
@@ -183,6 +209,7 @@ impl<'a> EncryptedWrite<'a> {
             envelope,
             options,
             tag,
+            persona_pk_hash: persona.map(|hash| hash.as_str().to_owned()),
             proof,
         })
     }

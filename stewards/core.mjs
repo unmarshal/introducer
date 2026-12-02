@@ -187,3 +187,9 @@ export function requireInviteSlotsAvailable({ pseudonymExists, blobIdExists }) {
   demand(!pseudonymExists, 'Pseudonym collision', 409);
   demand(!blobIdExists, 'Escrow ID collision', 409);
 }
+
+export function parseMutePersonaRequest(body) {
+  const { persona_pk_hash } = fields(body, ['persona_pk_hash']);
+  demand(isHex(persona_pk_hash, 32), 'Invalid persona public key hash');
+  return { persona_pk_hash };
+}

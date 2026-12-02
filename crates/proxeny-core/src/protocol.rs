@@ -1,4 +1,5 @@
 pub mod community;
+pub mod persona;
 
 pub use crate::tree::HistoryEntryKind;
 pub use community::{EncryptedWrite, IntroDeposit, ObjectKind, PollVote};

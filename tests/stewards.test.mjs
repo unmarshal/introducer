@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import { claimRequest, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
 import { api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
+import {
+  MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
+  derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
+  personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
+} from '../sdk/persona.mjs';
+import { parseMutePersonaRequest } from '../stewards/core.mjs';
 import { loadAdminKey } from '../stewards/admin-key.mjs';
 import { decideClaim, parseMintInvitesRequest, parseAutoSealInterval, decideIssuance, decideLookup, decideOpenEpoch } from '../stewards/core.mjs';
 import {
@@ -14,6 +20,76 @@ import {
 import { listen, send } from '../sdk/http.mjs';
 import { inviteQrSvg } from '../sdk/qr.mjs';
 import { startStewards } from '../stewards/server.mjs';
+
+// Persona boundaries and deterministic domains are browser-independent.
+{
+  assert.equal(MAX_PERSONA_SLOTS, 2);
+  assert.equal(normalizeHandle('  IRON-Harbor  '), 'iron-harbor');
+  for (const invalid of ['', 'ab', '-abc', 'abc-', 'a--b', 'a_b', 'éclair', 'x'.repeat(25), null, 12]) {
+    assert.throws(() => normalizeHandle(invalid));
+  }
+  assert.equal(normalizeHandle('a'.repeat(24)), 'a'.repeat(24));
+  const entropy = new Uint8Array(16).fill(7);
+  const key = derivePersonaKey(entropy, 'sample', 0);
+  assert.deepEqual(derivePersonaKey(entropy, 'sample', 0), key);
+  assert.notEqual(derivePersonaKey(entropy, 'other', 0).persona_pk, key.persona_pk);
+  assert.notEqual(derivePersonaKey(entropy, 'sample', 1).persona_pk, key.persona_pk);
+  assert.equal(key.persona_pk, publicKey(key.seed));
+  const first = rollHandle(key.persona_pk);
+  assert.equal(rollHandle(key.persona_pk), first);
+  assert.match(first, /^[a-z]+-[a-z]+$/u);
+  const rolls = new Set();
+  for (let attempt = 1; attempt <= 256; attempt++) {
+    const rolled = rollHandle(key.persona_pk, attempt);
+    assert.equal(rolled, rollHandle(key.persona_pk, attempt));
+    assert.equal(normalizeHandle(rolled), rolled);
+    assert.match(rolled, /^[a-z]+-[a-z]+-[1-9][0-9]$/u);
+    rolls.add(rolled);
+  }
+  assert(rolls.size > 240);
+  for (const attempt of [-1, 0.5, '0', Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => rollHandle(key.persona_pk, attempt));
+    assert.throws(() => derivePersonaKey(entropy, 'sample', attempt));
+  }
+  assert.throws(() => rollHandle('00'.repeat(32)));
+  const salt = 'ab'.repeat(32);
+  const handleHash = deriveHandleHash('sample', salt, first);
+  assert.equal(deriveHandleHash('sample', salt, ' ' + first.toUpperCase() + ' '), handleHash);
+  assert.notEqual(deriveHandleHash('other', salt, first), handleHash);
+  assert.notEqual(deriveHandleHash('sample', 'cd'.repeat(32), first), handleHash);
+  assert.equal(derivePersonaLogKey('sample', salt).length, 32);
+  assert.notDeepEqual(derivePersonaLogKey('sample', salt), derivePersonaLogKey('other', salt));
+  for (const [D, badSalt] of [['', salt], ['sample', salt.toUpperCase()], ['sample', 'ab'.repeat(31)]]) {
+    assert.throws(() => deriveHandleHash(D, badSalt, first));
+    assert.throws(() => derivePersonaLogKey(D, badSalt));
+  }
+  assert.deepEqual(parseMutePersonaRequest({ persona_pk_hash: key.persona_pk_hash }), { persona_pk_hash: key.persona_pk_hash });
+  for (const body of [{}, { persona_pk_hash: null }, { persona_pk_hash: 'AB'.repeat(32) },
+    { persona_pk_hash: 'ab'.repeat(31) }, { persona_pk_hash: key.persona_pk_hash, extra: 1 }]) {
+    assert.throws(() => parseMutePersonaRequest(body));
+  }
+  const row = { persona_pk_hash: key.persona_pk_hash, handle_hash: handleHash, status: 'active', active_in_epoch: 1 };
+  const payload = { persona_pk: key.persona_pk, handle: first };
+  assert.equal(parsePersonaRecord('sample', salt, row, payload).handle, first);
+  for (const changed of [{ ...row, persona_pk_hash: salt }, { ...row, handle_hash: salt },
+    { ...row, status: 'unknown' }, { ...row, active_in_epoch: 2 }]) {
+    assert.throws(() => parsePersonaRecord('sample', salt, changed, payload));
+  }
+  const sdk = await import('../sdk/index.mjs');
+  for (const name of ['MAX_PERSONA_SLOTS', 'normalizeHandle', 'rollHandle', 'derivePersonaKey', 'deriveHandleHash',
+    'derivePersonaLogKey', 'personaClaimAad', 'personaClaimSigValue', 'personaActivateSigValue', 'personaBurnSigValue',
+    'boardPersonaSigValue', 'boardPersonaPayloadDigest', 'personaSlotScope', 'personaClaimMessage', 'personaActivateMessage']) {
+    assert.notEqual(sdk[name], undefined, name);
+  }
+  assert.equal(sdk.paddedSizes.persona, 256);
+  // Literal domain vectors catch accidental spelling or integer/string drift.
+  assert.deepEqual(personaClaimAad('D', 'p', 'h'), ['proxeny-persona-claim-v1', 'D', 'p', 'h']);
+  assert.deepEqual(personaClaimSigValue('D', 2, 'p', 'h', 'c'), ['proxeny-persona-claim-sig-v1', 'D', '2', 'p', 'h', 'c']);
+  assert.deepEqual(personaActivateSigValue('D', 2, 'p'), ['proxeny-persona-activate-v1', 'D', '2', 'p']);
+  assert.deepEqual(personaBurnSigValue('D', 'p'), ['proxeny-persona-burn-v1', 'D', 'p']);
+  assert.deepEqual(boardPersonaSigValue('D', 2, 'i', 'c'), ['proxeny-board-persona-v1', 'D', '2', 'i', 'c']);
+  assert.equal(boardPersonaPayloadDigest('i', 'p', 'c'), hashValue(['proxeny-board-post-v1', 'i', 'p', 'c']));
+}
 
 // Read token vectors are shared with the Rust verifier; the second hash uses raw bytes.
 {
@@ -188,7 +264,7 @@ import { startStewards } from '../stewards/server.mjs';
     for (const route of ['/manifest', '/redeem', '/epochs/1/snapshot', '/board/posts', '/epochs/1/mailbox?tag=abcd']) {
       assert.equal(coordinatorEndpoint(base, route), prefix + route);
     }
-    for (const route of ['/admin/epochs', '/admin/seal', '/admin/hide']) {
+    for (const route of ['/admin/epochs', '/admin/seal', '/admin/hide', '/admin/mute-persona']) {
       const path = new URL(coordinatorEndpoint(base, route)).pathname;
       assert.equal(path, new URL(prefix).pathname + route);
       const body = '{"epoch":1}';

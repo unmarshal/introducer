@@ -147,6 +147,14 @@ pub fn router(app: App) -> Router {
         .route("/v1/admin/epochs", route(RegisterEpoch))
         .route("/v1/admin/seal", route(Seal))
         .route("/v1/admin/hide", route(Hide))
+        .route("/v1/admin/mute-persona", route(MutePersona))
+        .route("/v1/personas/claim", route(ClaimPersona))
+        .route("/v1/personas/activate", route(ActivatePersona))
+        .route("/v1/personas/burn", route(BurnPersona))
+        .route(
+            "/v1/epochs/{epoch}/personas",
+            epoch_route(|epoch| CommunityRead(epoch, ReadKind::Personas)),
+        )
         .fallback(async || error_response(&route_not_found().into()))
         .with_state(Arc::new(app))
 }
@@ -165,6 +173,10 @@ enum Route {
     RegisterEpoch,
     Seal,
     Hide,
+    MutePersona,
+    ClaimPersona,
+    ActivatePersona,
+    BurnPersona,
 }
 
 impl Route {
@@ -174,12 +186,17 @@ impl Route {
                 Access::PublicRead(CorsOriginPolicy::ClientOrSteward)
             }
             Self::CommunityRead(..) | Self::IntroStatus(..) => Access::CommunityRead,
-            Self::Redeem
+            Self::ClaimPersona
+            | Self::ActivatePersona
+            | Self::BurnPersona
+            | Self::Redeem
             | Self::EncryptedWrite(_)
             | Self::IntroDeposit
             | Self::IntroductionAction(_)
             | Self::PollVote => Access::ClientWrite,
-            Self::RegisterEpoch | Self::Seal | Self::Hide => Access::StewardWrite,
+            Self::RegisterEpoch | Self::Seal | Self::Hide | Self::MutePersona => {
+                Access::StewardWrite
+            }
         }
     }
 }
@@ -294,5 +311,13 @@ fn handle_route(app: &App, route: Route, access: Access, request: &RequestData) 
         Route::RegisterEpoch => community.register_epoch(&request.json()?, now),
         Route::Seal => community.seal(&request.json()?),
         Route::Hide => community.hide(&request.json()?),
+        Route::MutePersona => community.mute_persona(&request.json()?),
+        Route::ClaimPersona => community
+            .claim_persona(&request.json()?, now, |_| Ok(()))?
+            .commit(),
+        Route::ActivatePersona => community
+            .activate_persona(&request.json()?, |_| Ok(()))?
+            .commit(),
+        Route::BurnPersona => community.burn_persona(&request.json()?),
     }
 }

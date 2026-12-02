@@ -1,8 +1,9 @@
 import { inviteQrSvg } from '../sdk/qr.mjs';
 import { api, ApiError } from '../sdk/member.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
-import { unhex, validPublicKey } from '../sdk/crypto.mjs';
+import { digest, unhex, validPublicKey } from '../sdk/crypto.mjs';
 import { decryptPadded } from '../sdk/community.mjs';
+import { derivePersonaLogKey, personaClaimAad, parsePersonaRecord } from '../sdk/persona.mjs';
 import { paddedSizes } from '../sdk/community-format.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 
@@ -139,12 +140,24 @@ async function loadContent() {
     byId('moderation-status').textContent = 'Content could not be loaded. Try again.';
     throw error;
   }
-  const { epoch, board_key: boardKey, posts, polls } = content;
+  const { epoch, board_key: boardKey, handle_salt: handleSalt, personas, posts, polls } = content;
   byId('load-content').textContent = 'Refresh';
   if (epoch === null) {
     byId('moderation-status').textContent = 'No active epoch.';
     return;
   }
+  const authors = new Map();
+  const logKey = derivePersonaLogKey(setup.deploymentId, handleSalt);
+  try {
+    for (const row of personas) {
+      try {
+        const payload = await decryptPadded(logKey, row, paddedSizes.persona,
+          personaClaimAad(setup.deploymentId, row.persona_pk_hash, row.handle_hash));
+        const persona = parsePersonaRecord(setup.deploymentId, handleSalt, row, payload);
+        authors.set(persona.persona_pk_hash, persona);
+      } catch { /* Invalid records cannot supply moderation identities. */ }
+    }
+  } finally { logKey.fill(0); }
   const key = unhex(boardKey, 32);
   const cards = [];
   try {
@@ -157,10 +170,14 @@ async function loadContent() {
         let label = objectType === 'board' ? 'Board post' : 'Poll';
         let preview = 'Unable to decrypt this item';
         let detail = '';
+        let author;
         try {
           const value = await decryptPadded(key, row, paddedSizes[objectType], [tag, setup.deploymentId, String(epoch), objectId]);
           if (typeof value?.[titleField] === 'string') preview = value[titleField].slice(0, 160);
           if (objectType === 'board') {
+            if (validPublicKey(value.persona_pk) && digest(unhex(value.persona_pk, 32)) === row.persona_pk_hash) {
+              author = authors.get(row.persona_pk_hash);
+            }
             if (typeof value?.category === 'string') label += ' · ' + value.category.slice(0, 80);
             if (typeof value?.body === 'string') detail = value.body.slice(0, 160);
           } else if (Array.isArray(value?.options)) {
@@ -172,6 +189,10 @@ async function loadContent() {
         const id = node('code', objectId.slice(0, 12) + '…', 'muted');
         id.title = objectId;
         details.append(node('small', label, 'muted'), node('p', preview));
+        if (objectType === 'board') {
+          const attribution = author ? '@' + author.handle + (author.status === 'active' ? '' : ' (' + author.status + ')') : 'Anonymous';
+          details.append(node('small', attribution, 'muted'));
+        }
         if (detail) details.append(node('small', detail, 'muted'));
         details.append(id);
         const hide = node('button', 'Hide', 'danger compact');
@@ -179,6 +200,17 @@ async function loadContent() {
         hide.disabled = busy;
         hide.addEventListener('click', () => action(() => hideContent(epoch, objectType, objectId)));
         card.append(details, hide);
+        if (author?.status === 'active') {
+          const mute = node('button', 'Mute persona', 'danger compact');
+          mute.type = 'button';
+          mute.disabled = busy;
+          mute.addEventListener('click', () => action(async () => {
+            await get('mute-persona', { persona_pk_hash: author.persona_pk_hash });
+            await loadContent();
+            message('@' + author.handle + ' muted.');
+          }));
+          card.append(mute);
+        }
         cards.push(card);
       }
     }

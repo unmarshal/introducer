@@ -445,6 +445,7 @@ fn gates_community_reads_and_keeps_public_audits_open() -> Result<()> {
             "responses".to_owned(),
             "mailbox".to_owned(),
             "polls".to_owned(),
+            "personas".to_owned(),
             format!("intros/{hid}"),
             format!("intros/{absent_hid}"),
         ];
@@ -674,4 +675,346 @@ fn migrates_legacy_epochs_fail_closed_and_pins_once() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn persona_lifecycle_reserves_handles_and_rolls_back_rejected_proofs() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let steward = SigningKey::from_bytes(&[9; 32]);
+        let service = coordinator(&data.0, &steward)?;
+        let fixture: Value = serde_json::from_str(include_str!("fixtures/personas.json"))?;
+        let rsa: Value =
+            serde_json::from_str(include_str!("../../proxeny-core/fixtures/rsa-pss.json"))?;
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            json!({"epoch": 1, "spki": rsa["spki"], "opens": NOW - 60, "closes": NOW + 60,
+                "read_token_hash": digest(&[0xab; 32])}),
+            100,
+            StatusCode::OK,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/redeem",
+            Some(json!({"epoch": 1,
+            "token_msg": rsa["message"], "token_sig": rsa["signature"],
+            "commitment": fixture["commitments"][0]})),
+            StatusCode::OK,
+        )
+        .await?;
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/seal",
+            json!({"epoch": 1}),
+            101,
+            StatusCode::OK,
+        )
+        .await?;
+
+        let missing = client(
+            &service,
+            "/v1/epochs/1/personas",
+            None,
+            StatusCode::UNAUTHORIZED,
+        )
+        .await?;
+        assert_eq!(missing["error"], "Read token required");
+        community_read(
+            &service,
+            "/v1/epochs/1/personas",
+            &"ac".repeat(32),
+            StatusCode::UNAUTHORIZED,
+        )
+        .await?;
+        let claim = client(
+            &service,
+            "/v1/personas/claim",
+            Some(fixture["claim"].clone()),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(claim["persona_pk_hash"], fixture["hashes"][0]);
+        assert_persona_rejection(
+            &service,
+            "/v1/personas/claim",
+            &fixture["duplicateHandle"],
+            StatusCode::CONFLICT,
+            "Handle already taken",
+        )
+        .await?;
+        assert_persona_rejection(
+            &service,
+            "/v1/personas/claim",
+            &fixture["duplicatePersona"],
+            StatusCode::CONFLICT,
+            "Persona already exists",
+        )
+        .await?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM nullifiers", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        drop(db);
+
+        // A valid post rejected by moderation leaves its nullifier unused.
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/mute-persona",
+            json!({"persona_pk_hash": fixture["hashes"][0]}),
+            102,
+            StatusCode::OK,
+        )
+        .await?;
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/mute-persona",
+            json!({"persona_pk_hash": fixture["hashes"][0]}),
+            103,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_persona_rejection(
+            &service,
+            "/v1/board/posts",
+            &fixture["post"],
+            StatusCode::FORBIDDEN,
+            "Persona is muted",
+        )
+        .await?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM nullifiers", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        drop(db);
+        for _ in 0..2 {
+            let burned = client(
+                &service,
+                "/v1/personas/burn",
+                Some(fixture["burns"][0].clone()),
+                StatusCode::OK,
+            )
+            .await?;
+            assert_eq!(burned["status"], "burned");
+        }
+        assert_persona_rejection(
+            &service,
+            "/v1/board/posts",
+            &fixture["post"],
+            StatusCode::FORBIDDEN,
+            "Persona is burned",
+        )
+        .await?;
+        let muted = admin(
+            &service,
+            &steward,
+            "/v1/admin/mute-persona",
+            json!({"persona_pk_hash": fixture["hashes"][0]}),
+            104,
+            StatusCode::CONFLICT,
+        )
+        .await?;
+        assert_eq!(muted["error"], "Persona is burned");
+        assert_persona_rejection(
+            &service,
+            "/v1/personas/claim",
+            &fixture["duplicateHandle"],
+            StatusCode::CONFLICT,
+            "Handle already taken",
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/personas/claim",
+            Some(fixture["rotation"].clone()),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_persona_rejection(
+            &service,
+            "/v1/personas/claim",
+            &fixture["exhausted"],
+            StatusCode::CONFLICT,
+            "Already spent",
+        )
+        .await?;
+        let rows = community_read(
+            &service,
+            "/v1/epochs/1/personas",
+            &"ab".repeat(32),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["active_in_epoch"] == 1)
+        );
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .windows(2)
+                .all(|pair| pair[0]["persona_pk_hash"].as_str()
+                    < pair[1]["persona_pk_hash"].as_str())
+        );
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("persona_pk").is_none())
+        );
+
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            json!({"epoch": 2, "spki": fixture["epoch2Spki"], "opens": NOW - 60, "closes": NOW + 60,
+                "read_token_hash": digest(&[0xcd; 32])}),
+            105,
+            StatusCode::OK,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/redeem",
+            Some(fixture["redemption2"].clone()),
+            StatusCode::OK,
+        )
+        .await?;
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/seal",
+            json!({"epoch": 2}),
+            106,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_persona_rejection(
+            &service,
+            "/v1/personas/activate",
+            &fixture["activateBurned"],
+            StatusCode::FORBIDDEN,
+            "Persona is burned",
+        )
+        .await?;
+        assert_persona_rejection(
+            &service,
+            "/v1/board/posts",
+            &fixture["post2"],
+            StatusCode::FORBIDDEN,
+            "Persona is not active in this epoch",
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/personas/activate",
+            Some(fixture["activate"].clone()),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_persona_rejection(
+            &service,
+            "/v1/personas/activate",
+            &fixture["activateAgain"],
+            StatusCode::CONFLICT,
+            "Persona already active in this epoch",
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/board/posts",
+            Some(fixture["post2"].clone()),
+            StatusCode::OK,
+        )
+        .await?;
+        let rows = community_read(
+            &service,
+            "/v1/epochs/2/board",
+            &"cd".repeat(32),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(rows[0]["persona_pk_hash"], fixture["hashes"][1]);
+        let rows = community_read(
+            &service,
+            "/v1/epochs/2/personas",
+            &"cd".repeat(32),
+            StatusCode::OK,
+        )
+        .await?;
+        let rotation = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["persona_pk_hash"] == fixture["hashes"][1])
+            .unwrap();
+        assert_eq!(rotation["active_in_epoch"], 1);
+        assert_eq!(rotation["status"], "active");
+        Ok(())
+    })
+}
+
+async fn assert_persona_rejection(
+    service: &TowerToHyperService<Router>,
+    route: &str,
+    body: &Value,
+    status: StatusCode,
+    message: &str,
+) -> Result<()> {
+    let response = client(service, route, Some(body.clone()), status).await?;
+    assert_eq!(response["error"], message);
+    Ok(())
+}
+
+#[test]
+fn migrates_legacy_board_persona_column_idempotently() -> Result<()> {
+    let data = DataDir::new()?;
+    let steward = SigningKey::from_bytes(&[9; 32]);
+    let service = coordinator(&data.0, &steward)?;
+    drop(service);
+    let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+    db.execute_batch(
+        "DROP TABLE board_posts;
+        CREATE TABLE board_posts (
+            post_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL REFERENCES epochs,
+            iv_hex TEXT NOT NULL, ciphertext_hex TEXT NOT NULL, created_at INTEGER NOT NULL,
+            hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0, 1))
+        ) STRICT;
+        INSERT INTO epochs VALUES (1, 'spki', 'key', 1, 2, 'fingerprint');
+        INSERT INTO board_posts VALUES ('legacy', 1, 'iv', 'ciphertext', 1, 0);",
+    )?;
+    drop(db);
+    for _ in 0..2 {
+        drop(coordinator(&data.0, &steward)?);
+    }
+    let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM pragma_table_info('board_posts') WHERE name = 'persona_pk_hash'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    let row = db.query_row(
+        "SELECT ciphertext_hex, persona_pk_hash FROM board_posts WHERE post_id = 'legacy'",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    )?;
+    assert_eq!(row, ("ciphertext".to_string(), None));
+    assert!(
+        db.execute("UPDATE board_posts SET persona_pk_hash = 'unknown'", [])
+            .is_err()
+    );
+    Ok(())
 }

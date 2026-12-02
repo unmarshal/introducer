@@ -12,7 +12,7 @@ import {
 } from '../sdk/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
-  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest, summarizeEpochSeal } from './core.mjs';
+  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest, parseMutePersonaRequest, summarizeEpochSeal } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 import { deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
@@ -95,6 +95,7 @@ const STEWARD_ADMIN_ROUTES = new Map([
   ['/api/stewards/open-epoch', 'POST'],
   ['/api/stewards/seal', 'POST'],
   ['/api/stewards/hide', 'POST'],
+  ['/api/stewards/mute-persona', 'POST'],
 ]);
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -179,6 +180,10 @@ export async function startStewards({
     db.prepare('SELECT value FROM settings WHERE name = ?').get('deployment').value === D,
     'Directory database belongs to a different deployment',
   );
+
+  db.exec("INSERT OR IGNORE INTO settings VALUES ('handle_salt', lower(hex(randomblob(32))))");
+  const handleSalt = db.prepare("SELECT value FROM settings WHERE name = 'handle_salt'").get().value;
+  demand(isHex(handleSalt, 32), 'Invalid stored handle salt');
 
   const getActiveEpoch = () => Number(db.prepare('SELECT value FROM settings WHERE name = ?').get('active_epoch')?.value ?? 0) || null;
   const getEpochKey = epoch => db.prepare('SELECT * FROM epoch_keys WHERE epoch = ?').get(epoch);
@@ -312,12 +317,12 @@ export async function startStewards({
       });
 
       if (decision.action === 'retry') {
-        return { blind_sig: decision.blind_sig, board_key: decision.board_key };
+        return { blind_sig: decision.blind_sig, board_key: decision.board_key, handle_salt: handleSalt };
       }
 
       const blind_sig = validated(() => blindSign(blinded, parseEpochKey(epochKey.spki), epochKey.private_key));
       db.prepare('INSERT INTO issuance_ledger VALUES (?, ?, ?, ?)').run(pseudonym, epoch, blindedHash, blind_sig);
-      return { blind_sig, board_key: decision.board_key };
+      return { blind_sig, board_key: decision.board_key, handle_salt: handleSalt };
     });
   }
 
@@ -525,15 +530,16 @@ export async function startStewards({
       }
       if (path === '/api/stewards/content') {
         const epoch = getActiveEpoch();
-        if (epoch === null) return send(res, { epoch: null, board_key: null, posts: [], polls: [] });
+        if (epoch === null) return send(res, { epoch: null, board_key: null, handle_salt: handleSalt, personas: [], posts: [], polls: [] });
         const epochKey = getEpochKey(epoch);
         demand(epochKey, 'Active epoch key is unavailable', 409);
         const headers = { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, epochKey.board_key) };
-        const [posts, polls] = await Promise.all([
+        const [posts, polls, personas] = await Promise.all([
           callCoordinator('/epochs/' + epoch + '/board', undefined, headers),
           callCoordinator('/epochs/' + epoch + '/polls', undefined, headers),
+          callCoordinator('/epochs/' + epoch + '/personas', undefined, headers),
         ]);
-        return send(res, { epoch, board_key: epochKey.board_key, posts, polls });
+        return send(res, { epoch, board_key: epochKey.board_key, handle_salt: handleSalt, personas, posts, polls });
       }
 
       if (path === '/api/stewards/invites' && req.method === 'GET') return send(res, handleListInvites());
@@ -547,6 +553,9 @@ export async function startStewards({
         return send(res, await callCoordinator('/admin/seal', { epoch }));
       }
       if (path === '/api/stewards/onboard') return send(res, handleOnboard(body), 201);
+      if (path === '/api/stewards/mute-persona') {
+        return send(res, await callCoordinator('/admin/mute-persona', parseMutePersonaRequest(body)));
+      }
       if (path === '/api/stewards/hide') {
         return send(res, await callCoordinator('/admin/hide', parseHideRequest(body)));
       }

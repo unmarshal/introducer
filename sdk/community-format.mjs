@@ -1,6 +1,6 @@
 import { hashValue } from './crypto.mjs';
 
-export const paddedSizes = Object.freeze({ board: 4096, response: 1024, contact: 1024, poll: 2048 });
+export const paddedSizes = Object.freeze({ persona: 256, board: 4096, response: 1024, contact: 1024, poll: 2048 });
 
 export const packageHash = ({ ephem_pub, iv_hex, ciphertext_hex }) =>
   hashValue(['intro-pkg-v1', ephem_pub, iv_hex, ciphertext_hex]);
