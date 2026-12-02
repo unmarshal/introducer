@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:net';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { build, communityConfig } from '../scripts/build.mjs';
@@ -84,7 +84,14 @@ function inspectDb(path, expectedColumns, forbidden) {
 }
 
 try {
+  const branding = { favicon: './brand/mark.svg', image: './brand/mark.svg', imageAlt: 'Sample mark' };
+  mkdirSync(join(root, 'pwa', 'brand'), { recursive: true });
+  const mark = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60"><rect width="120" height="60" rx="8" fill="#235a97"/><path d="M40 30h40M60 10v40" stroke="white" stroke-width="4"/></svg>';
+  writeFileSync(join(root, 'pwa', 'brand', 'mark.svg'), mark);
+  const template = JSON.parse(readFileSync(new URL('../pwa/community.json', import.meta.url), 'utf8'));
+  writeFileSync(join(root, 'pwa', 'community.json'), JSON.stringify({ ...template, branding }));
   const buildPaths = await build({ pwaDir: join(root, 'pwa'), stewardDir: join(root, 'stewards-ui') });
+  assert.equal(readFileSync(join(buildPaths.pwaDir, 'brand', 'mark.svg'), 'utf8'), mark);
   for (const file of ['index.html', 'member.js', 'community.json']) assert(existsSync(join(buildPaths.pwaDir, file)));
 
   const pwa = await startPwa({ port: 0, dist: buildPaths.pwaDir });
@@ -144,12 +151,26 @@ try {
 
   assert((await api(coord.url, '/v1/health')).ok && (await api(directory.url, '/api/health')).ok);
   assert.equal((await api(coord.url, '/v1/manifest')).active_epoch, null);
+  assert.deepEqual(await steward('content'), { epoch: null, board_key: null, posts: [], polls: [] });
   await steward('open-epoch', { epoch: 1 });
   const manifest = await memberAPI(coord.url, '/v1/manifest');
   const config = communityConfig(manifest, coord.url, directory.url);
   writeFileSync(join(buildPaths.pwaDir, 'community.json'), JSON.stringify(config));
   const epoch1 = await getManifest(config, memberFetch);
   assert.equal(epoch1.active_epoch, 1);
+  const emptyContent = await steward('content');
+  assert.equal(emptyContent.epoch, 1);
+  assert.match(emptyContent.board_key, /^[0-9a-f]{64}$/u);
+  assert.deepEqual(emptyContent.posts, []);
+  assert.deepEqual(emptyContent.polls, []);
+  for (const headers of [{ Origin: pwa.url }, { 'Sec-Fetch-Site': 'cross-site' }, { Origin: 'https://other.example' }]) {
+    const response = await fetch(directory.url + '/api/stewards/content', { headers });
+    assert.equal(response.status, 403);
+    assert(!JSON.stringify(await response.json()).includes(emptyContent.board_key));
+  }
+  assert.equal((await fetch(directory.url + '/api/stewards/content', {
+    headers: { Origin: directory.url, 'Sec-Fetch-Site': 'same-origin' },
+  })).status, 200);
   assert.throws(() => trustManifest({ ...config, manifestFingerprint: '00'.repeat(32) }, manifest), /fingerprint/iu);
   const wrongSpki = structuredClone(manifest);
   wrongSpki.epochs[0].spki = wrongSpki.epochs[0].spki.replace(/^../u, '00');
@@ -161,6 +182,7 @@ try {
     [pwa.url + '/community.json', 'application/json', manifest.F],
     [pwa.url + '/manifest.webmanifest', 'application/manifest+json', 'standalone'],
     [pwa.url + '/sw.js', 'text/javascript', 'proxeny-shell'],
+    [pwa.url + '/brand/mark.svg', 'image/svg+xml', 'viewBox'],
     [directory.url, 'text/html', 'Steward console'],
     [directory.url + '/stewards.js', 'text/javascript'],
   ]) {
@@ -609,6 +631,24 @@ try {
   privacy();
   console.log('Encrypted poll definitions, anonymous votes, stable per-poll nullifiers and live tallies passed');
 
+  const moderation = await steward('content');
+  assert.equal(moderation.epoch, 1);
+  assert.equal(moderation.board_key, boardKey1);
+  assert.deepEqual(moderation.posts, await coordinator('epochs/1/board'));
+  assert.deepEqual(moderation.polls, await coordinator('epochs/1/polls'));
+  assert.equal(moderation.posts[0].post_id, post_id);
+  assert.equal(moderation.polls[0].poll_id, poll_id);
+  for (const [object_type, object_id, field, route] of [
+    ['board', post_id, 'posts', 'board'], ['poll', poll_id, 'polls', 'polls'],
+  ]) {
+    assert.equal((await steward('hide', { epoch: 1, object_type, object_id })).hidden, true);
+    assert.deepEqual((await steward('content'))[field], []);
+    assert.deepEqual(await coordinator('epochs/1/' + route), []);
+  }
+  assert.deepEqual(await bobCommunity.board(), []);
+  assert.deepEqual(await bobCommunity.polls(), []);
+  console.log('Steward content key, ciphertext lists, cross-origin rejection and board/poll hiding passed');
+
   const escrow = (await steward('escrow')).find(blob => blob.blob_id === bob.escrow.blob_id);
   const proofs = setup.shares.map(share => makeDecryptionShare(D, escrow, share));
   const publicQuorum = {
@@ -723,6 +763,12 @@ try {
   console.log('Bearer invite to blind issuance, redemption, seal and real Groth16 board post passed');
   privacy();
   console.log('Coordinator restart, phrase-only restore, signed moderation and final schema, row and WAL privacy checks passed');
+  if (process.env.PROXENY_PLAYWRIGHT_MODULE) {
+    const { browserChecks } = await import('./browser.mjs');
+    await browserChecks({ pwaUrl: pwa.url, stewardUrl: directory.url, config, branding, alice,
+      aliceClient: restoredCommunity, peerClient: invitedCommunity,
+      outputDir: process.env.PROXENY_BROWSER_OUTPUT ?? join(root, 'browser-output') });
+  }
   console.log('All end-to-end assertions passed');
 } finally {
   try {

@@ -1,7 +1,8 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { announce, demand, listen, sendFile } from '../sdk/http.mjs';
+import { parseCommunityConfig } from '../sdk/config.mjs';
 
 const staticTypes = new Map([
   ['index.html', 'text/html; charset=utf-8'], ['style.css', 'text/css; charset=utf-8'],
@@ -16,11 +17,17 @@ export async function startPwa({
   dist = process.env.PWA_DIST ?? fileURLToPath(new URL('./dist/', import.meta.url)),
 } = {}) {
   demand(existsSync(join(dist, 'index.html')), 'Build the PWA with node scripts/build.mjs');
+  const types = new Map(staticTypes);
+  const { branding } = parseCommunityConfig(JSON.parse(readFileSync(join(dist, 'community.json'), 'utf8')));
+  const imageTypes = { svg: 'image/svg+xml', png: 'image/png', ico: 'image/x-icon', webp: 'image/webp', jpg: 'image/jpeg', jpeg: 'image/jpeg' };
+  for (const path of [branding.favicon, branding.image].filter(Boolean)) {
+    types.set(path.slice(2), imageTypes[path.split('.').at(-1).toLowerCase()]);
+  }
   return listen(port, (req, res, path) => {
     const file = path === '/' ? 'index.html' : path.slice(1);
     demand(req.method === 'GET', 'Method is not allowed', 405);
-    demand(staticTypes.has(file), 'Static file not found', 404);
-    return sendFile(res, join(dist, file), staticTypes.get(file));
+    demand(types.has(file), 'Static file not found', 404);
+    return sendFile(res, join(dist, file), types.get(file));
   });
 }
 

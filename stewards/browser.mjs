@@ -1,7 +1,9 @@
 import { inviteQrSvg } from '../sdk/qr.mjs';
 import { api, ApiError } from '../sdk/member.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
-import { validPublicKey } from '../sdk/crypto.mjs';
+import { unhex, validPublicKey } from '../sdk/crypto.mjs';
+import { decryptPadded } from '../sdk/community.mjs';
+import { paddedSizes } from '../sdk/community-format.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 
 // Steward console endpoints sit behind same-origin reverse-proxy auth (Basic Auth / Access).
@@ -23,6 +25,9 @@ function updateControls() {
   byId('mint-invites').querySelector('button').disabled = busy || !setup;
   for (const button of byId('invite-batches').querySelectorAll('button')) button.disabled = busy;
   byId('seal').disabled = busy || !active;
+  byId('load-content').disabled = busy || !setup;
+  byId('hide-content').querySelector('button').disabled = busy || !active;
+  for (const button of byId('moderation-content').querySelectorAll('button')) button.disabled = busy;
   byId('onboard').querySelector('button').disabled = busy || !setup;
   byId('decrypt').disabled = busy || !setup || selected.size !== setup.threshold;
   byId('clear').disabled = busy || opened.length === 0;
@@ -44,7 +49,12 @@ async function action(fn) {
   }
 }
 async function loadSetup() {
+  const previousEpoch = setup?.active_epoch;
   setup = await get('setup');
+  if (previousEpoch !== undefined && previousEpoch !== setup.active_epoch) {
+    byId('moderation-content').replaceChildren();
+    byId('moderation-status').textContent = 'Epoch changed. Load active content to review it locally.';
+  }
   byId('deployment').textContent = setup.deploymentId;
   byId('public-key').textContent = setup.PK_stewards.join(' · ');
   byId('quorum-hint').textContent = 'Choose any ' + setup.threshold + ' of ' + setup.total
@@ -95,6 +105,84 @@ async function loadMembers() {
     byId('members').append(row);
   }
 }
+
+async function hideContent(epoch, objectType, objectId) {
+  await get('hide', { epoch, object_type: objectType, object_id: objectId });
+  await loadContent();
+  message('Item hidden.');
+}
+
+async function loadContent() {
+  // Clear stale previews before fetching so a failed refresh cannot target the wrong epoch.
+  byId('moderation-content').replaceChildren();
+  byId('moderation-status').textContent = 'Loading active content…';
+  let content;
+  try { content = await get('content'); }
+  catch (error) {
+    byId('moderation-status').textContent = 'Content could not be loaded. Try again.';
+    throw error;
+  }
+  const { epoch, board_key: boardKey, posts, polls } = content;
+  byId('load-content').textContent = 'Refresh';
+  if (epoch === null) {
+    byId('moderation-status').textContent = 'No active epoch.';
+    return;
+  }
+  const key = unhex(boardKey, 32);
+  const cards = [];
+  try {
+    for (const { objectType, rows, idField, titleField, tag } of [
+      { objectType: 'board', rows: posts, idField: 'post_id', titleField: 'title', tag: 'proxeny-board-v1' },
+      { objectType: 'poll', rows: polls, idField: 'poll_id', titleField: 'question', tag: 'proxeny-poll-v1' },
+    ]) {
+      for (const row of rows) {
+        const objectId = row[idField];
+        let label = objectType === 'board' ? 'Board post' : 'Poll';
+        let preview = 'Unable to decrypt this item';
+        let detail = '';
+        try {
+          const value = await decryptPadded(key, row, paddedSizes[objectType], [tag, setup.deploymentId, String(epoch), objectId]);
+          if (typeof value?.[titleField] === 'string') preview = value[titleField].slice(0, 160);
+          if (objectType === 'board') {
+            if (typeof value?.category === 'string') label += ' · ' + value.category.slice(0, 80);
+            if (typeof value?.body === 'string') detail = value.body.slice(0, 160);
+          } else if (Array.isArray(value?.options)) {
+            detail = value.options.filter(option => typeof option === 'string').join(' · ').slice(0, 160);
+          }
+        } catch { /* Malformed items remain available for moderation by ID. */ }
+        const card = node('article', undefined, 'feed-item moderation-item');
+        const details = node('div');
+        const id = node('code', objectId.slice(0, 12) + '…', 'muted');
+        id.title = objectId;
+        details.append(node('small', label, 'muted'), node('p', preview));
+        if (detail) details.append(node('small', detail, 'muted'));
+        details.append(id);
+        const hide = node('button', 'Hide', 'danger compact');
+        hide.type = 'button';
+        hide.disabled = busy;
+        hide.addEventListener('click', () => action(() => hideContent(epoch, objectType, objectId)));
+        card.append(details, hide);
+        cards.push(card);
+      }
+    }
+  } finally { key.fill(0); }
+  byId('moderation-content').replaceChildren(...cards);
+  byId('moderation-status').textContent = 'Epoch ' + epoch + ' · ' + cards.length + ' visible item(s)';
+}
+
+byId('load-content').addEventListener('click', () => action(loadContent));
+byId('hide-content').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  action(async () => {
+    // Resolve the active epoch at submission time, even if the setup card is stale.
+    await loadSetup();
+    const epoch = setup.active_epoch;
+    if (epoch === null) throw new Error('No active epoch.');
+    await hideContent(epoch, form.elements.object_type.value, form.elements.object_id.value.toLowerCase());
+    form.reset();
+  });
+});
 function renderRevealed() {
   byId('revealed').replaceChildren(...opened.map(record => {
     const row = node('li');

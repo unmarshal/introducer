@@ -6,6 +6,7 @@ import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.
 import { trustManifest } from '../sdk/history.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
+import { parseCommunityConfig } from '../sdk/config.mjs';
 import { communityUi } from './community-ui.mjs';
 
 let config;
@@ -16,6 +17,10 @@ let entropy;
 let confirmation;
 let busy = false;
 let communityBusy = false;
+let refreshTask;
+let refreshTimer;
+let pendingRefresh;
+let refreshDelay = 10_000;
 let redeemedEpoch = null;
 let storageKey;
 let community;
@@ -62,12 +67,16 @@ function activate(material, saved = false) {
   byId('access').hidden = true;
   byId('identity').hidden = false;
   byId('renew').disabled = false;
-  community.unlock();
+  community.unlock(auth_pubkey);
   badge('Checking membership…');
-  void refresh();
+  void refresh('background');
 }
 function lock() {
   if (busy || communityBusy || locked()) return;
+  clearTimeout(refreshTimer);
+  refreshTask = undefined;
+  pendingRefresh = undefined;
+  refreshDelay = 10_000;
   entropy.fill(0);
   entropy = undefined;
   keepOnDevice = false;
@@ -97,9 +106,9 @@ async function wrappingKey(passphrase, salt, usage) {
 }
 const wrapContext = () => canonical(['proxeny-device-wrap-v1', config.deploymentId, config.manifestFingerprint]);
 
-async function cachedBoardKey(epoch, boardKey) {
+async function cachedBoardKey(epoch, boardKey, material = entropy) {
   const context = ['proxeny-board-cache-v1', config.deploymentId, config.manifestFingerprint, String(epoch)];
-  const key = derive(entropy, context, 32);
+  const key = derive(material, context, 32);
   const id = storageKey + ':board:' + byId('auth-key').value + ':' + epoch;
   try {
     if (boardKey) {
@@ -134,13 +143,13 @@ async function pinRoster(manifest) {
     if (saved !== 'retry') return saved === 'saved';
   }
 }
-async function checkAndPin(manifest, epoch) {
+async function checkAndPin(manifest, epoch, material = entropy) {
   const key = manifest.D + ':epoch:' + epoch;
   for (;;) {
     const previous = await readPin(pins, key);
     const pin = previous === null ? null : JSON.parse(previous);
     if (previous !== null && !pin) throw new Error('Invalid saved checkpoint.');
-    const result = await checkMembership(config, manifest, entropy, epoch, pin);
+    const result = await checkMembership(config, manifest, material, epoch, pin);
     const saved = await savePin(pins, key, previous, JSON.stringify(result.checkpoint));
     if (saved !== 'retry') return { epoch, ...result, persisted: saved === 'saved' };
   }
@@ -162,30 +171,53 @@ function renderHistory(results, active) {
 function membershipMessage(text, error = false) {
   message([inviteNotice, text].filter(Boolean).join(' '), error || Boolean(inviteNotice));
 }
-async function refresh(manual = false) {
+function scheduleRefresh() {
+  clearTimeout(refreshTimer);
+  if (!locked()) refreshTimer = setTimeout(() => void refresh('background'), refreshDelay);
+}
+async function refresh(refreshMode) {
+  if (!['manual', 'background'].includes(refreshMode)) throw new Error('Invalid refresh mode');
   if (locked() || busy) return;
-  busy = true;
-  byId('renew').disabled = true;
-  byId('lock').disabled = true;
+  if (refreshTask) {
+    if (refreshMode === 'manual') pendingRefresh = 'manual';
+    return;
+  }
+  clearTimeout(refreshTimer);
+  const task = {};
+  refreshTask = task;
+  // Lock may interrupt background work. Keep its key material isolated and discard late results.
+  const material = entropy.slice();
+  const awaitCurrent = async promise => {
+    try { return await promise; }
+    finally {
+      if (refreshTask !== task) throw new Error('Membership session changed');
+    }
+  };
+  if (refreshMode === 'manual') {
+    busy = true;
+    byId('renew').disabled = true;
+    byId('lock').disabled = true;
+  }
+  refreshDelay = 10_000;
   try {
-    const manifest = await getManifest(config);
-    const rosterPinned = await pinRoster(manifest);
+    const manifest = await awaitCurrent(getManifest(config));
+    const rosterPinned = await awaitCurrent(pinRoster(manifest));
     const active = manifest.active_epoch;
     if (communityEpoch !== active) {
       communityEpoch = undefined;
       community.update(undefined, active);
     }
-    const results = await Promise.all(manifest.epochs.filter(({ epoch }) => epoch <= active)
-      .map(({ epoch }) => checkAndPin(manifest, epoch)));
+    const results = await awaitCurrent(Promise.all(manifest.epochs.filter(({ epoch }) => epoch <= active)
+      .map(({ epoch }) => checkAndPin(manifest, epoch, material))));
     renderHistory(results, active);
     const persisted = rosterPinned && results.every(result => result.persisted);
     byId('pin-note').textContent = persisted ? 'Verified checkpoints are pinned on this device.' :
       'Local pin storage is unavailable. Verification applies to the history just fetched.';
     byId('pin-note').hidden = false;
-    let member = await lookupMember(config, entropy);
+    let member = await awaitCurrent(lookupMember(config, material));
     if (pendingInvite) {
       try {
-        member = await claimInvite(config, entropy, pendingInvite);
+        member = await awaitCurrent(claimInvite(config, material, pendingInvite));
         pendingInvite = undefined;
         byId('invite-banner').hidden = true;
       } catch (error) {
@@ -194,7 +226,7 @@ async function refresh(manual = false) {
         if (terminal) {
           pendingInvite = undefined;
           if (error.status === 409 && error.message === 'Directory public key already registered') {
-            member = await lookupMember(config, entropy);
+            member = await awaitCurrent(lookupMember(config, material));
           }
           inviteNotice = error.message + '. ' + (member.standing === 'unregistered'
             ? 'Ask a steward for a new invitation.' : 'Continuing with your existing membership.');
@@ -218,13 +250,14 @@ async function refresh(manual = false) {
       ? (results.slice(0, -1).some(result => result.included) ? 'Renewed in Epoch ' : 'Enrolled in Epoch ') + active
       : null;
     if (included) {
+      if (persisted) refreshDelay = 60_000;
       badge(status);
       membershipMessage(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
       if (!boardKeys.has(active)) {
-        let key = await cachedBoardKey(active);
+        let key = await awaitCurrent(cachedBoardKey(active, undefined, material));
         if (!key && member.standing === 'active') {
-          ({ board_key: key } = await issueMember(config, manifest, entropy, member.pseudonym_id));
-          await cachedBoardKey(active, key);
+          ({ board_key: key } = await awaitCurrent(issueMember(config, manifest, material, member.pseudonym_id)));
+          await awaitCurrent(cachedBoardKey(active, key, material));
         }
         if (key) boardKeys.set(active, key);
       }
@@ -242,12 +275,12 @@ async function refresh(manual = false) {
       membershipMessage('');
     } else {
       let redemption = 'accepted';
-      if (manual || redeemedEpoch !== active) {
+      if (refreshMode === 'manual' || redeemedEpoch !== active) {
         try {
-          const result = await enrollMember(config, manifest, entropy, member.pseudonym_id);
+          const result = await awaitCurrent(enrollMember(config, manifest, material, member.pseudonym_id));
           redemption = result.status;
           boardKeys.set(active, result.board_key);
-          await cachedBoardKey(active, result.board_key);
+          await awaitCurrent(cachedBoardKey(active, result.board_key, material));
         }
         catch (error) {
           if (error instanceof ApiError && error.status === 403 && error.message === 'revoked') {
@@ -263,12 +296,24 @@ async function refresh(manual = false) {
       membershipMessage('Redemption received. Membership will appear after the next Coordinator seal.');
     }
   } catch (error) {
+    if (refreshTask !== task) return;
     badge('Membership check interrupted', true);
     membershipMessage(error.message, true);
   } finally {
-    busy = false;
-    byId('renew').disabled = locked();
-    byId('lock').disabled = communityBusy;
+    material.fill(0);
+    if (refreshTask === task) {
+      refreshTask = undefined;
+      if (refreshMode === 'manual') {
+        busy = false;
+        byId('renew').disabled = locked();
+        byId('lock').disabled = communityBusy;
+      }
+      if (pendingRefresh) {
+        const next = pendingRefresh;
+        pendingRefresh = undefined;
+        void refresh(next);
+      } else scheduleRefresh();
+    }
   }
 }
 
@@ -352,7 +397,7 @@ byId('save').addEventListener('submit', async event => {
   }
 });
 byId('lock').addEventListener('click', lock);
-byId('renew').addEventListener('click', () => refresh(true));
+byId('renew').addEventListener('click', () => refresh('manual'));
 byId('copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(byId('auth-key').value);
@@ -368,9 +413,21 @@ async function initialize() {
     history.replaceState(null, '', window.location.pathname + window.location.search);
     byId('invite-banner').hidden = false;
   }
-  config = await api('', './community.json');
+  config = parseCommunityConfig(await api('', './community.json'));
+  const root = document.documentElement;
+  if (config.theme.mode === 'auto') delete root.dataset.theme;
+  else root.dataset.theme = config.theme.mode;
+  root.style.setProperty('--accent-light', config.theme.accent);
+  root.style.setProperty('--accent-dark', config.theme.accentDark);
+  byId('tagline').textContent = config.tagline ?? '';
+  byId('tagline').hidden = !config.tagline;
+  if (config.branding.favicon) byId('community-favicon').href = config.branding.favicon;
+  const image = byId('community-image');
+  image.alt = config.branding.imageAlt;
+  image.hidden = !config.branding.image;
+  if (config.branding.image) image.src = config.branding.image;
   byId('community').textContent = config.communityName;
-  document.title = config.communityName + ' · Introducer';
+  document.title = config.communityName + ' · Proxeny';
   pins = await openPins();
   storageKey = 'introducer-wrap:' + config.deploymentId;
   community = communityUi(config, working => {
@@ -381,7 +438,7 @@ async function initialize() {
   restoreButton.disabled = false;
   byId('save').hidden = !passwordUnlockEnabled();
   showUnlock();
-  setInterval(() => void refresh(), 4000);
+
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 await initialize().catch(error => message('Could not load community settings. ' + error.message, true));

@@ -12,7 +12,7 @@ import {
 } from '../sdk/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
-  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch } from './core.mjs';
+  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 
@@ -88,6 +88,7 @@ const STEWARD_ADMIN_ROUTES = new Map([
   ['/api/stewards/setup', 'GET'],
   ['/api/stewards/members', 'GET'],
   ['/api/stewards/escrow', 'GET'],
+  ['/api/stewards/content', 'GET'],
   ['/api/stewards/onboard', 'POST'],
   ['/api/stewards/revoke', 'POST'],
   ['/api/stewards/open-epoch', 'POST'],
@@ -506,6 +507,17 @@ export async function startStewards({
       if (path === '/api/stewards/escrow') {
         return send(res, db.prepare('SELECT * FROM escrow_blobs ORDER BY created_at, blob_id').all());
       }
+      if (path === '/api/stewards/content') {
+        const epoch = getActiveEpoch();
+        if (epoch === null) return send(res, { epoch: null, board_key: null, posts: [], polls: [] });
+        const epochKey = getEpochKey(epoch);
+        demand(epochKey, 'Active epoch key is unavailable', 409);
+        const [posts, polls] = await Promise.all([
+          callCoordinator('/epochs/' + epoch + '/board'),
+          callCoordinator('/epochs/' + epoch + '/polls'),
+        ]);
+        return send(res, { epoch, board_key: epochKey.board_key, posts, polls });
+      }
 
       if (path === '/api/stewards/invites' && req.method === 'GET') return send(res, handleListInvites());
       const body = await readJson(req, path === '/api/stewards/invites' ? 2 * 1024 * 1024 : 24 * 1024);
@@ -519,8 +531,7 @@ export async function startStewards({
       }
       if (path === '/api/stewards/onboard') return send(res, handleOnboard(body), 201);
       if (path === '/api/stewards/hide') {
-        fields(body, ['epoch', 'object_type', 'object_id']);
-        return send(res, await callCoordinator('/admin/hide', body));
+        return send(res, await callCoordinator('/admin/hide', parseHideRequest(body)));
       }
       return send(res, handleRevoke(body));
     });

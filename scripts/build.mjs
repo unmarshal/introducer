@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseCommunityConfig } from '../sdk/config.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const staticFiles = ['index.html', 'style.css', 'community.json', 'manifest.webmanifest', 'sw.js', 'icon-192.png', 'icon-512.png'];
@@ -59,10 +60,19 @@ export async function build({
       writeFileSync(destination, readFileSync(resolve(root, 'pwa', file)));
     }
   }
+  const { branding } = parseCommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
+  for (const file of new Set([branding.favicon, branding.image].filter(Boolean))) {
+    const source = resolve(root, 'pwa', file);
+    const destination = resolve(pwaDir, file);
+    // Operators may supply branding directly in an existing deployment directory.
+    if (!existsSync(source) && existsSync(destination)) continue;
+    mkdirSync(dirname(destination), { recursive: true });
+    writeFileSync(destination, readFileSync(source));
+  }
   for (const [entry, directory, name] of [
     ['pwa/browser.mjs', pwaDir, 'member.js'], ['stewards/browser.mjs', stewardDir, 'stewards.js'],
   ]) {
-    bundle([entry, '--platform', 'browser', '--format', 'esm', '--minify', '--file', resolve(directory, name)]);
+    bundle([entry, '--platform', 'browser', '--format', 'esm', '--minify', '--no-codeSplitting', '--file', resolve(directory, name)]);
   }
   return { pwaDir, stewardBundle: resolve(stewardDir, 'stewards.js') };
 }

@@ -104,7 +104,7 @@ let
         cp pwa/style.css "$app/pwa/style.css"
         ln -s ${nodeModules}/node_modules "$app/node_modules"
         "$ROLLDOWN_BIN" stewards/browser.mjs \
-          --platform browser --format esm --minify \
+          --platform browser --format esm --minify --no-codeSplitting \
           --file "$app/stewards/dist/stewards.js"
         cat > "$out/bin/proxeny-stewards" <<EOF
         #!${pkgs.runtimeShell}

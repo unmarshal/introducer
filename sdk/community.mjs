@@ -4,7 +4,6 @@ import {
 } from './crypto.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes } from './community-format.mjs';
-import { messageHash, pollScope, proveMembership, scopeHash, slotLimits, utcPeriod, voteMessage } from './zk.mjs';
 
 // --- Fixed-size padded AES-256-GCM & ephemeral X25519 sealing ---
 
@@ -131,6 +130,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function submitWithProof(route, body, message, scope, group) {
+    // Decryption-only clients (including stewards) must not initialize proof WASM.
+    const { proveMembership } = await import('./zk.mjs');
     const proveAndPost = async members => {
       const proof = await proveMembership(entropy, D, epoch, members, message, scope);
       return callCoordinator(route, { ...body, epoch, proof });
@@ -149,6 +150,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function submitRateLimited(route, body, kind, payloadHash) {
+    const { messageHash, scopeHash, slotLimits, utcPeriod } = await import('./zk.mjs');
     const period = utcPeriod();
     const slotKey = kind + ':' + period;
     const group = await membership();
@@ -390,6 +392,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function vote(poll_id, option_index) {
+    const { pollScope, voteMessage } = await import('./zk.mjs');
     return submitWithProof(
       '/polls/vote',
       { poll_id, option_index },

@@ -1,4 +1,5 @@
 import { byId, node } from '../sdk/ui.mjs';
+import { buildIntroductionList, introductionId, parseRespondedPosts, respondedStorageKey, selectIntroduction } from './intro-list.mjs';
 
 const sections = ['membership', 'board', 'introductions', 'polls'];
 const enable = (id, value) => { byId(id).querySelector('button[type=submit]').disabled = !value; };
@@ -19,10 +20,16 @@ function formText(labelText, name, rows = 2) {
 export function communityUi(config, changeBusy) {
   let selected = 'membership';
   let client;
-  let intro;
+  let introductions = [];
+  let selectedIntroId;
+  let authPubkey;
+  let responseStorageKey;
+  let responded = [];
+  let storageNotice = '';
   let posts = [];
   let replies = [];
   let pollVersion = '';
+  let pollRefreshInFlight = false;
   let running = false;
   let reloadSelected = false;
   let unlocked = false;
@@ -54,7 +61,7 @@ export function communityUi(config, changeBusy) {
     }
     if (section === 'board') void run(loadBoard);
     if (section === 'polls') void run(loadPolls);
-    if (section === 'introductions') void run(loadIntro);
+    if (section === 'introductions') void run(loadIntroductions);
   }
   for (const [index, tab] of tabs.entries()) {
     tab.addEventListener('click', () => select(sections[index]));
@@ -115,7 +122,7 @@ export function communityUi(config, changeBusy) {
   }
   function openIntro(post, response) {
     if (!client || running) return;
-    intro = { client, data: client.introduction(post, response), title: post.title, epoch: visibleEpoch };
+    selectedIntroId = introductionId(post, response);
     select('introductions', true);
   }
 
@@ -134,11 +141,21 @@ export function communityUi(config, changeBusy) {
       details.append(form);
       onSubmit(form, async ({ text }) => {
         await active.respond(post, text.trim());
+        if (client !== active) return;
+        if (!post.own) {
+          responded = parseRespondedPosts([...responded, post.post_id]);
+          try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
+          catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
+        }
         details.open = false;
-        if (post.own) await loadBoard();
-      }, 'Generating response proof…', 'Response sent.');
+        renderBoard();
+        updateIntroductions();
+        await loadBoard();
+      }, 'Generating response proof…', 'Response sent. You can now open an introduction to exchange contact details.');
       card.append(details);
-      if (!post.own) {
+      if (!post.own && responded.includes(post.post_id)) {
+        card.append(node('p', 'Response sent. You can now open an introduction to exchange contact details.', 'hint'));
+        if (storageNotice) card.append(node('p', storageNotice, 'hint'));
         const actions = node('div', undefined, 'actions');
         actions.append(button('Open introduction', () => openIntro(post)));
         card.append(actions);
@@ -150,12 +167,13 @@ export function communityUi(config, changeBusy) {
     const byPost = new Map(posts.map(post => [post.post_id, post]));
     const responses = replies.map(response => {
       const post = byPost.get(response.post_id);
+      if (!post) return null;
       const card = node('article', undefined, 'feed-item');
       const actions = node('div', undefined, 'actions');
       actions.append(button('Open introduction', () => openIntro(post, response)));
       card.append(node('h3', post.title), node('p', response.text), actions);
       return card;
-    });
+    }).filter(Boolean);
     byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
   }
   async function loadBoard() {
@@ -167,24 +185,53 @@ export function communityUi(config, changeBusy) {
     posts = current;
     replies = received;
     renderBoard();
+    updateIntroductions();
+  }
+  function updateIntroductions() {
+    introductions = buildIntroductionList(posts, replies, responded);
+    selectedIntroId = selectIntroduction(introductions, selectedIntroId)?.id;
+    renderIntroductions();
   }
 
+  function renderIntroductions() {
+    byId('intro-list').replaceChildren(...introductions.map(entry => {
+      const row = node('li');
+      const control = button('', () => {
+        if (running) return;
+        selectedIntroId = entry.id;
+        void run(loadIntro);
+      });
+      control.setAttribute('aria-pressed', entry.id === selectedIntroId);
+      control.append(node('strong', entry.title), node('small',
+        (entry.role === 'requester' ? 'Requester' : 'Responder') + ' · ' + entry.preview.slice(0, 160)));
+      row.append(control);
+      return row;
+    }));
+  }
+  async function loadIntroductions() {
+    await loadBoard();
+    await loadIntro();
+  }
   async function loadIntro() {
-    const current = intro;
+    const current = selectIntroduction(introductions, selectedIntroId);
+    selectedIntroId = current?.id;
+    renderIntroductions();
     introDetail.replaceChildren();
-    byId('refresh-intro').hidden = !current;
     if (!current) {
-      introDetail.append(node('p', 'Open an introduction from a board post or a response to your post.', 'hint'));
+      introDetail.append(node('p', 'Introductions appear when you receive a private response or send one on another member’s post.', 'hint'));
       return;
     }
-    const { client: service, data, title, epoch } = current;
+    const service = client;
+    const epoch = visibleEpoch;
+    const { title, post, response } = current;
+    const data = service.introduction(post, response);
     let state;
     try { state = await service.status(data); }
     catch (error) {
       if (error.status !== 404) throw error;
       state = {};
     }
-    if (intro !== current) return;
+    if (client !== service || selectedIntroId !== current.id || visibleEpoch !== epoch) return;
     const requester = data.role === 'requester';
     const own = requester ? 'req' : 'resp';
     const peer = requester ? 'resp' : 'req';
@@ -197,7 +244,7 @@ export function communityUi(config, changeBusy) {
     ]) progress.append(node('span', label + (value ? ' ✓' : ' pending'), value ? 'badge' : 'badge warn'));
     introDetail.append(node('h3', title), node('p', (requester ? 'Requester' : 'Responder') + ' · Epoch ' + epoch, 'muted'), progress);
     if (!requester && !state.has_req_deposit) {
-      introDetail.append(node('p', 'Send a private response on the board so the requester can find this introduction.', 'hint'));
+      introDetail.append(node('p', 'Your response has been sent. You can deposit your contact details now, or wait for the requester to deposit first.', 'hint'));
     }
     if (!deposited && epoch === visibleEpoch && client) {
       const form = node('form', undefined, 'stack');
@@ -284,7 +331,7 @@ export function communityUi(config, changeBusy) {
   }
 
   byId('refresh-board').addEventListener('click', () => void run(loadBoard, 'Refreshing board…'));
-  byId('refresh-intro').addEventListener('click', () => void run(loadIntro, 'Refreshing introduction…'));
+  byId('refresh-intro').addEventListener('click', () => void run(loadIntroductions, 'Refreshing introductions…'));
   byId('refresh-polls').addEventListener('click', () => void run(loadPolls, 'Refreshing tallies…'));
   onSubmit(byId('new-post'), async ({ category, title, body }) => {
     if (!client) throw new Error('Board access is unavailable');
@@ -298,11 +345,15 @@ export function communityUi(config, changeBusy) {
   }, 'Generating poll proof…', 'Poll published.');
 
   setInterval(() => {
-    if (unlocked && selected === 'polls' && client) void run(loadPolls);
+    if (!unlocked || selected !== 'polls' || !client || running || pollRefreshInFlight) return;
+    // Background tally refresh must not disable lock or block an imminent vote click.
+    pollRefreshInFlight = true;
+    void loadPolls().catch(() => {}).finally(() => { pollRefreshInFlight = false; });
   }, 5000);
 
   return {
-    unlock() {
+    unlock(memberAuthPubkey) {
+      authPubkey = memberAuthPubkey;
       unlocked = true;
       byId('member-tabs').hidden = false;
       byId('lock').hidden = false;
@@ -310,7 +361,10 @@ export function communityUi(config, changeBusy) {
     },
     lock() {
       unlocked = false;
-      client = intro = visibleEpoch = undefined;
+      client = visibleEpoch = authPubkey = responseStorageKey = selectedIntroId = undefined;
+      introductions = [];
+      responded = [];
+      storageNotice = '';
       posts = [];
       replies = [];
       pollVersion = '';
@@ -318,7 +372,7 @@ export function communityUi(config, changeBusy) {
       for (const id of ['new-post', 'new-poll']) byId(id).reset();
       enable('new-post', false);
       enable('new-poll', false);
-      for (const id of ['board-posts', 'board-responses', 'intro-detail', 'poll-list']) byId(id).replaceChildren();
+      for (const id of ['board-posts', 'board-responses', 'intro-list', 'intro-detail', 'poll-list']) byId(id).replaceChildren();
       select('membership');
       byId('member-tabs').hidden = true;
       byId('lock').hidden = true;
@@ -327,6 +381,18 @@ export function communityUi(config, changeBusy) {
       if (client === next && visibleEpoch === epoch) return;
       client = next;
       visibleEpoch = epoch;
+      selectedIntroId = undefined;
+      introductions = [];
+      responded = [];
+      storageNotice = '';
+      responseStorageKey = undefined;
+      byId('intro-list').replaceChildren();
+      introDetail.replaceChildren();
+      if (client) {
+        responseStorageKey = respondedStorageKey(config.deploymentId, epoch, authPubkey);
+        try { responded = parseRespondedPosts(JSON.parse(sessionStorage.getItem(responseStorageKey) ?? '[]')); }
+        catch { storageNotice = 'Saved response references are unavailable in this browser.'; }
+      }
       posts = [];
       replies = [];
       pollVersion = '';

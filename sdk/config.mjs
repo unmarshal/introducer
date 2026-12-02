@@ -1,0 +1,69 @@
+import { isHex, requireValue, validDeployment } from './crypto.mjs';
+import { coordinatorEndpoint } from './member.mjs';
+
+function object(raw, keys, label) {
+  requireValue(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'Invalid ' + label);
+  for (const key of Object.keys(raw)) requireValue(keys.includes(key), 'Unknown ' + label + ' key: ' + key);
+  return raw;
+}
+
+function text(raw, label, min, max) {
+  requireValue(typeof raw === 'string', 'Invalid ' + label);
+  const value = raw.trim();
+  requireValue(value.length >= min && value.length <= max, 'Invalid ' + label + ' length');
+  requireValue(!/[\x00-\x1f\x7f]/u.test(value), 'Invalid ' + label);
+  return value;
+}
+
+function color(raw, label) {
+  requireValue(typeof raw === 'string' && raw.length === 7 && /^#[0-9a-f]{6}$/iu.test(raw), 'Invalid ' + label);
+  return raw;
+}
+
+function imagePath(raw, extensions, label) {
+  requireValue(typeof raw === 'string', 'Invalid ' + label);
+  // A restricted literal path also rules out encoded traversal and URL parser repairs.
+  requireValue(/^\.\/(?:[a-z0-9_-]+\/)*[a-z0-9_-][a-z0-9_.-]*$/iu.test(raw), 'Unsafe ' + label + ' path');
+  requireValue(!raw.includes('..'), 'Unsafe ' + label + ' path');
+  requireValue(extensions.includes(raw.split('.').at(-1).toLowerCase()), 'Invalid ' + label + ' extension');
+  return raw;
+}
+
+export function parseCommunityConfig(raw) {
+  object(raw, ['deploymentId', 'communityName', 'coordinatorUrl', 'directoryUrl', 'manifestFingerprint',
+    'categories', 'unlockMethods', 'tagline', 'theme', 'branding'], 'community config');
+  requireValue(validDeployment(raw.deploymentId), 'Invalid deploymentId');
+  const communityName = text(raw.communityName, 'communityName', 1, 160);
+  coordinatorEndpoint(raw.coordinatorUrl, '/manifest');
+  coordinatorEndpoint(raw.directoryUrl, '/api/directory/status');
+  const directoryUrl = raw.directoryUrl.replace(/\/+$/u, '');
+  requireValue(isHex(raw.manifestFingerprint, 32), 'Invalid manifestFingerprint');
+  requireValue(Array.isArray(raw.categories) && raw.categories.length > 0, 'Invalid categories');
+  const categories = raw.categories.map(value => text(value, 'category', 1, 160));
+  requireValue(new Set(categories).size === categories.length, 'Duplicate categories');
+  const unlockMethods = raw.unlockMethods === undefined ? ['password'] : raw.unlockMethods;
+  requireValue(Array.isArray(unlockMethods), 'Invalid unlockMethods');
+  requireValue(unlockMethods.every(value => ['passkey', 'password'].includes(value)), 'Invalid unlockMethods');
+  requireValue(new Set(unlockMethods).size === unlockMethods.length, 'Duplicate unlockMethods');
+
+  const theme = raw.theme === undefined ? {} : object(raw.theme, ['mode', 'accent', 'accentDark'], 'theme');
+  const mode = theme.mode === undefined ? 'auto' : theme.mode;
+  requireValue(['auto', 'dark', 'light'].includes(mode), 'Invalid theme mode');
+  const branding = raw.branding === undefined ? {} : object(raw.branding, ['favicon', 'image', 'imageAlt'], 'branding');
+  return {
+    deploymentId: raw.deploymentId, communityName,
+    coordinatorUrl: raw.coordinatorUrl, directoryUrl,
+    manifestFingerprint: raw.manifestFingerprint, categories, unlockMethods: [...unlockMethods],
+    ...(raw.tagline === undefined ? {} : { tagline: text(raw.tagline, 'tagline', 1, 160) }),
+    theme: {
+      mode,
+      accent: color(theme.accent === undefined ? '#235a97' : theme.accent, 'theme accent'),
+      accentDark: color(theme.accentDark === undefined ? '#6ea8e5' : theme.accentDark, 'theme accentDark'),
+    },
+    branding: {
+      ...(branding.favicon === undefined ? {} : { favicon: imagePath(branding.favicon, ['svg', 'png', 'ico', 'webp'], 'favicon') }),
+      ...(branding.image === undefined ? {} : { image: imagePath(branding.image, ['svg', 'png', 'jpg', 'jpeg', 'webp'], 'image') }),
+      imageAlt: branding.imageAlt === undefined ? communityName : text(branding.imageAlt, 'imageAlt', 0, 120),
+    },
+  };
+}

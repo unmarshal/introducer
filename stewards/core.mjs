@@ -3,6 +3,22 @@ import { MAX_LEAVES } from '../sdk/history.mjs';
 import { validateEscrow } from '../sdk/escrow.mjs';
 import { demand, fields, validated } from '../sdk/http.mjs';
 
+export function parseHideRequest(raw) {
+  const { epoch, object_type: objectType, object_id } = fields(raw, ['epoch', 'object_type', 'object_id']);
+  demand(validEpoch(epoch), 'Invalid epoch');
+  demand(isHex(object_id, 16), 'Invalid object ID');
+  // Keep the existing wire spelling available to older steward clients.
+  switch (objectType) {
+    case 'board':
+    case 'board_post':
+      return { epoch, object_type: 'board_post', object_id };
+    case 'poll':
+      return { epoch, object_type: 'poll', object_id };
+    default:
+      demand(false, 'Invalid object type');
+  }
+}
+
 /**
  * Pure lookup decision given a saved challenge row, signature validity, and member row.
  */

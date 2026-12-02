@@ -14,6 +14,103 @@ import { listen, send } from '../sdk/http.mjs';
 import { inviteQrSvg } from '../sdk/qr.mjs';
 import { startStewards } from '../stewards/server.mjs';
 
+// Configuration and introduction discovery are pure and usable without browser globals.
+{
+  assert.equal(typeof document, 'undefined');
+  assert.equal(typeof window, 'undefined');
+  const sdk = await import('../sdk/index.mjs');
+  for (const name of ['parseCommunityConfig', 'communityClient', 'decryptPadded', 'encryptEscrow',
+    'inviteQrSvg', 'verifySnapshot', 'claimInvite', 'proveMembership', 'hashValue', 'paddedSizes']) {
+    assert.notEqual(sdk[name], undefined, name);
+  }
+  for (const name of ['byId', 'node', 'message', 'openDb']) assert.equal(sdk[name], undefined, name);
+  const { parseCommunityConfig } = sdk;
+  const minimal = {
+    deploymentId: 'sample', communityName: 'Sample community',
+    coordinatorUrl: 'https://coordinator.example/v1/c/sample', directoryUrl: 'https://directory.example',
+    manifestFingerprint: 'ab'.repeat(32), categories: ['General'],
+  };
+  const original = structuredClone(minimal);
+  const parsed = parseCommunityConfig(minimal);
+  assert.deepEqual(minimal, original);
+  assert.deepEqual(parsed.theme, { mode: 'auto', accent: '#235a97', accentDark: '#6ea8e5' });
+  assert.deepEqual(parsed.branding, { imageAlt: minimal.communityName });
+  assert.deepEqual(parsed.unlockMethods, ['password']);
+  const full = parseCommunityConfig({ ...minimal, tagline: '  Connect here.  ', unlockMethods: ['passkey', 'password'],
+    theme: { mode: 'dark', accent: '#A123BC', accentDark: '#c2d3e4' },
+    branding: { favicon: './assets/mark.svg', image: './images/banner.jpeg', imageAlt: 'Community mark' },
+  });
+  assert.equal(full.tagline, 'Connect here.');
+  assert.deepEqual(full.theme, { mode: 'dark', accent: '#A123BC', accentDark: '#c2d3e4' });
+  assert.deepEqual(full.branding, { favicon: './assets/mark.svg', image: './images/banner.jpeg', imageAlt: 'Community mark' });
+  assert.equal(parseCommunityConfig({ ...minimal, directoryUrl: 'https://directory.example/' }).directoryUrl,
+    'https://directory.example');
+  assert.equal(parseCommunityConfig({ ...minimal, theme: { mode: 'light' }, branding: { imageAlt: '' } }).branding.imageAlt, '');
+  for (const key of Object.keys(minimal)) {
+    const incomplete = { ...minimal };
+    delete incomplete[key];
+    assert.throws(() => parseCommunityConfig(incomplete), undefined, key);
+  }
+  for (const theme of [null, [], { mode: 'system' }, { mode: null }, { accent: '#abc' }, { accent: 'red' },
+    { accent: '#123456; color:red' }, { accent: '#123456\n' }, { accentDark: '#12345g' }, { accentDark: null }, { unknown: 1 }]) {
+    assert.throws(() => parseCommunityConfig({ ...minimal, theme }));
+  }
+  for (const path of ['https://example.com/x.png', '../x.png', 'javascript:alert(1)', './a/../x.png',
+    './a\\x.png', './x.png?q=1', './x.png#x', './%2e%2e/x.png', './%2fx.png', './/x.png', './x.html', './x..png']) {
+    for (const field of ['favicon', 'image']) assert.throws(() => parseCommunityConfig({ ...minimal, branding: { [field]: path } }));
+  }
+  for (const patch of [null, [], { ...minimal, extra: 1 }, { ...minimal, branding: { extra: 1 } },
+    { ...minimal, tagline: '' }, { ...minimal, tagline: 'x'.repeat(161) },
+    { ...minimal, branding: { imageAlt: 'x'.repeat(121) } }, { ...minimal, categories: ['General', 'General'] },
+    { ...minimal, categories: [] }, { ...minimal, unlockMethods: null }, { ...minimal, unlockMethods: ['unknown'] },
+    { ...minimal, manifestFingerprint: '' }, { ...minimal, deploymentId: '' },
+    { ...minimal, directoryUrl: 'javascript:alert(1)' }]) {
+    assert.throws(() => parseCommunityConfig(patch));
+  }
+  assert.doesNotThrow(() => parseCommunityConfig(JSON.parse(readFileSync(new URL('../pwa/community.json', import.meta.url)))));
+}
+{
+  const { buildIntroductionList, introductionId, parseRespondedPosts, respondedStorageKey, selectIntroduction } =
+    await import('../pwa/intro-list.mjs');
+  const own = { post_id: '01'.repeat(16), own: true, title: 'Own post' };
+  const peer = { post_id: '02'.repeat(16), own: false, title: 'Peer post' };
+  const other = { post_id: '03'.repeat(16), own: false, title: 'Unanswered post' };
+  const responses = [1, 2].map(id => ({ response_id: String(id), post_id: own.post_id, text: 'Response ' + id }));
+  const input = [own, peer, other];
+  const before = structuredClone(input);
+  const list = buildIntroductionList(input, [...responses, responses[0], { post_id: peer.post_id }, { post_id: 'missing' }],
+    [own.post_id, peer.post_id, peer.post_id, 'missing']);
+  assert.deepEqual(input, before);
+  assert.deepEqual(list.map(entry => entry.role), ['requester', 'requester', 'responder']);
+  assert.equal(list[0].preview, 'Response 1');
+  assert.equal(list[2].title, 'Peer post');
+  assert.equal(selectIntroduction(list, introductionId(own, responses[1])), list[1]);
+  assert.equal(selectIntroduction(list, introductionId(peer)), list[2]);
+  assert.equal(selectIntroduction(list, 'missing'), list[0]);
+  assert.equal(selectIntroduction([], 'missing'), null);
+  assert.deepEqual(buildIntroductionList([], responses, [peer.post_id]), []);
+  assert.deepEqual(buildIntroductionList([peer], [], []), []);
+  assert.deepEqual(parseRespondedPosts([peer.post_id, peer.post_id]), [peer.post_id]);
+  for (const raw of [null, {}, ['plaintext'], ['ff'], [123]]) assert.throws(() => parseRespondedPosts(raw));
+  const keyA = publicKey(new Uint8Array(32).fill(1));
+  const keyB = publicKey(new Uint8Array(32).fill(2));
+  const key = respondedStorageKey('sample', 1, keyA);
+  assert(!key.includes(keyA));
+  assert.notEqual(key, respondedStorageKey('sample', 2, keyA));
+  assert.notEqual(key, respondedStorageKey('sample', 1, keyB));
+  assert.notEqual(key, respondedStorageKey('other', 1, keyA));
+}
+{
+  const { parseHideRequest } = await import('../stewards/core.mjs');
+  const request = { epoch: 1, object_type: 'board', object_id: '01'.repeat(16) };
+  assert.equal(parseHideRequest(request).object_type, 'board_post');
+  assert.equal(parseHideRequest({ ...request, object_type: 'poll' }).object_type, 'poll');
+  assert.equal(parseHideRequest({ ...request, object_type: 'board_post' }).object_type, 'board_post');
+  for (const patch of [{ epoch: 0 }, { object_type: 'response' }, { object_id: 'bad' }, { extra: 1 }]) {
+    assert.throws(() => parseHideRequest({ ...request, ...patch }));
+  }
+}
+
 // Coordinator routes preserve the base path and the exact escaped signing path.
 {
   const bases = [

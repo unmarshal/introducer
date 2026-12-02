@@ -1,9 +1,11 @@
 {
   "deploymentId": "introducer-local",
-  "communityName": "Introducer Demo",
+  "communityName": "Proxeny Community",
   "coordinatorUrl": "http://127.0.0.1:8787",
   "directoryUrl": "http://127.0.0.1:8790",
-  "manifestFingerprint": "",
+  "manifestFingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+  "tagline": "A place to connect and exchange.",
+  "theme": { "mode": "auto" },
   "unlockMethods": ["passkey", "password"],
   "categories": ["Hiring", "Founders", "Mentorship", "Housing", "General"]
 }

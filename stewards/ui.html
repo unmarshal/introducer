@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f1f4ee">
+  <meta name="theme-color" content="#0b0c0e">
   <title>Stewards · Proxeny</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/stewards.js"></script>
@@ -57,6 +57,19 @@
           <thead><tr><th scope="col">Batch</th><th scope="col">Expires</th><th scope="col">Open</th><th scope="col">Claimed</th><th scope="col">Revoked</th><th scope="col">Action</th></tr></thead>
           <tbody id="invite-batches"></tbody>
         </table></div>
+      </section>
+      <section class="card wide" id="moderation-section">
+        <div class="section-heading"><h2>Moderation</h2><button type="button" id="load-content" class="secondary compact" disabled>Load active board &amp; polls</button></div>
+        <p id="moderation-status" class="hint" role="status">Load active content to review it locally.</p>
+        <div id="moderation-content" class="feed"></div>
+        <details>
+          <summary>Hide by ID</summary>
+          <form id="hide-content" class="stack">
+            <label>Object type <select name="object_type"><option value="board">Board post</option><option value="poll">Poll</option></select></label>
+            <label>Object ID <input name="object_id" class="mono" pattern="[0-9a-fA-F]{32}" minlength="32" maxlength="32" required spellcheck="false" autocomplete="off"></label>
+            <button type="submit" class="danger" disabled>Hide</button>
+          </form>
+        </details>
       </section>
       <section class="card wide">
         <div class="section-heading"><h2>Standing Directory</h2><button type="button" id="refresh" class="secondary compact">Refresh</button></div>

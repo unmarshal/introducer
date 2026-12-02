@@ -3,22 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f1f4ee">
+  <meta name="theme-color" content="#0b0c0e">
   <meta name="referrer" content="no-referrer">
-  <title>Member · Introducer</title>
+  <title>Member · Proxeny</title>
   <link rel="stylesheet" href="./style.css">
   <link rel="manifest" href="./manifest.webmanifest">
-  <link rel="icon" href="./icon-192.png">
+  <link id="community-favicon" rel="icon" href="./icon-192.png">
   <script type="module" src="./member.js"></script>
 </head>
 <body>
   <header class="site-header"><div class="shell masthead">
-    <span class="brand"><span class="mark" aria-hidden="true"></span>Introducer</span>
+    <span class="brand"><span class="mark" aria-hidden="true"></span>Proxeny</span>
     <span class="site-role">Member</span>
   </div></header>
   <main class="shell">
     <div class="hero">
-      <div><h1 id="community">Community membership</h1><p>Your recovery phrase unlocks membership on this device.</p></div>
+      <div><img id="community-image" class="brand-image" alt="" hidden><h1 id="community">Community membership</h1><p id="tagline" hidden></p><p>Your recovery phrase unlocks membership on this device.</p></div>
       <span id="badge" class="badge" role="status">Locked</span>
     </div>
     <p id="message" class="notice" role="status" hidden></p>
@@ -96,7 +96,8 @@
     </div>
     <div class="layout" id="introductions-panel" role="tabpanel" aria-labelledby="tab-introductions" hidden>
       <section class="card wide">
-        <div class="section-heading"><h2>Introductions</h2><button id="refresh-intro" type="button" class="secondary compact" hidden>Refresh status</button></div>
+        <div class="section-heading"><h2>Introductions</h2><button id="refresh-intro" type="button" class="secondary compact">Refresh</button></div>
+        <ul id="intro-list" class="intro-list" aria-label="Introductions"></ul>
         <div id="intro-detail"></div>
       </section>
     </div>
