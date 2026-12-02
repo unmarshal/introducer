@@ -19,6 +19,25 @@ export function parseHideRequest(raw) {
   }
 }
 
+export function summarizeEpochSeal({ activeEpoch, issuedCount, sealedCount, activeMembersCount }) {
+  if (activeEpoch === null || activeEpoch === undefined) return null;
+  demand(validEpoch(activeEpoch), 'Invalid epoch');
+  for (const [name, value] of [
+    ['issuedCount', issuedCount],
+    ['sealedCount', sealedCount],
+    ['activeMembersCount', activeMembersCount],
+  ]) {
+    demand(Number.isSafeInteger(value) && value >= 0, 'Invalid ' + name);
+  }
+  return {
+    epoch: activeEpoch,
+    issued_count: issuedCount,
+    sealed_count: sealedCount,
+    awaiting_seal: Math.max(0, issuedCount - sealedCount),
+    unissued_active: Math.max(0, activeMembersCount - issuedCount),
+  };
+}
+
 /**
  * Pure lookup decision given a saved challenge row, signature validity, and member row.
  */

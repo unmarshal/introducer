@@ -441,8 +441,14 @@ try {
   assert.equal(await redeem({ ...alice1, commitment: bob1.commitment }), 'already-enrolled');
   await assert.rejects(redeem({ ...alice1, commitment: '01' }), expectHttp(400, /^Invalid commitment$/u));
   assert.equal((await snapshot(1)).members.length, 0);
+  assert.deepEqual((await steward('setup')).epoch_counts, {
+    epoch: 1, issued_count: 2, sealed_count: 0, awaiting_seal: 2, unissued_active: 0,
+  });
 
   assert.equal((await seal(1)).added, 2);
+  assert.deepEqual((await steward('setup')).epoch_counts, {
+    epoch: 1, issued_count: 2, sealed_count: 2, awaiting_seal: 0, unissued_active: 0,
+  });
   const first = await snapshot(1);
   assert.deepEqual(new Set(first.members), new Set([alice1.commitment, bob1.commitment]));
   for (const { commitment } of [alice1, bob1]) {

@@ -22,8 +22,22 @@ let
       }
   );
 
+  npmRoot = lib.cleanSourceWith {
+    src = ../.;
+    name = "proxeny-npm-root";
+    filter =
+      path: _type:
+      let
+        relative = lib.removePrefix (toString ../. + "/") path;
+      in
+      builtins.elem relative [
+        "package.json"
+        "package-lock.json"
+      ];
+  };
+
   nodeModules = pkgs.importNpmLock.buildNodeModules {
-    npmRoot = ../.;
+    inherit npmRoot;
     nodejs = pkgs.nodejs_24;
     derivationArgs = {
       # The nixpkgs hook also calls npm rebuild after installing dependencies.

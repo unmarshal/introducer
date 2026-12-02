@@ -327,6 +327,16 @@ byId('generate').addEventListener('click', () => {
   byId('unlock').hidden = true;
   message('');
 });
+byId('copy-phrase').addEventListener('click', async () => {
+  const words = [...byId('words').children].map(item => item.textContent).join(' ');
+  if (!words) return;
+  try {
+    await navigator.clipboard.writeText(words);
+    message('Recovery phrase copied. Store it safely before confirming.');
+  } catch {
+    message('Could not access clipboard. Write down the 12 words in order.', true);
+  }
+});
 byId('confirm').addEventListener('click', () => {
   resetPhraseForm();
   restoreButton.textContent = 'Confirm phrase';

@@ -39,9 +39,12 @@
           <div class="actions"><button type="submit" disabled>Restore phrase</button><button type="button" id="generate" class="secondary" disabled>Generate a phrase</button></div>
         </form>
         <div id="backup" hidden>
-          <p>Write down these 12 words, then hide them and re-enter the phrase.</p>
+          <p>Write down or copy these 12 words, then hide them and re-enter the phrase.</p>
           <ol id="words" class="words"></ol>
-          <button id="confirm" type="button">Hide words and confirm</button>
+          <div class="actions">
+            <button id="copy-phrase" type="button" class="secondary">Copy phrase</button>
+            <button id="confirm" type="button">Hide words and confirm</button>
+          </div>
         </div>
         <form id="unlock" class="divider" hidden>
           <label for="unlock-passphrase">Device passphrase</label>

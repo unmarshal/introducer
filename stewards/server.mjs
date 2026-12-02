@@ -12,7 +12,7 @@ import {
 } from '../sdk/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
-  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest } from './core.mjs';
+  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest, summarizeEpochSeal } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 import { deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
@@ -502,8 +502,22 @@ export async function startStewards({
 
       if (path === '/api/stewards/setup') {
         const remote = await callCoordinator('/manifest');
+        let epoch_counts = null;
+        if (remote.active_epoch !== null) {
+          const snapshot = await callCoordinator('/epochs/' + remote.active_epoch + '/snapshot');
+          const issuedCount = db.prepare('SELECT COUNT(*) AS n FROM issuance_ledger WHERE epoch = ?')
+            .get(remote.active_epoch).n;
+          const activeMembersCount = db.prepare("SELECT COUNT(*) AS n FROM members WHERE standing = 'active'")
+            .get().n;
+          epoch_counts = summarizeEpochSeal({
+            activeEpoch: remote.active_epoch,
+            issuedCount,
+            sealedCount: Array.isArray(snapshot?.members) ? snapshot.members.length : 0,
+            activeMembersCount,
+          });
+        }
         return send(res, { deploymentId: D, admin_pubkey: adminKey.publicKey, ...setup,
-          active_epoch: remote.active_epoch, directory_epoch: getActiveEpoch() });
+          active_epoch: remote.active_epoch, directory_epoch: getActiveEpoch(), epoch_counts });
       }
       if (path === '/api/stewards/members') return send(res, handleListMembers());
       if (path === '/api/stewards/escrow') {

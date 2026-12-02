@@ -19,12 +19,26 @@ let busy = false;
 function updateControls() {
   const active = setup?.active_epoch;
   const outOfSync = active && active !== setup.directory_epoch;
-  byId('epoch-badge').textContent = active ? 'Epoch ' + active + ' active' : 'No active epoch';
+  const counts = setup?.epoch_counts;
+  const awaiting = counts?.awaiting_seal ?? 0;
+  const epochBadge = byId('epoch-badge');
+  epochBadge.textContent = !active ? 'No active epoch'
+    : awaiting > 0 ? 'Epoch ' + active + ' · ' + awaiting + ' awaiting seal'
+      : 'Epoch ' + active + ' active';
+  epochBadge.classList.toggle('warn', awaiting > 0);
+  byId('seal-summary').textContent = !counts ? 'No active epoch' : [
+    counts.sealed_count + ' sealed',
+    counts.awaiting_seal + ' awaiting seal',
+    ...(counts.unissued_active > 0 ? [counts.unissued_active + ' active not yet issued'] : []),
+  ].join(' · ');
   byId('open').textContent = outOfSync ? 'Resync Active Epoch Key' : 'Open Next Epoch & Sync Key to Coordinator';
   byId('open').disabled = busy || !setup;
   byId('mint-invites').querySelector('button').disabled = busy || !setup;
   for (const button of byId('invite-batches').querySelectorAll('button')) button.disabled = busy;
-  byId('seal').disabled = busy || !active;
+  const sealButton = byId('seal');
+  sealButton.textContent = awaiting > 0 ? 'Trigger Coordinator Seal (' + awaiting + ' awaiting)' : 'Trigger Coordinator Seal';
+  sealButton.classList.toggle('secondary', awaiting === 0);
+  sealButton.disabled = busy || !active;
   byId('load-content').disabled = busy || !setup;
   byId('hide-content').querySelector('button').disabled = busy || !active;
   for (const button of byId('moderation-content').querySelectorAll('button')) button.disabled = busy;
@@ -59,7 +73,10 @@ async function loadSetup() {
   byId('public-key').textContent = setup.PK_stewards.join(' · ');
   byId('quorum-hint').textContent = 'Choose any ' + setup.threshold + ' of ' + setup.total
     + ' demo shares to open an escrow record in this browser.';
-  if (byId('shares').children.length > 1) return;
+  if (byId('shares').children.length > 1) {
+    updateControls();
+    return;
+  }
   for (const share of setup.shares) {
     const card = node('div', undefined, 'share');
     const label = node('label', ' Steward ' + share.index);
@@ -277,7 +294,7 @@ byId('open').addEventListener('click', () => action(async () => {
 }));
 byId('seal').addEventListener('click', () => action(async () => {
   const { epoch, added } = await get('seal', { epoch: setup.active_epoch });
-  await loadMembers();
+  await Promise.all([loadSetup(), loadMembers()]);
   message(added ? 'Sealed ' + added + ' pending member' + (added === 1 ? '' : 's') + ' in Epoch ' + epoch + '.' :
     'No pending members in Epoch ' + epoch + '.');
 }));
@@ -323,5 +340,5 @@ byId('clear').addEventListener('click', () => {
 byId('refresh').addEventListener('click', () => action(() => Promise.all([loadSetup(), loadMembers(), loadInvites()])));
 await action(() => Promise.all([loadSetup(), loadMembers(), loadInvites()]));
 setInterval(() => {
-  if (!busy) Promise.all([loadMembers(), loadInvites()]).catch(() => {}); // Explicit refresh reports service errors.
+  if (!busy) Promise.all([loadSetup(), loadMembers(), loadInvites()]).catch(() => {}); // Explicit refresh reports service errors.
 }, 5000);

@@ -148,7 +148,7 @@ import { startStewards } from '../stewards/server.mjs';
   assert.notEqual(key, respondedStorageKey('other', 1, keyA));
 }
 {
-  const { parseHideRequest } = await import('../stewards/core.mjs');
+  const { parseHideRequest, summarizeEpochSeal } = await import('../stewards/core.mjs');
   const request = { epoch: 1, object_type: 'board', object_id: '01'.repeat(16) };
   assert.equal(parseHideRequest(request).object_type, 'board_post');
   assert.equal(parseHideRequest({ ...request, object_type: 'poll' }).object_type, 'poll');
@@ -156,6 +156,19 @@ import { startStewards } from '../stewards/server.mjs';
   for (const patch of [{ epoch: 0 }, { object_type: 'response' }, { object_id: 'bad' }, { extra: 1 }]) {
     assert.throws(() => parseHideRequest({ ...request, ...patch }));
   }
+  assert.equal(summarizeEpochSeal({ activeEpoch: null, issuedCount: 0, sealedCount: 0, activeMembersCount: 0 }), null);
+  assert.deepEqual(summarizeEpochSeal({ activeEpoch: 1, issuedCount: 3, sealedCount: 1, activeMembersCount: 5 }), {
+    epoch: 1, issued_count: 3, sealed_count: 1, awaiting_seal: 2, unissued_active: 2,
+  });
+  assert.deepEqual(summarizeEpochSeal({ activeEpoch: 2, issuedCount: 2, sealedCount: 2, activeMembersCount: 1 }), {
+    epoch: 2, issued_count: 2, sealed_count: 2, awaiting_seal: 0, unissued_active: 0,
+  });
+  for (const bad of [
+    { activeEpoch: 0, issuedCount: 0, sealedCount: 0, activeMembersCount: 0 },
+    { activeEpoch: 1, issuedCount: -1, sealedCount: 0, activeMembersCount: 0 },
+    { activeEpoch: 1, issuedCount: 0, sealedCount: 1.5, activeMembersCount: 0 },
+    { activeEpoch: 1, issuedCount: 0, sealedCount: 0, activeMembersCount: -2 },
+  ]) assert.throws(() => summarizeEpochSeal(bad));
 }
 
 // Coordinator routes preserve the base path and the exact escaped signing path.
