@@ -69,7 +69,7 @@ sequenceDiagram
     PWA->>Coord: Redeem(e+1, token_msg, token_sig, C_{e+1})
     Coord->>Coord: Verify PK_{e+1}, mark H(token_msg) spent, enqueue C_{e+1}
     Coord->>Coord: Shuffled Append seal → signed checkpoint
-    Note over PWA,Coord: Cutover T: Epoch e stops new writes; grace [T, U) finishes in-flight intros
+    Note over PWA,Coord: Cutover T — Epoch e stops new writes, grace [T, U) finishes in-flight intros
 ```
 
 Key properties:
