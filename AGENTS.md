@@ -1,0 +1,18 @@
+# Coding Style & Architecture Rules
+
+Follow these engineering standards in all code written or reviewed in this repository:
+
+1. **Functional Core, Imperative Shell:**
+   - Separate pure computation (validation, cryptography, state transitions, decision logic, planning) from side effects (SQLite, HTTP, filesystem, clocks, RNG, DOM).
+   - Pure core functions take explicit state and timestamps as arguments and return values, errors, or effect plans—no hidden I/O, no `Date.now()` / `SystemTime::now()`, no hidden randomness.
+   - Keep imperative shells thin: read inputs/state, invoke the pure core, apply returned effects atomically inside a transaction.
+
+2. **Encode Invariants in the Type System (Parse, Don't Validate):**
+   - Validate untrusted inputs at the boundary into strong domain types/newtypes (e.g., `DeploymentId`, `Epoch`, `Commitment`, `Ed25519PubKey`, `Sha256Hex`) so invalid states are unrepresentable inside the core.
+   - **Avoid boolean blindness:** Prefer explicit domain `enum`s with exhaustive `match` over `bool` parameters or flags (e.g., `IntroRole::{Requester, Responder}`, `IntroAction::{Accept, Ack}`, `TenantStatus::{Active, Grace, Paused}`), so adding a new case forces the compiler to flag every call site.
+
+3. **Human Readability & Auditor Clarity:**
+   - Optimize for human understandability and security-audit clarity over line-count minimization.
+   - Use one clear guard per check instead of golfed multi-condition one-liners or nested ternaries.
+   - Keep route handlers and helper functions small, clearly named, and separated by blank lines.
+   - Write concise comments explaining *why* on cryptographic, concurrency, and transactional invariants.
