@@ -32,7 +32,7 @@ Make standing up a new community a 5-minute, zero-code workflow:
 
 1. **Multi-Tenant Rust Coordinator:** Promote the 3-entity protocol into `app/coordinator/` with `/api/<D>/...` tenant isolation, per-community rate limits/quotas, and configurable epoch lengths (monthly, quarterly, semi-annual, annual).
 2. **Single-Binary Steward App + Standing Directory:** Embedded admin UI + SQLite with a browser First-Run Wizard (3-of-5 share card generation/export, automatic epoch RSA key sync).
-3. **1-Click Static PWA Hosting & Custom Themes/Branding:** Config generator producing `community.json` (enabled modules, categories, custom post/contact fields, theme colors, logo/icons, custom copy, and pinned `F`) with 1-click deploy to the community's own Cloudflare Pages / GitHub Pages origin — plus a clean client JS SDK so communities can build completely custom-skinned frontends without touching any cryptography.
+3. **1-Click Static PWA Hosting & Custom Themes/Branding:** Config generator producing `community.json` (enabled modules, categories, `unlockMethods` such as `passkey` and/or local client-side `password`, custom post/contact fields, theme colors, logo/icons, custom copy, and pinned `F`) with 1-click deploy to the community's own Cloudflare Pages / GitHub Pages origin — plus a clean client JS SDK so communities can build completely custom-skinned frontends without touching any cryptography.
 4. **Community-Level Hosting & Billing:** Separate billing/provisioning portal where independent Coordinator operators can bill communities (never individual members) to host blind Coordinator tenants.
 
 ---

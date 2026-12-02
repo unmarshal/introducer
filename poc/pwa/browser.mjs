@@ -29,7 +29,14 @@ function badge(text, warning = false) {
 function storedWrap() {
   return localStorage.getItem(storageKey);
 }
+function passwordUnlockEnabled() {
+  return !Array.isArray(config?.unlockMethods) || config.unlockMethods.includes('password');
+}
 function showUnlock() {
+  if (!passwordUnlockEnabled()) {
+    byId('unlock').hidden = true;
+    return;
+  }
   try { byId('unlock').hidden = !storedWrap(); }
   catch { byId('unlock').hidden = true; }
 }
@@ -337,6 +344,7 @@ async function initialize() {
   });
   byId('generate').disabled = false;
   restoreButton.disabled = false;
+  byId('save').hidden = !passwordUnlockEnabled();
   showUnlock();
   setInterval(() => void refresh(), 4000);
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});

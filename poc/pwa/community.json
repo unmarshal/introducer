@@ -4,5 +4,6 @@
   "coordinatorUrl": "http://127.0.0.1:8787",
   "directoryUrl": "http://127.0.0.1:8790",
   "manifestFingerprint": "",
+  "unlockMethods": ["passkey", "password"],
   "categories": ["Hiring", "Founders", "Mentorship", "Housing", "General"]
 }
