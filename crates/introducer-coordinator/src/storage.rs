@@ -1,0 +1,152 @@
+mod community;
+mod enrollment;
+
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{ensure, Context, Result};
+use chrono::{DateTime, Utc};
+use ed25519_dalek::SigningKey;
+use introducer_core::{
+    crypto::{hash_value, public_key, unhex},
+    protocol::{self, AdminRequest, NonceState},
+    tree,
+};
+use rand::{rngs::OsRng, RngCore};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde_json::Value;
+
+pub use community::ReadKind;
+pub use enrollment::{active, mint_capacity};
+
+pub type Clock = fn() -> Result<i64>;
+
+pub fn now() -> Result<i64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_secs()
+        .try_into()?)
+}
+
+pub fn utc_date(time: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(time, 0).expect("system UTC timestamp")
+}
+
+pub fn random_seed() -> Result<[u8; 32]> {
+    let mut bytes = [0; 32];
+    OsRng.try_fill_bytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn connect(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
+    Ok(db)
+}
+
+pub fn immediate(db: &mut Connection) -> Result<Transaction<'_>> {
+    Ok(db.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
+    let tx = immediate(db)?;
+    tx.execute_batch(include_str!("storage/schema.sql"))?;
+    if setting(&tx, "deployment")?.is_none() {
+        set_setting(&tx, "deployment", deployment)?;
+        set_setting(&tx, "seed", &hex::encode(random_seed()?))?;
+    }
+    let identity = Identity::load(&tx, deployment)?;
+    tx.commit()?;
+    Ok(identity)
+}
+
+pub struct Identity {
+    pub deployment: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    seed: SigningKey,
+}
+
+impl Identity {
+    pub fn load(db: &Connection, deployment: &str) -> Result<Self> {
+        ensure!(
+            setting(db, "deployment")?.as_deref() == Some(deployment),
+            "Coordinator database deployment mismatch"
+        );
+        let raw = setting(db, "seed")?.context("missing coordinator seed")?;
+        let seed = SigningKey::from_bytes(&unhex(&raw).context("invalid coordinator seed")?);
+        let public_key = public_key(&seed);
+        let fingerprint = hash_value(&tree::deployment_manifest(deployment, &public_key));
+        Ok(Self {
+            deployment: deployment.to_owned(),
+            public_key,
+            fingerprint,
+            seed,
+        })
+    }
+}
+
+pub fn setting(db: &Connection, name: &str) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT value FROM settings WHERE name = ?", [name], |r| {
+            r.get(0)
+        })
+        .optional()?)
+}
+
+pub fn set_setting(db: &Connection, name: &str, value: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO settings VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+        [name, value],
+    )?;
+    Ok(())
+}
+
+pub fn consume_nonce(
+    db: &mut Connection,
+    request: AdminRequest<'_>,
+    key: &str,
+    now: i64,
+) -> Result<()> {
+    let tx = immediate(db)?;
+    let seen = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM admin_nonces WHERE scope = ? AND nonce = ? AND expires >= ?)",
+        params![request.scope, request.nonce, now],
+        |row| row.get(0),
+    )?;
+    let nonce_state = match seen {
+        true => NonceState::Seen,
+        false => NonceState::Fresh,
+    };
+    let expires = protocol::validate_signed_admin_request(request, key, now, nonce_state)?;
+    tx.execute("DELETE FROM admin_nonces WHERE expires < ?", [now])?;
+    tx.execute(
+        "INSERT INTO admin_nonces VALUES (?, ?, ?)",
+        params![request.scope, request.nonce, expires],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub struct Community<'a> {
+    pub db: &'a mut Connection,
+    pub identity: &'a Identity,
+    pub max_leaves: usize,
+    pub clock: Clock,
+}
+
+pub struct PendingWrite<'a> {
+    pub transaction: Transaction<'a>,
+    pub response: Value,
+    pub proof_at: Option<i64>,
+}
+
+impl PendingWrite<'_> {
+    pub fn commit(self) -> Result<Value> {
+        self.transaction.commit()?;
+        Ok(self.response)
+    }
+}
