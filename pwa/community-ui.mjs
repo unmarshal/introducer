@@ -53,7 +53,7 @@ export function communityUi(config, changeBusy) {
   function status(text, error = false) {
     const notice = byId('community-status');
     notice.textContent = text;
-    notice.hidden = !text || selected === 'membership';
+    notice.hidden = !text;
     notice.classList.toggle('error', error);
   }
   function select(section, focus = false) {
@@ -70,6 +70,7 @@ export function communityUi(config, changeBusy) {
       reloadSelected = true;
       return;
     }
+    if (section === 'membership' && client) void run(loadPersonas);
     if (section === 'board') void run(loadBoard);
     if (section === 'polls') void run(loadPolls);
     if (section === 'introductions') void run(loadIntroductions);
@@ -87,6 +88,7 @@ export function communityUi(config, changeBusy) {
       select(sections[next], true);
     });
   }
+  byId('manage-handle').addEventListener('click', () => select('membership', true));
   const category = byId('new-post').elements.category;
   for (const name of config.categories) {
     const option = node('option', name);
@@ -141,9 +143,49 @@ export function communityUi(config, changeBusy) {
     const active = client;
     const cards = posts.filter(post => filters.has(post.category)).map(post => {
       const card = node('article', undefined, 'feed-item');
-      card.append(node('small', authorLabel(post.author), 'muted'));
+      card.append(node('small', authorLabel(post.author) + (post.revision > 0 ? ' · Edited' : ''), 'muted'));
       card.append(node('small', post.category, 'muted'), node('h3', post.title), node('p', post.body));
       if (post.own) card.append(node('small', 'Your post', 'muted'));
+      if (post.editable) {
+        const edit = node('details');
+        edit.append(node('summary', 'Edit post'));
+        const form = node('form', undefined, 'stack');
+        const categoryLabel = node('label', 'Category');
+        const category = node('select');
+        category.name = 'category';
+        for (const name of config.categories) {
+          const option = node('option', name);
+          option.value = name;
+          category.append(option);
+        }
+        category.value = post.category;
+        categoryLabel.append(category);
+        const titleLabel = node('label', 'Title');
+        const title = node('input');
+        Object.assign(title, { name: 'title', value: post.title, maxLength: 160, required: true });
+        titleLabel.append(title);
+        const body = formText('Post', 'body', 4);
+        body.querySelector('textarea').value = post.body;
+        const save = node('button', 'Save changes');
+        save.type = 'submit';
+        form.append(categoryLabel, titleLabel, body, save);
+        edit.append(form);
+        onSubmit(form, async ({ category, title, body }) => {
+          await active.editBoard(post, { category, title: title.trim(), body: body.trim() });
+          await loadBoard();
+        }, 'Saving changes…', 'Post updated.');
+        card.append(edit);
+      }
+      if (post.deletable) {
+        const remove = node('details');
+        remove.append(node('summary', 'Delete post'),
+          node('p', 'Removes this post from the board for all members.', 'hint'),
+          button('Confirm delete', () => void run(async () => {
+            await active.deleteBoard(post);
+            await loadBoard();
+          }, 'Deleting post…', 'Post deleted.'), 'danger compact'));
+        card.append(remove);
+      }
       const details = node('details');
       details.append(node('summary', 'Send private response'));
       const form = node('form', undefined, 'stack');
@@ -189,6 +231,7 @@ export function communityUi(config, changeBusy) {
     byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
   }
   function renderPersona() {
+    byId('persona-card').hidden = !unlocked || !client;
     const bar = byId('persona-bar');
     const attribution = byId('post-attribution');
     bar.replaceChildren();
@@ -257,20 +300,29 @@ export function communityUi(config, changeBusy) {
     bar.append(details);
   }
 
-  async function loadBoard() {
+  async function loadPersonas() {
     const active = client;
-    if (!active) { renderPersona(); return renderBoard(); }
+    if (!active) { renderPersona(); return []; }
     const personas = await active.personas();
     const nextPersona = await active.myPersona(personas);
-    const current = await active.board(personas);
-    const received = await active.responses(current);
-    if (client !== active) return;
+    if (client !== active) return [];
     takenHandles = new Set(personas.map(item => item.handle));
     persona = nextPersona;
     if (persona.status === 'unclaimed') {
       persona = personas.findLast(item => item.own && item.status === 'muted') ?? persona;
     }
     renderPersona();
+    return personas;
+  }
+
+  async function loadBoard() {
+    const active = client;
+    if (!active) { renderPersona(); return renderBoard(); }
+    const personas = await loadPersonas();
+    if (client !== active) return;
+    const current = await active.board(personas);
+    const received = await active.responses(current);
+    if (client !== active) return;
     posts = current;
     replies = received;
     renderBoard();
@@ -496,7 +548,14 @@ export function communityUi(config, changeBusy) {
       voted.clear();
       enable('new-post', Boolean(client));
       enable('new-poll', Boolean(client));
-      if (selected !== 'membership') select(selected);
+      if (!client) select(selected);
+      else if (unlocked) {
+        if (running) reloadSelected = true;
+        else void run(async () => {
+          await loadPersonas();
+          if (selected !== 'membership') reloadSelected = true;
+        });
+      }
     },
   };
 }

@@ -10,6 +10,7 @@ import {
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
   personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
 } from '../sdk/persona.mjs';
+import * as boardFormats from '../sdk/community-format.mjs';
 import { parseMutePersonaRequest } from '../stewards/core.mjs';
 import { loadAdminKey } from '../stewards/admin-key.mjs';
 import { decideClaim, parseMintInvitesRequest, parseAutoSealInterval, decideIssuance, decideLookup, decideOpenEpoch } from '../stewards/core.mjs';
@@ -89,6 +90,22 @@ import { startStewards } from '../stewards/server.mjs';
   assert.deepEqual(personaBurnSigValue('D', 'p'), ['proxeny-persona-burn-v1', 'D', 'p']);
   assert.deepEqual(boardPersonaSigValue('D', 2, 'i', 'c'), ['proxeny-board-persona-v1', 'D', '2', 'i', 'c']);
   assert.equal(boardPersonaPayloadDigest('i', 'p', 'c'), hashValue(['proxeny-board-post-v1', 'i', 'p', 'c']));
+}
+
+// Wire domains must remain identical to the Rust verifier, including decimal strings.
+{
+  const sdk = await import('../sdk/index.mjs');
+  for (const name of ['MAX_POST_REVISIONS', 'boardEditSigValue', 'boardDeleteSigValue',
+    'boardPersonaV2SigValue', 'boardPersonaV2PayloadDigest', 'boardAnonV2PayloadDigest']) {
+    assert.equal(sdk[name], boardFormats[name]);
+  }
+  assert.equal(sdk.MAX_POST_REVISIONS, 20);
+  assert.deepEqual(sdk.boardEditSigValue('D', 2, 'i', 3, 'c'), ['proxeny-board-edit-v1', 'D', '2', 'i', '3', 'c']);
+  assert.deepEqual(sdk.boardDeleteSigValue('D', 2, 'i'), ['proxeny-board-delete-v1', 'D', '2', 'i']);
+  assert.deepEqual(sdk.boardPersonaV2SigValue('D', 2, 'i', 'k', 'c'), ['proxeny-board-persona-v2', 'D', '2', 'i', 'k', 'c']);
+  assert.equal(sdk.boardPersonaV2PayloadDigest('i', 'p', 'k', 'c'), hashValue(['proxeny-board-post-v2', 'i', 'p', 'k', 'c']));
+  assert.equal(sdk.boardAnonV2PayloadDigest('i', 'k', 'c'), hashValue(['proxeny-board-anon-v2', 'i', 'k', 'c']));
+  assert.notEqual(sdk.boardAnonV2PayloadDigest('i', 'k', 'c'), sdk.boardAnonV2PayloadDigest('i', 'other', 'c'));
 }
 
 // Read token vectors are shared with the Rust verifier; the second hash uses raw bytes.

@@ -63,6 +63,22 @@ pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
             "ALTER TABLE board_posts ADD COLUMN persona_pk_hash TEXT REFERENCES personas",
         )?;
     }
+    for (name, definition) in [
+        ("edit_pubkey", "TEXT"),
+        ("revision", "INTEGER NOT NULL DEFAULT 0"),
+        ("updated_at", "INTEGER"),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('board_posts') WHERE name = ?)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!(
+                "ALTER TABLE board_posts ADD COLUMN {name} {definition}"
+            ))?;
+        }
+    }
     if setting(&tx, "deployment")?.is_none() {
         set_setting(&tx, "deployment", deployment)?;
         set_setting(&tx, "seed", &hex::encode(random_seed()?))?;

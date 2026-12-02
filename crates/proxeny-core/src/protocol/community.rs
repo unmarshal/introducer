@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Rejection,
-    crypto::{digest, hash_value, is_hex, verify_value},
+    crypto::{Ed25519PubKey, digest, hash_value, is_hex, verify_value},
     groth16,
     protocol::{
         self, Envelope, EnvelopeKind, EpochNumber, Intro, IntroAction, RateLimitKind, Role,
@@ -121,6 +121,7 @@ pub struct EncryptedWrite<'a> {
     pub options: Option<i64>,
     pub tag: Option<&'a str>,
     pub persona_pk_hash: Option<String>,
+    pub edit_pubkey: Option<String>,
     pub proof: ProofWrite<'a>,
 }
 
@@ -143,7 +144,7 @@ impl<'a> EncryptedWrite<'a> {
         ];
         required.extend_from_slice(kind.extra_fields());
         let optional: &[&str] = match kind {
-            ObjectKind::Board => &["persona_pk", "persona_sig"],
+            ObjectKind::Board => &["persona_pk", "persona_sig", "edit_pubkey"],
             ObjectKind::Response | ObjectKind::Mailbox | ObjectKind::Poll => &[],
         };
         protocol::fields(body, &required, optional)?;
@@ -185,16 +186,37 @@ impl<'a> EncryptedWrite<'a> {
         } else {
             digest(&hex::decode(&envelope.ciphertext_hex).expect("validated ciphertext hex"))
         };
+        let edit_pubkey = body
+            .get("edit_pubkey")
+            .map(|raw| {
+                protocol::text(raw, "Invalid edit public key")?
+                    .parse::<Ed25519PubKey>()
+                    .map_err(|_| Rejection::bad("Invalid edit public key"))
+            })
+            .transpose()?;
         let persona = if matches!(kind, ObjectKind::Board) {
             protocol::persona::verify_board_persona(body, deployment, epoch, id, &payload_digest)?
         } else {
             None
         };
-        let payload_digest = match &persona {
-            Some(hash) => {
+        let payload_digest = match (&persona, &edit_pubkey) {
+            (Some(hash), Some(key)) => hash_value(&json!([
+                "proxeny-board-post-v2",
+                id,
+                hash.as_str(),
+                key.as_str(),
+                payload_digest
+            ])),
+            (None, Some(key)) => hash_value(&json!([
+                "proxeny-board-anon-v2",
+                id,
+                key.as_str(),
+                payload_digest
+            ])),
+            (Some(hash), None) => {
                 protocol::persona::board_persona_payload_digest(id, hash, &payload_digest)
             }
-            None => payload_digest,
+            (None, None) => payload_digest,
         };
         let proof = ProofWrite::rate_limited(
             body,
@@ -210,6 +232,7 @@ impl<'a> EncryptedWrite<'a> {
             options,
             tag,
             persona_pk_hash: persona.map(|hash| hash.as_str().to_owned()),
+            edit_pubkey: edit_pubkey.map(|key| key.as_str().to_owned()),
             proof,
         })
     }
@@ -397,4 +420,513 @@ pub fn hex_field<'a>(
 
 fn write_epoch(body: &Value) -> Result<EpochNumber, Rejection> {
     protocol::epoch(&body["epoch"]).map_err(|_| Rejection::new(409, "Epoch is not active"))
+}
+
+pub const MAX_POST_REVISIONS: i64 = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostVisibility {
+    Visible,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardDeleteDecision {
+    TransitionToHidden,
+    AlreadyHidden,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BoardPostId<'a>(&'a str);
+
+impl<'a> BoardPostId<'a> {
+    fn parse(raw: &'a Value) -> Result<Self, Rejection> {
+        Ok(Self(hex_field(raw, 16, "Invalid post ID")?))
+    }
+
+    pub const fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardRevision(i64);
+
+impl BoardRevision {
+    pub fn new(value: i64) -> Result<Self, Rejection> {
+        if !(0..=MAX_POST_REVISIONS).contains(&value) {
+            return Err(Rejection::bad("Invalid post revision"));
+        }
+        Ok(Self(value))
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+pub struct BoardEditRequest<'a> {
+    pub epoch: EpochNumber,
+    pub post_id: BoardPostId<'a>,
+    revision: BoardRevision,
+    pub envelope: Envelope,
+    signature: &'a str,
+}
+
+impl<'a> BoardEditRequest<'a> {
+    pub fn parse(body: &'a Value) -> Result<Self, Rejection> {
+        protocol::fields(
+            body,
+            &[
+                "epoch",
+                "post_id",
+                "revision",
+                "iv_hex",
+                "ciphertext_hex",
+                "edit_sig",
+            ],
+            &[],
+        )?;
+        let epoch = write_epoch(body)?;
+        let post_id = BoardPostId::parse(&body["post_id"])?;
+        let revision = protocol::integer(&body["revision"])
+            .filter(|n| (1..=MAX_POST_REVISIONS).contains(n))
+            .ok_or(Rejection::bad("Invalid post revision"))?;
+        Ok(Self {
+            epoch,
+            post_id,
+            revision: BoardRevision::new(revision)?,
+            envelope: protocol::validate_envelope(body, 4096, EnvelopeKind::Symmetric)?,
+            signature: hex_field(&body["edit_sig"], 64, "Invalid edit signature")?,
+        })
+    }
+
+    pub const fn revision(&self) -> BoardRevision {
+        self.revision
+    }
+
+    pub fn signature_value(&self, deployment: &str) -> Value {
+        let ciphertext_digest =
+            digest(&hex::decode(&self.envelope.ciphertext_hex).expect("validated envelope"));
+        json!([
+            "proxeny-board-edit-v1",
+            deployment,
+            self.epoch.get().to_string(),
+            self.post_id.as_str(),
+            self.revision.get().to_string(),
+            ciphertext_digest
+        ])
+    }
+}
+
+pub struct BoardDeleteRequest<'a> {
+    pub epoch: EpochNumber,
+    pub post_id: BoardPostId<'a>,
+    signature: &'a str,
+}
+
+impl<'a> BoardDeleteRequest<'a> {
+    pub fn parse(body: &'a Value) -> Result<Self, Rejection> {
+        protocol::fields(body, &["epoch", "post_id", "edit_sig"], &[])?;
+        Ok(Self {
+            epoch: write_epoch(body)?,
+            post_id: BoardPostId::parse(&body["post_id"])?,
+            signature: hex_field(&body["edit_sig"], 64, "Invalid delete signature")?,
+        })
+    }
+
+    pub fn signature_value(&self, deployment: &str) -> Value {
+        json!([
+            "proxeny-board-delete-v1",
+            deployment,
+            self.epoch.get().to_string(),
+            self.post_id.as_str()
+        ])
+    }
+}
+
+pub struct BoardPersonaState {
+    pub status: Option<protocol::persona::PersonaStatus>,
+    pub presence: protocol::persona::EpochPresence,
+}
+
+pub struct BoardPostState {
+    pub epoch: EpochNumber,
+    pub visibility: PostVisibility,
+    pub edit_pubkey: Option<Ed25519PubKey>,
+    pub revision: BoardRevision,
+    pub persona: Option<BoardPersonaState>,
+}
+
+#[derive(Clone, Copy)]
+pub struct BoardEditInput<'a> {
+    pub deployment: &'a str,
+    pub active_epoch: Option<i64>,
+    pub post: Option<&'a BoardPostState>,
+    pub request: &'a BoardEditRequest<'a>,
+}
+
+pub fn decide_board_edit(input: BoardEditInput<'_>) -> Result<(), Rejection> {
+    let post = input.post.ok_or(Rejection::new(404, "Post not found"))?;
+    protocol::active_epoch(post.epoch.get(), input.active_epoch)?;
+    protocol::active_epoch(input.request.epoch.get(), Some(post.epoch.get()))?;
+    if post.visibility == PostVisibility::Hidden {
+        return Err(Rejection::new(409, "Post is hidden"));
+    }
+    let key = post
+        .edit_pubkey
+        .as_ref()
+        .ok_or(Rejection::new(403, "Post cannot be edited"))?;
+    if let Some(persona) = &post.persona {
+        protocol::persona::decide_persona_post(persona.status, persona.presence)?;
+    }
+    if !verify_value(
+        key.as_str(),
+        &input.request.signature_value(input.deployment),
+        input.request.signature,
+    ) {
+        return Err(Rejection::new(403, "Invalid edit signature"));
+    }
+    if post.revision.get() >= MAX_POST_REVISIONS {
+        return Err(Rejection::new(409, "Post edit limit reached"));
+    }
+    if input.request.revision.get() != post.revision.get() + 1 {
+        return Err(Rejection::new(409, "Post revision conflict"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct BoardDeleteInput<'a> {
+    pub deployment: &'a str,
+    pub active_epoch: Option<i64>,
+    pub post: Option<&'a BoardPostState>,
+    pub request: &'a BoardDeleteRequest<'a>,
+}
+
+pub fn decide_board_delete(input: BoardDeleteInput<'_>) -> Result<BoardDeleteDecision, Rejection> {
+    let post = input.post.ok_or(Rejection::new(404, "Post not found"))?;
+    protocol::active_epoch(post.epoch.get(), input.active_epoch)?;
+    protocol::active_epoch(input.request.epoch.get(), Some(post.epoch.get()))?;
+    let key = post
+        .edit_pubkey
+        .as_ref()
+        .ok_or(Rejection::new(403, "Post cannot be deleted"))?;
+    if !verify_value(
+        key.as_str(),
+        &input.request.signature_value(input.deployment),
+        input.request.signature,
+    ) {
+        return Err(Rejection::new(403, "Invalid delete signature"));
+    }
+    // Possession of the per-post key permits deletion even after persona mute/burn.
+    Ok(match post.visibility {
+        PostVisibility::Visible => BoardDeleteDecision::TransitionToHidden,
+        PostVisibility::Hidden => BoardDeleteDecision::AlreadyHidden,
+    })
+}
+
+#[cfg(test)]
+mod board_tests {
+    use super::*;
+    use crate::{
+        crypto::{public_key, sign_value},
+        protocol::persona::{EpochPresence, PersonaStatus},
+    };
+    use ed25519_dalek::SigningKey;
+
+    fn edit_body(key: &SigningKey, revision: i64) -> Value {
+        let mut body = json!({"epoch": 1, "post_id": "ab".repeat(16), "revision": revision,
+            "iv_hex": "cd".repeat(12), "ciphertext_hex": "ef".repeat(4112), "edit_sig": "00".repeat(64)});
+        let value = BoardEditRequest::parse(&body)
+            .unwrap()
+            .signature_value("test");
+        body["edit_sig"] = json!(sign_value(key, &value));
+        body
+    }
+
+    fn delete_body(key: &SigningKey) -> Value {
+        let mut body = json!({"epoch": 1, "post_id": "ab".repeat(16), "edit_sig": "00".repeat(64)});
+        let value = BoardDeleteRequest::parse(&body)
+            .unwrap()
+            .signature_value("test");
+        body["edit_sig"] = json!(sign_value(key, &value));
+        body
+    }
+
+    fn post(key: &SigningKey) -> BoardPostState {
+        BoardPostState {
+            epoch: EpochNumber::new(1).unwrap(),
+            visibility: PostVisibility::Visible,
+            edit_pubkey: Some(public_key(key).parse().unwrap()),
+            revision: BoardRevision::new(0).unwrap(),
+            persona: None,
+        }
+    }
+
+    #[test]
+    fn edits_enforce_ordered_guards_and_revision_cap() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let body = edit_body(&key, 1);
+        let request = BoardEditRequest::parse(&body).unwrap();
+        let check = |post: Option<&BoardPostState>, active_epoch| {
+            decide_board_edit(BoardEditInput {
+                deployment: "test",
+                active_epoch,
+                post,
+                request: &request,
+            })
+        };
+        assert_eq!(
+            check(None, Some(1)),
+            Err(Rejection::new(404, "Post not found"))
+        );
+        let mut state = post(&key);
+        assert_eq!(check(Some(&state), Some(1)), Ok(()));
+        for epoch in [None, Some(2)] {
+            assert_eq!(
+                check(Some(&state), epoch),
+                Err(Rejection::new(409, "Epoch is not active"))
+            );
+        }
+        state.visibility = PostVisibility::Hidden;
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Err(Rejection::new(409, "Post is hidden"))
+        );
+        state.visibility = PostVisibility::Visible;
+        state.edit_pubkey = None;
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Err(Rejection::new(403, "Post cannot be edited"))
+        );
+        state.edit_pubkey = Some(
+            public_key(&SigningKey::from_bytes(&[8; 32]))
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Err(Rejection::new(403, "Invalid edit signature"))
+        );
+        state = post(&key);
+        for (status, presence, message) in [
+            (
+                PersonaStatus::Muted,
+                EpochPresence::ActiveInEpoch,
+                "Persona is muted",
+            ),
+            (
+                PersonaStatus::Burned,
+                EpochPresence::ActiveInEpoch,
+                "Persona is burned",
+            ),
+            (
+                PersonaStatus::Active,
+                EpochPresence::InactiveInEpoch,
+                "Persona is not active in this epoch",
+            ),
+        ] {
+            state.persona = Some(BoardPersonaState {
+                status: Some(status),
+                presence,
+            });
+            assert_eq!(
+                check(Some(&state), Some(1)),
+                Err(Rejection::new(403, message))
+            );
+        }
+        state.persona = None;
+        state.revision = BoardRevision::new(1).unwrap();
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Err(Rejection::new(409, "Post revision conflict"))
+        );
+        for revision in 1..=MAX_POST_REVISIONS {
+            let body = edit_body(&key, revision);
+            let request = BoardEditRequest::parse(&body).unwrap();
+            state.revision = BoardRevision::new(revision - 1).unwrap();
+            assert_eq!(
+                decide_board_edit(BoardEditInput {
+                    deployment: "test",
+                    active_epoch: Some(1),
+                    post: Some(&state),
+                    request: &request,
+                }),
+                Ok(())
+            );
+        }
+        state.revision = BoardRevision::new(MAX_POST_REVISIONS).unwrap();
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Err(Rejection::new(409, "Post edit limit reached"))
+        );
+        assert!(BoardRevision::new(MAX_POST_REVISIONS + 1).is_err());
+        assert!(BoardRevision::new(-1).is_err());
+    }
+
+    #[test]
+    fn deletes_authenticate_even_when_hidden_and_ignore_persona_status() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let body = delete_body(&key);
+        let request = BoardDeleteRequest::parse(&body).unwrap();
+        let check = |post: Option<&BoardPostState>, active_epoch| {
+            decide_board_delete(BoardDeleteInput {
+                deployment: "test",
+                active_epoch,
+                post,
+                request: &request,
+            })
+        };
+        assert_eq!(
+            check(None, Some(1)),
+            Err(Rejection::new(404, "Post not found"))
+        );
+        let mut state = post(&key);
+        for status in [
+            PersonaStatus::Active,
+            PersonaStatus::Muted,
+            PersonaStatus::Burned,
+        ] {
+            state.persona = Some(BoardPersonaState {
+                status: Some(status),
+                presence: EpochPresence::InactiveInEpoch,
+            });
+            assert_eq!(
+                check(Some(&state), Some(1)),
+                Ok(BoardDeleteDecision::TransitionToHidden)
+            );
+        }
+        state.visibility = PostVisibility::Hidden;
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Ok(BoardDeleteDecision::AlreadyHidden)
+        );
+        assert_eq!(
+            check(Some(&state), Some(2)),
+            Err(Rejection::new(409, "Epoch is not active"))
+        );
+        state.edit_pubkey = None;
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Err(Rejection::new(403, "Post cannot be deleted"))
+        );
+        state.edit_pubkey = Some(
+            public_key(&SigningKey::from_bytes(&[8; 32]))
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            check(Some(&state), Some(1)),
+            Err(Rejection::new(403, "Invalid delete signature"))
+        );
+    }
+
+    #[test]
+    fn mutation_boundaries_and_signature_binding_are_strict() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let state = post(&key);
+        for (field, value) in [
+            ("revision", json!(0)),
+            ("revision", json!(21)),
+            ("revision", json!(1.5)),
+            ("revision", json!("1")),
+            ("epoch", json!(0)),
+            ("post_id", json!("ab".repeat(15))),
+            ("edit_sig", json!("ab".repeat(63))),
+            ("iv_hex", json!("ab".repeat(11))),
+            ("ciphertext_hex", json!("ab".repeat(4096))),
+            ("extra", json!(1)),
+        ] {
+            let mut body = edit_body(&key, 1);
+            body[field] = value;
+            assert!(BoardEditRequest::parse(&body).is_err(), "{field}");
+        }
+        for (field, value) in [
+            ("revision", json!(2)),
+            ("post_id", json!("ac".repeat(16))),
+            ("ciphertext_hex", json!("ab".repeat(4112))),
+            ("edit_sig", json!("00".repeat(64))),
+        ] {
+            let mut body = edit_body(&key, 1);
+            body[field] = value;
+            let request = BoardEditRequest::parse(&body).unwrap();
+            assert_eq!(
+                decide_board_edit(BoardEditInput {
+                    deployment: "test",
+                    active_epoch: Some(1),
+                    post: Some(&state),
+                    request: &request,
+                }),
+                Err(Rejection::new(403, "Invalid edit signature"))
+            );
+        }
+        for (field, value) in [
+            ("epoch", json!(0)),
+            ("post_id", json!("ab")),
+            ("edit_sig", json!("zz".repeat(64))),
+            ("extra", json!(1)),
+        ] {
+            let mut body = delete_body(&key);
+            body[field] = value;
+            assert!(BoardDeleteRequest::parse(&body).is_err());
+        }
+    }
+
+    #[test]
+    fn v2_creation_binds_edit_key_and_preserves_v1() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let pk = public_key(&key);
+        let mut body = json!({"epoch": 1, "period": "2026-01-01", "slot": 0, "proof": {},
+            "post_id": "ab".repeat(16), "iv_hex": "cd".repeat(12), "ciphertext_hex": "ef".repeat(4112)});
+        let parse = |body: &Value| {
+            EncryptedWrite::parse(ObjectKind::Board, body, "test", "2026-01-01")
+                .map(|write| (write.edit_pubkey, write.proof.message))
+        };
+        let legacy = parse(&body).unwrap();
+        assert_eq!(legacy.0, None);
+        for invalid in [Value::Null, json!("00".repeat(32)), json!("ab"), json!(1)] {
+            body["edit_pubkey"] = invalid;
+            assert_eq!(parse(&body), Err(Rejection::bad("Invalid edit public key")));
+        }
+        body["edit_pubkey"] = json!(pk);
+        let anon = parse(&body).unwrap();
+        assert_eq!(anon.0, Some(pk.clone()));
+        assert_ne!(anon.1, legacy.1);
+        let ciphertext_digest = digest(&vec![0xef; 4112]);
+        body["persona_pk"] = json!(pk);
+        body["persona_sig"] = json!(sign_value(
+            &key,
+            &json!([
+                "proxeny-board-persona-v2",
+                "test",
+                "1",
+                body["post_id"],
+                pk,
+                ciphertext_digest
+            ])
+        ));
+        assert!(parse(&body).is_ok());
+        body["edit_pubkey"] = json!(public_key(&SigningKey::from_bytes(&[8; 32])));
+        assert_eq!(
+            parse(&body),
+            Err(Rejection::new(403, "Invalid persona signature"))
+        );
+        body.as_object_mut().unwrap().remove("edit_pubkey");
+        assert_eq!(
+            parse(&body),
+            Err(Rejection::new(403, "Invalid persona signature"))
+        );
+        body["persona_sig"] = json!(sign_value(
+            &key,
+            &json!([
+                "proxeny-board-persona-v1",
+                "test",
+                "1",
+                body["post_id"],
+                ciphertext_digest
+            ])
+        ));
+        assert!(parse(&body).is_ok());
+    }
 }

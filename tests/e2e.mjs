@@ -381,7 +381,7 @@ try {
       nullifiers: ['epoch', 'scope_hash', 'nullifier'],
       personas: ['persona_pk_hash', 'handle_hash', 'status', 'iv_hex', 'ciphertext_hex', 'created_at'],
       persona_epochs: ['epoch', 'persona_pk_hash'],
-      board_posts: ['post_id', 'persona_pk_hash', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
+      board_posts: ['post_id', 'persona_pk_hash', 'edit_pubkey', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
       mailbox: ['msg_id', 'epoch', 'tag_hex', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
       intros: ['hid', 'epoch', 'req_sig_pub', 'resp_sig_pub', 'req_ephem_pub', 'req_iv_hex', 'req_ciphertext_hex',
@@ -554,9 +554,9 @@ try {
   const { post_id } = await aliceCommunity.postBoard(postFields);
   const postRequest = requests.get('/v1/board/posts');
   assert(await verifyProof(postRequest.proof));
-  const [alicePost] = await aliceCommunity.board();
+  let [alicePost] = await aliceCommunity.board();
   const [bobPost] = await bobCommunity.board();
-  assert.deepEqual(alicePost, { ...bobPost, own: true });
+  assert.deepEqual(alicePost, { ...bobPost, own: true, editable: true, deletable: true });
   assert.equal(bobPost.own, false);
   assert.equal(alicePost.post_id, post_id);
   for (const [key, value] of Object.entries(postFields)) assert.equal(alicePost[key], value);
@@ -600,6 +600,21 @@ try {
   assert.equal(response.text, responseText);
   assert.deepEqual(await carolCommunity.responses([{ ...alicePost, own: true }]), []);
 
+  const originalPost = alicePost;
+  const editedFields = { ...postFields, title: 'Revised critique circle', body: 'Updated encrypted anonymous post.' };
+  communitySecrets.push(editedFields.title, editedFields.body);
+  await aliceCommunity.editBoard(alicePost, editedFields);
+  [alicePost] = await aliceCommunity.board();
+  assert.equal(alicePost.title, editedFields.title);
+  assert.equal(alicePost.body, editedFields.body);
+  assert.equal(alicePost.revision, 1);
+  assert(Number.isInteger(alicePost.updated_at));
+  for (const field of ['request_kem_pub', 'request_sig_pub', 'req_intro_kem_pub', 'req_intro_sig_pub']) {
+    assert.equal(alicePost[field], originalPost[field]);
+  }
+  assert.deepEqual(await aliceCommunity.responses([alicePost]), [response]);
+  await assert.rejects(aliceCommunity.editBoard(originalPost, postFields), expectHttp(409, /revision conflict/u));
+  await assert.rejects(bobCommunity.deleteBoard(bobPost), expectHttp(403, /Invalid delete signature/u));
   const requester = aliceCommunity.introduction(alicePost, response);
   const responder = bobCommunity.introduction(bobPost);
   assert.equal(requester.hid, responder.hid);
@@ -707,11 +722,23 @@ try {
   const viewed = (await bobPersonas.board()).find(post => post.post_id === attributed.post_id);
   assert.deepEqual(viewed.author, { handle: alicePersona.handle, status: 'active',
     persona_pk_hash: alicePersona.persona_pk_hash, own: false });
+  const attributedOwn = (await alicePersonas.board()).find(post => post.post_id === attributed.post_id);
+  const attributedFields = { ...postFields, title: 'Revised attributed title', body: 'Updated encrypted attributed body.' };
+  communitySecrets.push(attributedFields.title, attributedFields.body);
+  await alicePersonas.editBoard(attributedOwn, attributedFields);
+  const attributedEdited = (await alicePersonas.board()).find(post => post.post_id === attributed.post_id);
+  assert.equal(attributedEdited.persona_pk, attributedOwn.persona_pk);
+  assert.deepEqual(attributedEdited.author, attributedOwn.author);
+  assert.equal(attributedEdited.title, attributedFields.title);
+  assert.equal(attributedEdited.body, attributedFields.body);
+  assert.equal(attributedEdited.revision, 1);
+  assert(Number.isInteger(attributedEdited.updated_at));
   const spentBeforeCollision = coord.query('SELECT count(*) AS n FROM nullifiers').n;
   await assert.rejects(bobPersonas.claimPersona({ handle: alicePersona.handle }), expectHttp(409, /Handle already taken/u));
   assert.equal(coord.query('SELECT count(*) AS n FROM nullifiers').n, spentBeforeCollision);
   await alicePersonas.burnPersona(alicePersona);
   await alicePersonas.burnPersona(alicePersona);
+  await assert.rejects(alicePersonas.editBoard(attributedEdited, postFields), expectHttp(403, /Persona is burned/u));
   await assert.rejects(alicePersonas.activatePersona(alicePersona), expectHttp(403, /Persona is burned/u));
   await assert.rejects(alicePersonas.postBoard({ ...postFields, attribution: { mode: 'persona', persona: alicePersona } }),
     expectHttp(403, /Persona is burned/u));
@@ -733,7 +760,9 @@ try {
   const contentWithPersonas = await steward('content');
   assert.equal(contentWithPersonas.handle_salt, handleSalt);
   assert.deepEqual(contentWithPersonas.personas, await coordinator('epochs/1/personas'));
+  const carolOwn = (await carolPersonas.board()).find(post => post.post_id === carolPost.post_id);
   await steward('mute-persona', { persona_pk_hash: carolPersona.persona_pk_hash });
+  await assert.rejects(carolPersonas.editBoard(carolOwn, postFields), expectHttp(403, /Persona is muted/u));
   const beforeMuteRejection = coord.query('SELECT count(*) AS n FROM nullifiers').n;
   await assert.rejects(carolPersonas.postBoard({ ...postFields, attribution: { mode: 'persona', persona: carolPersona } }),
     expectHttp(403, /Persona is muted/u));
@@ -742,6 +771,15 @@ try {
   const carolRows = await carolPersonas.board();
   assert.equal(carolRows.find(post => post.post_id === anonymousPost.post_id).author, null);
   assert.equal(carolRows.find(post => post.post_id === carolPost.post_id).author.status, 'muted');
+  const mutedPost = carolRows.find(post => post.post_id === carolPost.post_id);
+  assert.equal(mutedPost.editable, false);
+  assert.equal(mutedPost.deletable, true);
+  await carolPersonas.deleteBoard(mutedPost);
+  await carolPersonas.deleteBoard(mutedPost);
+  assert(!(await carolPersonas.board()).some(post => post.post_id === carolPost.post_id));
+  await assert.rejects(carolPersonas.editBoard(carolOwn, postFields), expectHttp(409, /Post is hidden/u));
+  await alicePersonas.deleteBoard(retired);
+  assert(!(await alicePersonas.board()).some(post => post.post_id === retired.post_id));
   await carolPersonas.burnPersona(carolPersona);
   await assert.rejects(steward('mute-persona', { persona_pk_hash: carolPersona.persona_pk_hash }),
     expectHttp(409, /Persona is burned/u));
@@ -822,6 +860,8 @@ try {
   const boardKey2 = (await issueMember(config, epoch2, alice.entropy, alice.pseudonym_id, memberFetch)).board_key;
   assert.notEqual(boardKey2, boardKey1);
   await assert.rejects(issueMember(config, epoch2, bob.entropy, bob.pseudonym_id, memberFetch), expectHttp(403, /^revoked$/u));
+  await assert.rejects(aliceCommunity.editBoard(alicePost, postFields), expectHttp(409, /Epoch is not active/u));
+  await assert.rejects(aliceCommunity.deleteBoard(alicePost), expectHttp(409, /Epoch is not active/u));
   const alice2Community = communityClient(config, epoch2, alice.entropy, boardKey2, communityFetch, personaOptions);
   assert.equal((await alice2Community.myPersona()).handle, rotatedPersona.handle);
   assert.equal((await alice2Community.myPersona()).active_in_epoch, false);

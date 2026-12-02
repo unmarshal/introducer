@@ -111,6 +111,8 @@ pub fn router(app: App) -> Router {
         .route("/v1/epochs/{epoch}/snapshot", epoch_route(Snapshot))
         .route("/v1/redeem", route(Redeem))
         .route("/v1/board/posts", route(EncryptedWrite(ObjectKind::Board)))
+        .route("/v1/board/posts/edit", route(EditBoardPost))
+        .route("/v1/board/posts/delete", route(DeleteBoardPost))
         .route(
             "/v1/epochs/{epoch}/board",
             epoch_route(|epoch| CommunityRead(epoch, ReadKind::Board)),
@@ -165,6 +167,8 @@ enum Route {
     Snapshot(i64),
     Redeem,
     EncryptedWrite(ObjectKind),
+    EditBoardPost,
+    DeleteBoardPost,
     CommunityRead(i64, ReadKind),
     IntroDeposit,
     IntroductionAction(IntroAction),
@@ -190,6 +194,8 @@ impl Route {
             | Self::ActivatePersona
             | Self::BurnPersona
             | Self::Redeem
+            | Self::EditBoardPost
+            | Self::DeleteBoardPost
             | Self::EncryptedWrite(_)
             | Self::IntroDeposit
             | Self::IntroductionAction(_)
@@ -293,6 +299,8 @@ fn handle_route(app: &App, route: Route, access: Access, request: &RequestData) 
         Route::EncryptedWrite(kind) => community
             .encrypted_write(kind, &request.json()?, now, |_| Ok(()))?
             .commit(),
+        Route::EditBoardPost => community.edit_board_post(&request.json()?, now),
+        Route::DeleteBoardPost => community.delete_board_post(&request.json()?),
         Route::CommunityRead(epoch, ReadKind::Mailbox) => community.read_community(
             ReadKind::Mailbox,
             epoch,

@@ -5,10 +5,11 @@ import {
 import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
-  personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
+  personaBurnSigValue, parsePersonaRecord,
 } from './persona.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
-import { ackValue, acceptValue, depositValue, packageHash, paddedSizes } from './community-format.mjs';
+import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
+  boardEditSigValue, boardDeleteSigValue, boardPersonaV2SigValue, boardPersonaV2PayloadDigest, boardAnonV2PayloadDigest } from './community-format.mjs';
 
 export function deriveReadToken(deploymentId, epoch, boardKey) {
   requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
@@ -203,11 +204,13 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     try {
       const rows = await readCoordinator(epochPrefix + 'personas');
       const owned = new Map();
+      const claimed = new Set(rows.map(row => row.persona_pk_hash));
       // Every generation requires a permanent claim row, so the log length bounds discovery.
       for (let generation = 0; generation <= rows.length; generation++) {
         const derived = derivePersonaKey(entropy, D, generation);
         owned.set(derived.persona_pk_hash, generation);
         derived.seed.fill(0);
+        if (!claimed.has(derived.persona_pk_hash)) break;
       }
       const result = [];
       for (const row of rows) {
@@ -366,12 +369,13 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post_id)),
     );
     const ciphertextHash = ciphertextDigest(box, paddedSizes.board);
-    if (!persona) return submitRateLimited('/board/posts', { post_id, ...box }, 'request', ciphertextHash);
+    if (!persona) return submitRateLimited('/board/posts', { post_id, ...box, edit_pubkey: reqKeys.sigPub },
+      'request', boardAnonV2PayloadDigest(post_id, reqKeys.sigPub, ciphertextHash));
     const key = ownPersonaKey(persona);
     try {
-      const persona_sig = signValue(key.seed, boardPersonaSigValue(D, epoch, post_id, ciphertextHash));
-      return await submitRateLimited('/board/posts', { post_id, ...box, persona_pk: key.persona_pk, persona_sig },
-        'request', boardPersonaPayloadDigest(post_id, key.persona_pk_hash, ciphertextHash));
+      const persona_sig = signValue(key.seed, boardPersonaV2SigValue(D, epoch, post_id, reqKeys.sigPub, ciphertextHash));
+      return await submitRateLimited('/board/posts', { post_id, ...box, edit_pubkey: reqKeys.sigPub, persona_pk: key.persona_pk, persona_sig },
+        'request', boardPersonaV2PayloadDigest(post_id, key.persona_pk_hash, reqKeys.sigPub, ciphertextHash));
     } finally {
       key.seed.fill(0);
     }
@@ -413,13 +417,53 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
             author = { handle: persona.handle, status: persona.status,
               persona_pk_hash: persona.persona_pk_hash, own: persona.own };
           }
-          posts.push({ ...post, post_id, created_at, own, author });
+          const revision = row.revision ?? 0;
+          posts.push({ ...post, post_id, created_at, own, author,
+            revision, updated_at: row.updated_at ?? null,
+            editable: own && row.edit_pubkey === reqKeys.sigPub && revision < MAX_POST_REVISIONS && (!author || author.status === 'active'),
+            deletable: own && row.edit_pubkey === reqKeys.sigPub });
         } catch {
           // Ignore undecryptable rows.
         }
       }
       return posts;
     });
+  }
+
+  async function editBoard(post, { category, title, body }) {
+    requireValue(config.categories.includes(category) && isNonEmptyText(title) && isNonEmptyText(body), 'Enter a category, title and post');
+    requireValue(post.own && post.editable, 'Post cannot be edited');
+    const reqKeys = requestKeys(post.post_id);
+    let intro;
+    try {
+      intro = introKeys(post.post_id, 'requester');
+      // Keep the original attribution and deterministic keys: existing responses and intros remain usable.
+      const payload = {
+        ...(post.persona_pk ? { persona_pk: post.persona_pk } : {}),
+        category, title, body,
+        request_kem_pub: reqKeys.kemPub, request_sig_pub: reqKeys.sigPub,
+        req_intro_kem_pub: intro.kemPub, req_intro_sig_pub: intro.sigPub,
+      };
+      const box = await withBoardKey(key =>
+        encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post.post_id)));
+      const revision = (post.revision ?? 0) + 1;
+      const edit_sig = signValue(reqKeys.sig,
+        boardEditSigValue(D, epoch, post.post_id, revision, ciphertextDigest(box, paddedSizes.board)));
+      return await callCoordinator('/board/posts/edit', { epoch, post_id: post.post_id, revision, ...box, edit_sig });
+    } finally {
+      zeroizeKeys(reqKeys);
+      if (intro) zeroizeKeys(intro);
+    }
+  }
+
+  async function deleteBoard(post) {
+    const reqKeys = requestKeys(post.post_id);
+    try {
+      const edit_sig = signValue(reqKeys.sig, boardDeleteSigValue(D, epoch, post.post_id));
+      return await callCoordinator('/board/posts/delete', { epoch, post_id: post.post_id, edit_sig });
+    } finally {
+      zeroizeKeys(reqKeys);
+    }
   }
 
   // --- Responses ---
@@ -594,6 +638,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     activatePersona,
     burnPersona,
     postBoard,
+    editBoard,
+    deleteBoard,
     board,
     respond,
     responses,

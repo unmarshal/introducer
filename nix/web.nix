@@ -196,5 +196,19 @@ in
           tlc -workers 1 -metadir "$TMPDIR/tlc" specs/Personas.tla
           touch "$out"
         '';
+    board-edits-spec =
+      pkgs.runCommand "proxeny-board-edits-spec"
+        {
+          nativeBuildInputs = [ pkgs.tlaplus ];
+          strictDeps = true;
+          __darwinAllowLocalNetworking = true;
+        }
+        ''
+          mkdir specs
+          cp ${../specs/BoardEdits.tla} specs/BoardEdits.tla
+          cp ${../specs/BoardEdits.cfg} specs/BoardEdits.cfg
+          tlc -workers 1 -metadir "$TMPDIR/tlc" specs/BoardEdits.tla
+          touch "$out"
+        '';
   };
 }

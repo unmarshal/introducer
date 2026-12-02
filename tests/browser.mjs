@@ -93,7 +93,7 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
 
     await page.locator('#phrase').fill(alice.phrase);
     await page.locator('#restore button[type=submit]').click();
-    await page.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
+    await page.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     await page.locator('#pin-note').getByText('Verified checkpoints are pinned on this device.', { exact: true }).waitFor();
     const verifiedRequests = manifestRequests;
     await page.evaluate(() => { window.disabledChanges = []; });
@@ -124,8 +124,9 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     assert.match(await page.locator('#intro-detail').textContent(), /Your deposit/u);
     await page.locator('#intro-list button').filter({ hasText: 'First private preview' }).click();
     await page.locator('#intro-detail h3').getByText(owned.title, { exact: true }).waitFor();
-    await page.locator('#tab-board').click();
+    await page.locator('#tab-membership').click();
     await page.getByText('Posting as @cedar-harbor', { exact: true }).waitFor();
+    await page.locator('#tab-board').click();
     assert.equal(await page.locator('#post-attribution').inputValue(), 'persona');
     await page.locator('#post-attribution').selectOption('anonymous');
     assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
@@ -150,7 +151,7 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await page.locator('#generate:enabled').waitFor();
     await page.locator('#phrase').fill(alice.phrase);
     await page.locator('#restore button[type=submit]').click();
-    await page.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
+    await page.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     await page.locator('#tab-introductions').click();
     await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 3);
     await page.locator('#intro-detail h3').waitFor();
@@ -200,8 +201,10 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await personaCard.getByRole('button', { name: 'Mute persona', exact: true }).click();
     await steward.getByText('@cedar-harbor muted.', { exact: true }).waitFor();
     await page.locator('#tab-board').click();
-    await page.getByText('@cedar-harbor (muted)', { exact: true }).first().waitFor();
+    await page.locator('#board-posts').getByText('@cedar-harbor (muted)', { exact: true }).first().waitFor();
     assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
+    await page.locator('#manage-handle').click();
+    assert.equal(await page.locator('#tab-membership').getAttribute('aria-selected'), 'true');
     await page.locator('#persona-bar summary').click();
     await page.locator('#persona-bar input').fill('quiet-foundry');
     await page.getByRole('button', { name: 'Burn and claim new handle', exact: true }).click();
@@ -216,21 +219,41 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await newcomer.goto(pwaUrl);
     await newcomer.locator('#phrase').fill(carol.phrase);
     await newcomer.locator('#restore button[type=submit]').click();
-    await newcomer.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
-    await newcomer.locator('#tab-board').click();
+    await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     await newcomer.getByRole('button', { name: 'Claim handle', exact: true }).waitFor();
+    assert.equal(await newcomer.locator('#tab-membership').getAttribute('aria-selected'), 'true');
     const suggestion = await newcomer.locator('#persona-bar input').inputValue();
     await newcomer.getByRole('button', { name: 'Reroll', exact: true }).click();
     assert.notEqual(await newcomer.locator('#persona-bar input').inputValue(), suggestion);
     await newcomer.locator('#persona-bar input').fill('patient-kestrel');
     await newcomer.getByRole('button', { name: 'Claim handle', exact: true }).click();
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.locator('#tab-board').click();
     await newcomer.locator('#new-post select[name=category]').selectOption(config.categories[0]);
     await newcomer.locator('#new-post input[name=title]').fill('Persona UI post');
     await newcomer.locator('#new-post textarea').fill('Posted through the member controls.');
-    await newcomer.locator('#new-post button').click();
+    await newcomer.locator('#new-post button[type=submit]').click();
     await newcomer.getByText('Post published.', { exact: true }).waitFor({ timeout: 60_000 });
     assert.equal((await peerClient.board()).find(post => post.title === 'Persona UI post').author.handle, 'patient-kestrel');
+
+    const ownCard = newcomer.locator('#board-posts article').filter({ hasText: 'Persona UI post' });
+    await ownCard.getByText('Edit post', { exact: true }).click();
+    const edit = ownCard.locator('details').filter({ has: newcomer.getByText('Edit post', { exact: true }) });
+    assert.equal(await edit.locator('input[name=title]').inputValue(), 'Persona UI post');
+    await edit.locator('input[name=title]').fill('Edited UI post');
+    await edit.locator('textarea[name=body]').fill('Changed through the member edit form.');
+    await edit.getByRole('button', { name: 'Save changes', exact: true }).click();
+    await newcomer.getByText('Post updated.', { exact: true }).waitFor();
+    const editedCard = newcomer.locator('#board-posts article').filter({ hasText: 'Edited UI post' });
+    assert.match(await editedCard.textContent(), /@patient-kestrel · Edited/u);
+    const editedPost = (await peerClient.board()).find(post => post.title === 'Edited UI post');
+    assert.equal(editedPost.body, 'Changed through the member edit form.');
+    assert.equal(editedPost.revision, 1);
+    await editedCard.getByText('Delete post', { exact: true }).click();
+    await editedCard.getByRole('button', { name: 'Confirm delete', exact: true }).click();
+    await newcomer.getByText('Post deleted.', { exact: true }).waitFor();
+    assert.equal(await editedCard.count(), 0);
+    assert(!(await peerClient.board()).some(post => post.post_id === editedPost.post_id));
 
     // Device storage contains only encrypted salt; deleting its cache recovers it through issuance.
     await newcomer.locator('#tab-membership').click();
@@ -245,23 +268,23 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     let issues = 0;
     await newcomer.route('**/api/directory/issue', route => { issues++; return route.continue(); });
     await newcomer.locator('#lock').click();
+    assert.equal(await newcomer.locator('#persona-card').isVisible(), false);
     await newcomer.reload();
     await newcomer.locator('#unlock-passphrase').fill('persona-test-device-passphrase');
     await newcomer.locator('#unlock button').click();
-    await newcomer.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
+    await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     assert.equal(issues, 0);
-    await newcomer.locator('#tab-board').click();
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
     await newcomer.evaluate(() => {
       for (const key of Object.keys(localStorage)) if (key.includes(':handle-salt:')) localStorage.removeItem(key);
     });
     await newcomer.locator('#lock').click();
+    assert.equal(await newcomer.locator('#persona-card').isVisible(), false);
     await newcomer.reload();
     await newcomer.locator('#unlock-passphrase').fill('persona-test-device-passphrase');
     await newcomer.locator('#unlock button').click();
-    await newcomer.waitForFunction(() => document.querySelector('#new-post button').disabled === false);
+    await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     assert.equal(issues, 1);
-    await newcomer.locator('#tab-board').click();
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
     console.log('Chromium: Persona claim/reroll, signed post, anonymous toggle, steward mute, permanent burn/rotation and encrypted salt cache recovery passed');
     assert.deepEqual(errors, []);

@@ -408,7 +408,19 @@ pub fn verify_board_persona(
             verify_signature(
                 body,
                 &key,
-                &board_persona_signature_value(deployment, epoch, post_id, ciphertext_digest),
+                &match body.get("edit_pubkey") {
+                    Some(key) => json!([
+                        "proxeny-board-persona-v2",
+                        deployment,
+                        epoch.get().to_string(),
+                        post_id,
+                        key,
+                        ciphertext_digest
+                    ]),
+                    None => {
+                        board_persona_signature_value(deployment, epoch, post_id, ciphertext_digest)
+                    }
+                },
             )?;
             Ok(Some(PersonaPkHash::from_key(&key)))
         }

@@ -13,8 +13,10 @@ use proxeny_core::{
     protocol::{
         self, Deposit, Envelope, Intro, IntroAction, IntroParty, ReadTokenHeader, Role,
         community::{
-            EncryptedWrite, IntroDeposit, ObjectKind, PollVote, ProofWrite, SignedIntroAction,
-            hex_field,
+            BoardDeleteDecision, BoardDeleteInput, BoardDeleteRequest, BoardEditInput,
+            BoardEditRequest, BoardPersonaState, BoardPostState, BoardRevision, EncryptedWrite,
+            IntroDeposit, ObjectKind, PollVote, PostVisibility, ProofWrite, SignedIntroAction,
+            decide_board_delete, decide_board_edit, hex_field,
         },
     },
 };
@@ -84,6 +86,7 @@ impl Community<'_> {
             options,
             tag,
             persona_pk_hash,
+            edit_pubkey,
             proof,
         } = EncryptedWrite::parse(kind, body, &self.identity.deployment, &period_at(now))?;
         let epoch = proof.epoch.get();
@@ -93,8 +96,8 @@ impl Community<'_> {
             }
             let Envelope { ephem_pub, iv_hex, ciphertext_hex } = envelope;
             let inserted = match kind {
-                ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    params![id, epoch, iv_hex, ciphertext_hex, created, persona_pk_hash])?,
+                ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    params![id, epoch, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey])?,
                 ObjectKind::Response => tx.execute("INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                     params![id, epoch, ephem_pub, iv_hex, ciphertext_hex, created])?,
                 ObjectKind::Mailbox => tx.execute("INSERT INTO mailbox VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -107,6 +110,49 @@ impl Community<'_> {
             }
             Ok(json!({field: id}))
         })
+    }
+
+    pub fn edit_board_post(&mut self, body: &Value, now: i64) -> Result<Value> {
+        let request = BoardEditRequest::parse(body)?;
+        let tx = immediate(self.db)?;
+        // All authorization and the revision update share the write lock with hide/mute/cutover.
+        let post = board_post(&tx, request.post_id.as_str())?;
+        decide_board_edit(BoardEditInput {
+            deployment: &self.identity.deployment,
+            active_epoch: enrollment::active(&tx)?,
+            post: post.as_ref(),
+            request: &request,
+        })?;
+        tx.execute(
+            "UPDATE board_posts SET iv_hex = ?, ciphertext_hex = ?, revision = ?, updated_at = ? WHERE post_id = ?",
+            params![request.envelope.iv_hex, request.envelope.ciphertext_hex, request.revision().get(), now, request.post_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(
+            json!({"post_id": request.post_id.as_str(), "revision": request.revision().get(), "updated_at": now}),
+        )
+    }
+
+    pub fn delete_board_post(&mut self, body: &Value) -> Result<Value> {
+        let request = BoardDeleteRequest::parse(body)?;
+        let tx = immediate(self.db)?;
+        let post = board_post(&tx, request.post_id.as_str())?;
+        match decide_board_delete(BoardDeleteInput {
+            deployment: &self.identity.deployment,
+            active_epoch: enrollment::active(&tx)?,
+            post: post.as_ref(),
+            request: &request,
+        })? {
+            BoardDeleteDecision::TransitionToHidden => {
+                tx.execute(
+                    "UPDATE board_posts SET hidden = 1 WHERE post_id = ?",
+                    [request.post_id.as_str()],
+                )?;
+            }
+            BoardDeleteDecision::AlreadyHidden => {}
+        }
+        tx.commit()?;
+        Ok(json!({"post_id": request.post_id.as_str(), "deleted": true}))
     }
 
     pub fn claim_persona(
@@ -307,7 +353,7 @@ impl Community<'_> {
         enrollment::get_epoch(&tx, epoch)?;
         let rows = match kind {
             ReadKind::Board => read_objects(&tx, "SELECT json_object('post_id', post_id, 'epoch', epoch, 'iv_hex', iv_hex,
-                'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'persona_pk_hash', persona_pk_hash) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
+                'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'persona_pk_hash', persona_pk_hash, 'edit_pubkey', edit_pubkey, 'revision', revision, 'updated_at', updated_at) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
             ReadKind::Responses => read_objects(&tx, "SELECT json_object('response_id', response_id, 'epoch', epoch, 'ephem_pub', ephem_pub,
                 'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at) FROM responses WHERE epoch = ? ORDER BY created_at DESC, response_id", [epoch])?,
             ReadKind::Personas => read_objects(&tx, "SELECT json_object(
@@ -491,4 +537,35 @@ fn persona_active(db: &Connection, epoch: i64, hash: &str) -> Result<EpochPresen
     } else {
         EpochPresence::InactiveInEpoch
     })
+}
+
+fn board_post(db: &Connection, post_id: &str) -> Result<Option<BoardPostState>> {
+    let row = db.query_row(
+        "SELECT epoch, hidden, edit_pubkey, revision, persona_pk_hash FROM board_posts WHERE post_id = ?",
+        [post_id],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?, r.get::<_, Option<String>>(4)?)),
+    ).optional()?;
+    let Some((epoch, hidden, key, revision, hash)) = row else {
+        return Ok(None);
+    };
+    let persona = hash
+        .map(|hash| -> Result<_> {
+            Ok(BoardPersonaState {
+                status: persona_status(db, &hash)?,
+                presence: persona_active(db, epoch, &hash)?,
+            })
+        })
+        .transpose()?;
+    Ok(Some(BoardPostState {
+        epoch: protocol::EpochNumber::new(epoch)?,
+        visibility: if hidden {
+            PostVisibility::Hidden
+        } else {
+            PostVisibility::Visible
+        },
+        edit_pubkey: key.map(|key| key.parse()).transpose()?,
+        revision: BoardRevision::new(revision)?,
+        persona,
+    }))
 }

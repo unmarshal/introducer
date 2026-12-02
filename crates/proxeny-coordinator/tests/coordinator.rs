@@ -1001,20 +1001,370 @@ fn migrates_legacy_board_persona_column_idempotently() -> Result<()> {
     }
     let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
     let count: i64 = db.query_row(
-        "SELECT count(*) FROM pragma_table_info('board_posts') WHERE name = 'persona_pk_hash'",
+        "SELECT count(*) FROM pragma_table_info('board_posts') WHERE name IN ('persona_pk_hash', 'edit_pubkey', 'revision', 'updated_at')",
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(count, 1);
+    assert_eq!(count, 4);
     let row = db.query_row(
         "SELECT ciphertext_hex, persona_pk_hash FROM board_posts WHERE post_id = 'legacy'",
         [],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
     )?;
     assert_eq!(row, ("ciphertext".to_string(), None));
+    let edit_columns = db.query_row(
+        "SELECT edit_pubkey, revision, updated_at FROM board_posts WHERE post_id = 'legacy'",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        },
+    )?;
+    assert_eq!(edit_columns, (None, 0, None));
     assert!(
         db.execute("UPDATE board_posts SET persona_pk_hash = 'unknown'", [])
             .is_err()
     );
     Ok(())
+}
+
+fn signed_board_edit(key: &SigningKey, post_id: &str, revision: i64) -> Value {
+    let ciphertext = vec![0xab; 4112];
+    json!({"epoch": 1, "post_id": post_id, "revision": revision,
+        "iv_hex": "cd".repeat(12), "ciphertext_hex": hex::encode(&ciphertext),
+        "edit_sig": sign_value(key, &json!(["proxeny-board-edit-v1", DEPLOYMENT, "1", post_id,
+            revision.to_string(), digest(&ciphertext)]))})
+}
+
+fn signed_board_delete(key: &SigningKey, post_id: &str) -> Value {
+    json!({"epoch": 1, "post_id": post_id,
+        "edit_sig": sign_value(key, &json!(["proxeny-board-delete-v1", DEPLOYMENT, "1", post_id]))})
+}
+
+fn seed_editable_board(db: &rusqlite::Connection, key: &SigningKey, post_id: &str) -> Result<()> {
+    db.execute_batch(
+        "INSERT OR IGNORE INTO epochs VALUES (1, 'spki', 'key', 1, 2, 'fingerprint');
+        INSERT OR IGNORE INTO epochs VALUES (2, 'spki2', 'key2', 2, 3, 'fingerprint2');",
+    )?;
+    storage::set_setting(db, "active_epoch", "1")?;
+    db.execute(
+        "INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, edit_pubkey)
+        VALUES (?, 1, ?, ?, 1, ?)",
+        rusqlite::params![post_id, "cd".repeat(12), "ef".repeat(4112), public_key(key)],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn board_edit_delete_http_lifecycle_and_atomic_conflicts() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let wrong = SigningKey::from_bytes(&[8; 32]);
+        let service = coordinator(&data.0, &wrong)?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        let id = "ab".repeat(16);
+        seed_editable_board(&db, &key, &id)?;
+        client(
+            &service,
+            "/v1/board/posts/edit",
+            Some(signed_board_edit(&wrong, &id, 1)),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/board/posts/delete",
+            Some(signed_board_delete(&wrong, &id)),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/board/posts/edit",
+            Some(signed_board_edit(&key, &"aa".repeat(16), 1)),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+        // Simultaneous requests for revision 1 must yield one commit and one conflict.
+        let raw = signed_board_edit(&key, &id, 1).to_string();
+        let make = || {
+            request(Method::POST, "/v1/board/posts/edit", CLIENT)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(raw.clone()))
+        };
+        let first_service = service.clone();
+        let first_request = make()?;
+        let first = tokio::spawn(async move { first_service.call(first_request).await });
+        let second = service.call(make()?).await?;
+        let mut statuses = [first.await??.status(), second.status()];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        for revision in 2..=20 {
+            let result = client(
+                &service,
+                "/v1/board/posts/edit",
+                Some(signed_board_edit(&key, &id, revision)),
+                StatusCode::OK,
+            )
+            .await?;
+            assert_eq!(
+                result,
+                json!({"post_id": id, "revision": revision, "updated_at": NOW})
+            );
+        }
+        let cap = client(
+            &service,
+            "/v1/board/posts/edit",
+            Some(signed_board_edit(&key, &id, 20)),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+        assert_eq!(cap["error"], "Post edit limit reached");
+        for _ in 0..2 {
+            let result = client(
+                &service,
+                "/v1/board/posts/delete",
+                Some(signed_board_delete(&key, &id)),
+                StatusCode::OK,
+            )
+            .await?;
+            assert_eq!(result, json!({"post_id": id, "deleted": true}));
+        }
+        let hidden = client(
+            &service,
+            "/v1/board/posts/edit",
+            Some(signed_board_edit(&key, &id, 20)),
+            StatusCode::CONFLICT,
+        )
+        .await?;
+        assert_eq!(hidden["error"], "Post is hidden");
+        // Idempotent deletion still authenticates the caller.
+        client(
+            &service,
+            "/v1/board/posts/delete",
+            Some(signed_board_delete(&wrong, &id)),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        storage::set_setting(&db, "active_epoch", "2")?;
+        for (route, body) in [
+            ("edit", signed_board_edit(&key, &id, 20)),
+            ("delete", signed_board_delete(&key, &id)),
+        ] {
+            let result = client(
+                &service,
+                &format!("/v1/board/posts/{route}"),
+                Some(body),
+                StatusCode::CONFLICT,
+            )
+            .await?;
+            assert_eq!(result["error"], "Epoch is not active");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn persona_edit_permissions_and_self_delete_are_independent() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let service = coordinator(&data.0, &key)?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        for (index, status) in ["active", "muted", "burned"].iter().enumerate() {
+            let id = format!("{index:032x}");
+            seed_editable_board(&db, &key, &id)?;
+            db.execute(
+                "INSERT INTO personas VALUES (?, ?, ?, 'iv', 'cipher', 1)",
+                rusqlite::params![id, id, status],
+            )?;
+            db.execute(
+                "UPDATE board_posts SET persona_pk_hash = ? WHERE post_id = ?",
+                [&id, &id],
+            )?;
+            // Even an active persona must be present in the post's epoch.
+            client(
+                &service,
+                "/v1/board/posts/edit",
+                Some(signed_board_edit(&key, &id, 1)),
+                StatusCode::FORBIDDEN,
+            )
+            .await?;
+            db.execute("INSERT INTO persona_epochs VALUES (1, ?)", [&id])?;
+            let expected = if *status == "active" {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            client(
+                &service,
+                "/v1/board/posts/edit",
+                Some(signed_board_edit(&key, &id, 1)),
+                expected,
+            )
+            .await?;
+            client(
+                &service,
+                "/v1/board/posts/delete",
+                Some(signed_board_delete(&key, &id)),
+                StatusCode::OK,
+            )
+            .await?;
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelPersona {
+    Anonymous,
+    Active,
+    Muted,
+    Burned,
+}
+
+#[test]
+fn randomized_board_edits_match_tla_transitions() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let service = coordinator(&data.0, &key)?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        // Reproducible traces of BoardEdits.tla's six actions, with rejected actions stuttering.
+        let mut rng = 0x1234_5678_u64;
+        for trace in 0..48 {
+            let id = format!("{trace:032x}");
+            seed_editable_board(&db, &key, &id)?;
+            let mut persona = if trace % 2 == 0 {
+                ModelPersona::Anonymous
+            } else {
+                ModelPersona::Active
+            };
+            if persona == ModelPersona::Active {
+                db.execute(
+                    "INSERT INTO personas VALUES (?, ?, 'active', 'iv', 'cipher', 1)",
+                    [&id, &id],
+                )?;
+                db.execute("INSERT INTO persona_epochs VALUES (1, ?)", [&id])?;
+                db.execute(
+                    "UPDATE board_posts SET persona_pk_hash = ? WHERE post_id = ?",
+                    [&id, &id],
+                )?;
+            }
+            let original_hash: Option<String> = db.query_row(
+                "SELECT persona_pk_hash FROM board_posts WHERE post_id = ?",
+                [&id],
+                |r| r.get(0),
+            )?;
+            let mut revision = 0;
+            let mut hidden = false;
+            let mut active_epoch = 1;
+            for _ in 0..40 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let before = db.query_row("SELECT iv_hex, ciphertext_hex, revision, updated_at, hidden FROM board_posts WHERE post_id = ?", [&id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, bool>(4)?)))?;
+                let mut changed = false;
+                match rng % 6 {
+                    0 => {
+                        let allowed = active_epoch == 1
+                            && !hidden
+                            && revision < 20
+                            && matches!(persona, ModelPersona::Anonymous | ModelPersona::Active);
+                        let expected = if active_epoch != 1 || hidden {
+                            StatusCode::CONFLICT
+                        } else if matches!(persona, ModelPersona::Muted | ModelPersona::Burned) {
+                            StatusCode::FORBIDDEN
+                        } else if revision == 20 {
+                            StatusCode::CONFLICT
+                        } else {
+                            StatusCode::OK
+                        };
+                        client(
+                            &service,
+                            "/v1/board/posts/edit",
+                            Some(signed_board_edit(&key, &id, (revision + 1).min(20))),
+                            expected,
+                        )
+                        .await?;
+                        if allowed {
+                            revision += 1;
+                            changed = true;
+                        }
+                    }
+                    1 => {
+                        let expected = if active_epoch == 1 {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::CONFLICT
+                        };
+                        client(
+                            &service,
+                            "/v1/board/posts/delete",
+                            Some(signed_board_delete(&key, &id)),
+                            expected,
+                        )
+                        .await?;
+                        if active_epoch == 1 {
+                            changed = !hidden;
+                            hidden = true;
+                        }
+                    }
+                    2 => {
+                        admin(
+                            &service,
+                            &key,
+                            "/v1/admin/hide",
+                            json!({"epoch": 1, "object_type": "board_post", "object_id": id}),
+                            u128::from(rng),
+                            StatusCode::OK,
+                        )
+                        .await?;
+                        changed = !hidden;
+                        hidden = true;
+                    }
+                    3 if persona == ModelPersona::Active => {
+                        db.execute(
+                            "UPDATE personas SET status = 'muted' WHERE persona_pk_hash = ?",
+                            [&id],
+                        )?;
+                        persona = ModelPersona::Muted;
+                    }
+                    4 if matches!(persona, ModelPersona::Active | ModelPersona::Muted) => {
+                        db.execute(
+                            "UPDATE personas SET status = 'burned' WHERE persona_pk_hash = ?",
+                            [&id],
+                        )?;
+                        persona = ModelPersona::Burned;
+                    }
+                    5 => {
+                        storage::set_setting(&db, "active_epoch", "2")?;
+                        active_epoch = 2;
+                    }
+                    _ => {}
+                }
+                let after = db.query_row("SELECT iv_hex, ciphertext_hex, revision, updated_at, hidden FROM board_posts WHERE post_id = ?", [&id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, bool>(4)?)))?;
+                assert_eq!(after.2, revision);
+                assert_eq!(after.4, hidden);
+                assert!(after.2 == before.2 || after.2 == before.2 + 1);
+                assert!(!before.4 || after.4);
+                if !changed {
+                    assert_eq!(after, before);
+                }
+                let hash: Option<String> = db.query_row(
+                    "SELECT persona_pk_hash FROM board_posts WHERE post_id = ?",
+                    [&id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(hash, original_hash);
+            }
+        }
+        Ok(())
+    })
 }
