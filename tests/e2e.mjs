@@ -526,28 +526,31 @@ try {
 
   const escrow = (await steward('escrow')).find(blob => blob.blob_id === bob.escrow.blob_id);
   const proofs = setup.shares.map(share => makeDecryptionShare(D, escrow, share));
-  const publicShares = setup.shares.map(({ index, publicShare }) => ({ index, publicShare }));
-  await assert.rejects(decryptEscrow(D, escrow, proofs.slice(0, 2), publicShares), /three steward shares/u);
+  const publicQuorum = {
+    threshold: setup.threshold,
+    shares: setup.shares.map(({ index, publicShare }) => ({ index, publicShare })),
+  };
+  await assert.rejects(decryptEscrow(D, escrow, proofs.slice(0, 2), publicQuorum), /3 steward shares/u);
   const expected = { person_ref: bob.person_ref, pseudonym_id: bob.pseudonym_id };
   for (const [i, firstShare] of proofs.entries()) {
     for (const [offset, secondShare] of proofs.slice(i + 1).entries()) {
       for (const thirdShare of proofs.slice(i + offset + 2)) {
-        assert.deepEqual(await decryptEscrow(D, escrow, [firstShare, secondShare, thirdShare], publicShares), expected);
+        assert.deepEqual(await decryptEscrow(D, escrow, [firstShare, secondShare, thirdShare], publicQuorum), expected);
       }
     }
   }
   const quorum = [proofs[0], proofs[2], proofs[4]];
-  const recovered = await decryptEscrow(D, escrow, quorum, publicShares);
+  const recovered = await decryptEscrow(D, escrow, quorum, publicQuorum);
   const forgedShare = { ...quorum[0], z: quorum[0].z === '1' ? '2' : '1' };
-  await assert.rejects(decryptEscrow(D, escrow, [forgedShare, ...quorum.slice(1)], publicShares), /Invalid DLEQ proof/u);
-  await assert.rejects(decryptEscrow(D, escrow, [quorum[0], quorum[0], quorum[1]], publicShares), /Duplicate steward/u);
+  await assert.rejects(decryptEscrow(D, escrow, [forgedShare, ...quorum.slice(1)], publicQuorum), /Invalid DLEQ proof/u);
+  await assert.rejects(decryptEscrow(D, escrow, [quorum[0], quorum[0], quorum[1]], publicQuorum), /Duplicate steward/u);
   const changedCiphertext = { ...escrow, iv_hex: escrow.iv_hex === '00'.repeat(12) ? '11'.repeat(12) : '00'.repeat(12) };
-  await assert.rejects(decryptEscrow(D, changedCiphertext, quorum, publicShares), /Invalid DLEQ proof/u);
+  await assert.rejects(decryptEscrow(D, changedCiphertext, quorum, publicQuorum), /Invalid DLEQ proof/u);
   const quorumShares = [setup.shares[0], setup.shares[2], setup.shares[4]];
   const revokeSigs = quorumShares.map(share => signRevocation(D, recovered.pseudonym_id, share));
   await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id }), expectHttp(400, /fields/u));
   await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: revokeSigs.slice(0, 2) }),
-    expectHttp(403, /three steward revocation signatures/u));
+    expectHttp(403, /3 steward revocation signatures/u));
   await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: [revokeSigs[0], revokeSigs[0], revokeSigs[1]] }),
     expectHttp(403, /Duplicate steward/u));
   await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: [{ ...revokeSigs[0], z: revokeSigs[0].z === '1' ? '2' : '1' }, ...revokeSigs.slice(1)] }),

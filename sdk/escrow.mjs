@@ -6,6 +6,31 @@ import {
 } from './crypto.mjs';
 
 const NEUTRAL = [0n, 1n];
+export const MAX_STEWARDS = 15;
+
+export function parseQuorumPolicy({ threshold = 3, total = 5 } = {}) {
+  requireValue(Number.isInteger(threshold), 'Invalid steward threshold: expected an integer');
+  requireValue(Number.isInteger(total), 'Invalid steward total: expected an integer');
+  requireValue(threshold >= 1, 'Invalid steward threshold: must be at least 1');
+  requireValue(threshold <= total, 'Invalid steward quorum: threshold exceeds total');
+  requireValue(total <= MAX_STEWARDS, 'Invalid steward total: exceeds ' + MAX_STEWARDS);
+  return { threshold, total };
+}
+
+export function parseStewardQuorum(quorum) {
+  // Verification must never infer a missing threshold from the dealer defaults.
+  requireValue(Number.isInteger(quorum?.threshold), 'Invalid steward quorum: explicit threshold required');
+  requireValue(Array.isArray(quorum.shares), 'Invalid steward quorum shares');
+  const { threshold, total } = parseQuorumPolicy({ threshold: quorum.threshold, total: quorum.shares.length });
+  const indices = new Set();
+  for (const share of quorum.shares) {
+    requireValue(Number.isInteger(share?.index), 'Invalid steward index');
+    requireValue(share.index >= 1 && share.index <= total, 'Invalid steward index');
+    requireValue(!indices.has(share.index), 'Duplicate steward in quorum');
+    indices.add(share.index);
+  }
+  return { threshold, total, shares: quorum.shares };
+}
 
 const pointsEqual = (a, b) => a[0] === b[0] && a[1] === b[1];
 const modQ = value => ((value % q) + q) % q;
@@ -36,19 +61,22 @@ function decodeSubgroupPoint(point) {
   return coords;
 }
 
-// --- 3-of-5 Shamir key generation (demo dealer) ---
+// --- t-of-n Shamir key generation (demo dealer) ---
 
-export function createStewards() {
+export function createStewards(policy = {}) {
+  const { threshold, total } = parseQuorumPolicy(policy);
   for (;;) {
     const secret = randomScalar();
-    // Linear coefficient may be zero; quadratic coefficient must be nonzero to preserve degree 2.
-    const linear = randomScalar(0n);
-    const quadratic = randomScalar();
+    const coefficients = [secret];
+    for (let degree = 1; degree < threshold; degree++) {
+      // A nonzero leading coefficient preserves the requested threshold.
+      coefficients.push(randomScalar(degree === threshold - 1 ? 1n : 0n));
+    }
 
-    const shares = Array.from({ length: 5 }, (_, offset) => {
+    const shares = Array.from({ length: total }, (_, offset) => {
       const index = offset + 1;
       const x = BigInt(index);
-      const scalar = modQ(secret + linear * x + quadratic * x * x);
+      const scalar = coefficients.reduceRight((value, coefficient) => modQ(value * x + coefficient), 0n);
       return {
         index,
         scalar: String(scalar),
@@ -58,6 +86,8 @@ export function createStewards() {
 
     if (shares.every(share => share.scalar !== '0')) {
       return {
+        threshold,
+        total,
         PK_stewards: encodePoint(mulPointEscalar(Base8, secret)),
         shares,
       };
@@ -129,7 +159,7 @@ function dleqChallenge(D, blob, c1, index, publicShare, partial, t1, t2) {
 }
 
 export function makeDecryptionShare(D, blob, steward) {
-  requireValue(Number.isInteger(steward.index) && steward.index >= 1 && steward.index <= 5, 'Invalid steward index');
+  requireValue(Number.isInteger(steward.index) && steward.index >= 1 && steward.index <= MAX_STEWARDS, 'Invalid steward index');
   const c1 = validateEscrow(blob);
   const secret = unsigned(steward.scalar, q - 1n, 1n);
   const publicShare = decodeSubgroupPoint(steward.publicShare);
@@ -168,17 +198,21 @@ function verifyDecryptionShare(D, blob, c1, proof, publicShares) {
   }
 }
 
-export async function decryptEscrow(D, blob, proofs, stewards) {
-  requireValue(proofs.length >= 3 && proofs.length <= 5, 'At least three steward shares are required');
+export async function decryptEscrow(D, blob, proofs, quorum) {
+  const { threshold, total, shares } = parseStewardQuorum(quorum);
+  requireValue(Array.isArray(proofs), 'Invalid steward decryption shares');
+  requireValue(proofs.length >= threshold, 'At least ' + threshold + ' steward shares are required');
+  requireValue(proofs.length <= total, 'Too many steward shares');
 
-  const indices = proofs.map(({ index }) => index);
+  const indices = proofs.map(proof => proof?.index);
   requireValue(new Set(indices).size === proofs.length, 'Duplicate steward');
 
   const c1 = validateEscrow(blob);
-  const publicShares = new Map(stewards.map(({ index, publicShare }) => [index, publicShare]));
+  const publicShares = new Map(shares.map(({ index, publicShare }) => [index, publicShare]));
   const partials = proofs.map(proof => verifyDecryptionShare(D, blob, c1, proof, publicShares));
 
   // Lagrange interpolation at x = 0 over the Baby Jubjub prime-order subgroup.
+  // A single share has weight 1; extra valid shares interpolate the same polynomial.
   const shared = partials.reduce((sum, partial, i) => {
     const xi = BigInt(indices[i]);
     let numerator = 1n;
@@ -204,7 +238,7 @@ export async function decryptEscrow(D, blob, proofs, stewards) {
   return result;
 }
 
-// --- 3-of-5 Baby Jubjub Schnorr quorum revocation signatures ---
+// --- t-of-n Baby Jubjub Schnorr quorum revocation signatures ---
 
 function revokeChallenge(D, pseudonymId, index, publicShare, rPoint) {
   const binding = canonical(['proxeny-revoke-v1', D, pseudonymId, String(index)]);
@@ -214,7 +248,7 @@ function revokeChallenge(D, pseudonymId, index, publicShare, rPoint) {
 
 export function signRevocation(D, pseudonymId, steward) {
   requireValue(isHex(pseudonymId, 16), 'Invalid pseudonym_id');
-  requireValue(Number.isInteger(steward.index) && steward.index >= 1 && steward.index <= 5, 'Invalid steward index');
+  requireValue(Number.isInteger(steward.index) && steward.index >= 1 && steward.index <= MAX_STEWARDS, 'Invalid steward index');
 
   const secret = unsigned(steward.scalar, q - 1n, 1n);
   const publicShare = decodeSubgroupPoint(steward.publicShare);
@@ -230,17 +264,17 @@ export function signRevocation(D, pseudonymId, steward) {
   };
 }
 
-export function verifyRevocationQuorum(D, pseudonymId, signatures, stewards) {
+export function verifyRevocationQuorum(D, pseudonymId, signatures, quorum) {
+  const { threshold, total, shares } = parseStewardQuorum(quorum);
   requireValue(isHex(pseudonymId, 16), 'Invalid pseudonym_id');
-  requireValue(
-    Array.isArray(signatures) && signatures.length >= 3 && signatures.length <= 5,
-    'At least three steward revocation signatures are required',
-  );
+  requireValue(Array.isArray(signatures), 'Invalid steward revocation signatures');
+  requireValue(signatures.length >= threshold, 'At least ' + threshold + ' steward revocation signatures are required');
+  requireValue(signatures.length <= total, 'Too many steward revocation signatures');
 
   const indices = signatures.map(sig => sig?.index);
   requireValue(new Set(indices).size === signatures.length, 'Duplicate steward signature');
 
-  const publicShares = new Map(stewards.map(({ index, publicShare }) => [index, publicShare]));
+  const publicShares = new Map(shares.map(({ index, publicShare }) => [index, publicShare]));
   for (const sig of signatures) {
     try {
       const publicShare = decodeSubgroupPoint(publicShares.get(sig.index));

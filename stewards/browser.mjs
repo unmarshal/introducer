@@ -17,11 +17,11 @@ function updateControls() {
   byId('open').disabled = busy || !setup;
   byId('seal').disabled = busy || !active;
   byId('onboard').querySelector('button').disabled = busy || !setup;
-  byId('decrypt').disabled = busy || selected.size !== 3;
+  byId('decrypt').disabled = busy || !setup || selected.size !== setup.threshold;
   byId('clear').disabled = busy || opened.length === 0;
-  byId('quorum-count').textContent = selected.size + ' of 3 selected';
+  byId('quorum-count').textContent = setup ? selected.size + ' of ' + setup.threshold + ' selected' : 'Loading quorum';
   for (const input of byId('shares').querySelectorAll('input')) {
-    input.disabled = busy || (selected.size === 3 && !input.checked);
+    input.disabled = busy || (selected.size === setup?.threshold && !input.checked);
   }
   for (const button of byId('revealed').querySelectorAll('button')) button.disabled = busy;
 }
@@ -40,6 +40,8 @@ async function loadSetup() {
   setup = await get('setup');
   byId('deployment').textContent = setup.deploymentId;
   byId('public-key').textContent = setup.PK_stewards.join(' · ');
+  byId('quorum-hint').textContent = 'Choose any ' + setup.threshold + ' of ' + setup.total
+    + ' demo shares to open an escrow record in this browser.';
   if (byId('shares').children.length > 1) return;
   for (const share of setup.shares) {
     const card = node('div', undefined, 'share');
@@ -100,7 +102,7 @@ function renderRevealed() {
       await loadMembers();
       opened = opened.filter(item => item !== record);
       renderRevealed();
-      message('Standing revoked for ' + record.person_ref + ' with 3-of-5 steward signatures.');
+      message('Standing revoked for ' + record.person_ref + ' with ' + setup.threshold + '-of-' + setup.total + ' steward signatures.');
     }));
     row.append(identity, revoke);
     return row;
@@ -147,11 +149,11 @@ byId('decrypt').addEventListener('click', () => action(async () => {
   const records = [];
   for (const blob of blobs) {
     const proofs = shares.map(share => makeDecryptionShare(setup.deploymentId, blob, share));
-    records.push(await decryptEscrow(setup.deploymentId, blob, proofs, setup.shares));
+    records.push(await decryptEscrow(setup.deploymentId, blob, proofs, { threshold: setup.threshold, shares: setup.shares }));
   }
   opened = records;
   renderRevealed();
-  message(blobs.length ? 'Opened ' + blobs.length + ' escrow record(s) with three verified shares each.' : 'No escrow records.');
+  message(blobs.length ? 'Opened ' + blobs.length + ' escrow record(s) with ' + setup.threshold + ' verified share(s) each.' : 'No escrow records.');
 }));
 byId('clear').addEventListener('click', () => {
   opened = [];

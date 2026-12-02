@@ -5,7 +5,7 @@ import {
   digest, hex, isHex, lookupRequest, randomBytes, RSA_BYTES, unhex, validDeployment, validEpoch,
   signAdminRequest, validPublicKey, verifyValue,
 } from '../sdk/crypto.mjs';
-import { createStewards, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
+import { createStewards, parseQuorumPolicy, parseStewardQuorum, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
 import {
   announce, CLIENT_ORIGIN, COORDINATOR_ORIGIN, cors, demand, DEPLOYMENT, fields, HttpError,
   listen, openDb, readJson, send, sendFile, transaction, validated,
@@ -81,13 +81,39 @@ const STEWARD_ADMIN_ROUTES = new Map([
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
-function loadOrCreateDemoShares(dataDir) {
+function configuredInteger(option, environmentValue, name) {
+  if (option !== undefined) {
+    demand(Number.isInteger(option), 'Invalid ' + name + ': expected an integer');
+    return option;
+  }
+  if (environmentValue === undefined) return undefined;
+  demand(/^[1-9][0-9]*$/u.test(environmentValue), 'Invalid ' + name + ': expected a canonical positive integer');
+  const value = Number(environmentValue);
+  demand(Number.isSafeInteger(value), 'Invalid ' + name + ': expected a safe integer');
+  demand(String(value) === environmentValue, 'Invalid ' + name + ': expected a canonical positive integer');
+  return value;
+}
+
+function parsePersistedSetup(setup, configured) {
+  demand(Number.isInteger(setup?.threshold), 'Invalid steward-shares.json: explicit threshold required');
+  demand(Number.isInteger(setup.total), 'Invalid steward-shares.json: explicit total required');
+  const { threshold, total } = parseQuorumPolicy(setup);
+  const quorum = parseStewardQuorum(setup);
+  demand(quorum.total === total, 'Invalid steward-shares.json: total differs from share count');
+  for (const name of ['threshold', 'total']) {
+    if (configured[name] === undefined) continue;
+    demand(configured[name] === setup[name], 'Configured steward ' + name + ' differs from persisted steward-shares.json');
+  }
+  return { threshold, total, PK_stewards: setup.PK_stewards, shares: quorum.shares };
+}
+
+function loadOrCreateDemoShares(dataDir, configured) {
   const path = join(dataDir, 'steward-shares.json');
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    return parsePersistedSetup(JSON.parse(readFileSync(path, 'utf8')), configured);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    const setup = createStewards();
+    const setup = createStewards(configured);
     writeFileSync(path, JSON.stringify(setup), { mode: 0o600, flag: 'wx' });
     return setup;
   }
@@ -98,16 +124,26 @@ export async function startStewards({
   dataDir = process.env.DATA_DIR ?? fileURLToPath(new URL('../.demo-data/stewards/', import.meta.url)),
   D = process.env.DEPLOYMENT_ID ?? DEPLOYMENT,
   clientOrigin = process.env.COORDINATOR_CLIENT_ORIGIN ?? CLIENT_ORIGIN,
+  stewardOrigin = process.env.STEWARD_ORIGIN,
   coordinatorUrl = process.env.COORDINATOR_URL ?? COORDINATOR_ORIGIN,
   adminSeed = process.env.STEWARD_ADMIN_SEED ?? process.env.STEWARD_ADMIN_SEED_HEX,
+  threshold,
+  total,
   bundleFile = fileURLToPath(new URL('./dist/stewards.js', import.meta.url)),
 } = {}) {
   demand(validDeployment(D), 'Invalid deployment ID');
-  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const configured = {
+    threshold: configuredInteger(threshold, process.env.STEWARD_THRESHOLD, 'STEWARD_THRESHOLD'),
+    total: configuredInteger(total, process.env.STEWARD_COUNT, 'STEWARD_COUNT'),
+  };
+  if (configured.threshold !== undefined && configured.total !== undefined) {
+    parseQuorumPolicy(configured);
+  }
 
   const adminKey = loadAdminKey(dataDir, adminSeed);
+  const setup = loadOrCreateDemoShares(dataDir, configured);
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 
-  const setup = loadOrCreateDemoShares(dataDir);
   const db = openDb(join(dataDir, 'directory.sqlite'), DIRECTORY_SCHEMA);
 
   transaction(db, () => {
@@ -301,7 +337,7 @@ export async function startStewards({
     demand(isHex(pseudonym_id, 16), 'Invalid pseudonym');
 
     try {
-      verifyRevocationQuorum(D, pseudonym_id, signatures, setup.shares);
+      verifyRevocationQuorum(D, pseudonym_id, signatures, { threshold: setup.threshold, shares: setup.shares });
     } catch (error) {
       throw new HttpError(403, error.message);
     }
@@ -350,7 +386,10 @@ export async function startStewards({
       demand(req.method === STEWARD_ADMIN_ROUTES.get(path), 'Method is not allowed', 405);
 
       const { origin, 'sec-fetch-site': fetchSite } = req.headers;
-      const sameOrigin = (origin === undefined || origin === 'http://' + req.headers.host)
+      const allowedStewardOrigin = origin === undefined
+        || origin === 'http://' + req.headers.host
+        || (stewardOrigin !== undefined && origin === stewardOrigin);
+      const sameOrigin = allowedStewardOrigin
         && (fetchSite === undefined || ['same-origin', 'none'].includes(fetchSite));
       demand(sameOrigin, 'Steward origin required', 403);
 

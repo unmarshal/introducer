@@ -29,6 +29,8 @@ export function requireValue(condition, message) {
 
 export function isHex(value, size) {
   return typeof value === 'string'
+    && Number.isInteger(size)
+    && size >= 0
     && value.length === size * 2
     && !/[^0-9a-f]/u.test(value);
 }
@@ -115,7 +117,13 @@ export function signAdminRequest(seed, { deploymentId, method, path, timestamp, 
   const adminPath = path.match(/^\/v1(?:\/c\/((?:[a-zA-Z0-9._~-]|%[0-9a-fA-F]{2})+))?\/admin\/(?:epochs|seal|hide)$/u);
   requireValue(adminPath, 'Invalid administrator path');
   if (adminPath[1] !== undefined) {
-    requireValue(decodeURIComponent(adminPath[1]) === deploymentId, 'Administrator path belongs to a different deployment');
+    let decodedDeployment;
+    try {
+      decodedDeployment = decodeURIComponent(adminPath[1]);
+    } catch {
+      throw new Error('Invalid administrator path');
+    }
+    requireValue(decodedDeployment === deploymentId, 'Administrator path belongs to a different deployment');
   }
   requireValue(validEpoch(timestamp), 'Invalid administrator timestamp');
   requireValue(isHex(nonce, 16), 'Invalid administrator nonce');

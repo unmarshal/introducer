@@ -96,11 +96,20 @@ in
 
   checks = {
     inherit pwa;
-    stewards-test = pkgs.runCommand "proxeny-stewards-test" webInputs ''
-      ${prepareWeb}
-      node tests/stewards.test.mjs
-      touch "$out"
-    '';
+    stewards-test =
+      pkgs.runCommand "proxeny-stewards-test"
+        (
+          webInputs
+          // {
+            # Steward startup tests bind loopback listeners.
+            __darwinAllowLocalNetworking = true;
+          }
+        )
+        ''
+          ${prepareWeb}
+          node tests/stewards.test.mjs
+          touch "$out"
+        '';
     e2e =
       pkgs.runCommand "proxeny-e2e"
         (
