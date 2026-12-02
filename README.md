@@ -76,6 +76,7 @@ For the full compromise blast-radius table and explicit non-guarantees (mid-epoc
 
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — End-to-end system overview, 4-boundary design, key hierarchy, and renewal/removal flows.
 - **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)** — Guarantees, compromise blast-radius matrix, and honest limits.
+- **[docs/ROADMAP.md](docs/ROADMAP.md)** — Phased roadmap from the 3-service PoC to multi-community launch and future ideas.
 - **[UBIQUITOUS_LANGUAGE.md](UBIQUITOUS_LANGUAGE.md)** — Canonical domain glossary.
 - **[specs/EVENT.md](specs/EVENT.md)** — Sole normative specification for the event enrollment milestone.
 - **[specs/HISTORY.md](specs/HISTORY.md)** — Public-history byte formats, Ed25519 checkpoint rules, and pin CAS semantics.
