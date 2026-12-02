@@ -178,12 +178,14 @@ export function communityUi(config, changeBusy) {
       }
       if (post.deletable) {
         const remove = node('details');
-        remove.append(node('summary', 'Delete post'),
+        const removeBody = node('div', undefined, 'stack details-body');
+        removeBody.append(
           node('p', 'Removes this post from the board for all members.', 'hint'),
           button('Confirm delete', () => void run(async () => {
             await active.deleteBoard(post);
             await loadBoard();
           }, 'Deleting post…', 'Post deleted.'), 'danger compact'));
+        remove.append(node('summary', 'Delete post'), removeBody);
         card.append(remove);
       }
       const details = node('details');
@@ -260,15 +262,18 @@ export function communityUi(config, changeBusy) {
     };
     if (current.status === 'unclaimed') {
       const { label, input } = handleInput(current.handle);
-      bar.append(label, button('Reroll', () => {
-        let candidate = rollHandle(current.persona_pk, ++rerollAttempt);
-        while (takenHandles.has(candidate)) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
-        input.value = candidate;
-      }));
-      bar.append(button('Claim handle', () => void run(async () => {
-        await active.claimPersona({ handle: input.value });
-        await loadBoard();
-      }, 'Claiming handle…')));
+      const actions = node('div', undefined, 'actions');
+      actions.append(
+        button('Reroll', () => {
+          let candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+          while (takenHandles.has(candidate)) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+          input.value = candidate;
+        }, 'secondary'),
+        button('Claim handle', () => void run(async () => {
+          await active.claimPersona({ handle: input.value });
+          await loadBoard();
+        }, 'Claiming handle…')));
+      bar.append(label, actions);
       return;
     }
     if (current.status === 'active' && !current.active_in_epoch) {
@@ -281,10 +286,11 @@ export function communityUi(config, changeBusy) {
     }
     const details = node('details');
     details.append(node('summary', 'Burn & rotate handle'));
-    details.append(node('p', 'Burning permanently retires @' + current.handle + ' forever. Its handle cannot be reclaimed. You can claim or activate two handles per epoch. A replacement can fail if that allowance is used.', 'hint'));
+    const body = node('div', undefined, 'stack details-body');
+    body.append(node('p', 'Burning permanently retires @' + current.handle + ' forever. Its handle cannot be reclaimed. You can claim or activate two handles per epoch. A replacement can fail if that allowance is used.', 'hint'));
     const { label, input } = handleInput('');
     input.placeholder = 'Optional new handle';
-    details.append(label, button('Burn and claim new handle', () => void run(async () => {
+    body.append(label, button('Burn and claim new handle', () => void run(async () => {
       const handle = input.value.trim() ? normalizeHandle(input.value) : undefined;
       if (handle && (await active.personas()).some(item => item.handle === handle)) {
         throw new Error('Handle already taken');
@@ -297,6 +303,7 @@ export function communityUi(config, changeBusy) {
         await loadBoard();
       }
     }, 'Burning and rotating persona…'), 'danger compact'));
+    details.append(body);
     bar.append(details);
   }
 

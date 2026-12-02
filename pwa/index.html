@@ -22,55 +22,59 @@
       <span id="badge" class="badge" role="status">Locked</span>
     </div>
     <p id="message" class="notice" role="status" hidden></p>
-    <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
-      <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true">Membership</button>
-      <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1">Board</button>
-      <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1">Introductions</button>
-      <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1">Polls</button>
-    </nav>
-    <button id="lock" type="button" class="secondary compact member-lock" hidden>Lock</button>
+    <div class="member-bar">
+      <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
+        <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true">Membership</button>
+        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1">Board</button>
+        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1">Introductions</button>
+        <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1">Polls</button>
+      </nav>
+      <button id="lock" type="button" class="secondary compact" hidden>Lock</button>
+    </div>
     <p id="community-status" class="notice" role="status" hidden></p>
     <div class="layout" id="membership-panel" role="tabpanel" aria-labelledby="tab-membership">
-      <section class="card" id="access">
+      <div class="feed">
+        <section class="card" id="access">
           <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
-        <h2>Unlock membership</h2>
-        <form id="restore">
-          <label for="phrase">12-word recovery phrase</label>
-          <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
-          <div class="actions"><button type="submit" disabled>Restore phrase</button><button type="button" id="generate" class="secondary" disabled>Generate a phrase</button></div>
-        </form>
-        <div id="backup" hidden>
-          <p>Write down or copy these 12 words, then hide them and re-enter the phrase.</p>
-          <ol id="words" class="words"></ol>
-          <div class="actions">
-            <button id="copy-phrase" type="button" class="secondary">Copy phrase</button>
-            <button id="confirm" type="button">Hide words and confirm</button>
+          <h2>Unlock membership</h2>
+          <form id="restore">
+            <label for="phrase">12-word recovery phrase</label>
+            <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
+            <div class="actions"><button type="submit" disabled>Restore phrase</button><button type="button" id="generate" class="secondary" disabled>Generate a phrase</button></div>
+          </form>
+          <div id="backup" hidden>
+            <p>Write down or copy these 12 words, then hide them and re-enter the phrase.</p>
+            <ol id="words" class="words"></ol>
+            <div class="actions">
+              <button id="copy-phrase" type="button" class="secondary">Copy phrase</button>
+              <button id="confirm" type="button">Hide words and confirm</button>
+            </div>
           </div>
-        </div>
-        <form id="unlock" class="divider" hidden>
-          <label for="unlock-passphrase">Device passphrase</label>
-          <input type="password" id="unlock-passphrase" required autocomplete="current-password">
-          <div class="actions"><button type="submit" class="secondary">Unlock saved membership</button></div>
-        </form>
-      </section>
-      <section class="card" id="persona-card" hidden>
-        <h2>Community handle</h2>
-        <div id="persona-bar" class="stack" aria-live="polite"></div>
-      </section>
-      <section class="card" id="identity" hidden>
-        <h2>Directory identity</h2>
-        <div id="manual-onboarding">
-          <label for="auth-key">Onboarding public key</label>
-          <div class="input-action"><input id="auth-key" class="mono" readonly><button id="copy" type="button" class="secondary">Copy</button></div>
-          <p class="hint">For manual registration, share this public key with a registrar.</p>
-        </div>
-        <div class="field-row"><span>Directory pseudonym</span><code id="pseudonym">Awaiting registration</code></div>
-        <form id="save" class="divider">
-          <label for="save-passphrase">Save on this device <span class="muted">(optional)</span></label>
-          <input id="save-passphrase" type="password" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
-          <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
-        </form>
-      </section>
+          <form id="unlock" class="divider" hidden>
+            <label for="unlock-passphrase">Device passphrase</label>
+            <input type="password" id="unlock-passphrase" required autocomplete="current-password">
+            <div class="actions"><button type="submit" class="secondary">Unlock saved membership</button></div>
+          </form>
+        </section>
+        <section class="card" id="persona-card" hidden>
+          <h2>Community handle</h2>
+          <div id="persona-bar" class="stack" aria-live="polite"></div>
+        </section>
+        <section class="card" id="identity" hidden>
+          <h2>Directory identity</h2>
+          <div id="manual-onboarding">
+            <label for="auth-key">Onboarding public key</label>
+            <div class="input-action"><input id="auth-key" class="mono" readonly><button id="copy" type="button" class="secondary">Copy</button></div>
+            <p class="hint">For manual registration, share this public key with a registrar.</p>
+          </div>
+          <div class="field-row"><span class="muted">Directory pseudonym</span><code id="pseudonym">Awaiting registration</code></div>
+          <form id="save" class="divider">
+            <label for="save-passphrase">Save on this device <span class="muted">(optional)</span></label>
+            <input id="save-passphrase" type="password" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
+            <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
+          </form>
+        </section>
+      </div>
       <section class="card">
         <div class="section-heading"><h2>Epoch history</h2><span id="active-epoch" class="muted"></span></div>
         <p id="history-empty" class="hint">Unlock to verify signed checkpoints and check your inclusion.</p>
@@ -89,9 +93,15 @@
         <section class="card">
           <h2>Post to board</h2>
           <form id="new-post" class="stack">
-            <div class="actions"><label>Attribution <select name="attribution" id="post-attribution">
-              <option value="anonymous">Post anonymously</option>
-            </select></label><button id="manage-handle" type="button" class="secondary compact">Manage handle</button></div>
+            <div>
+              <div class="field-header">
+                <label for="post-attribution">Attribution</label>
+                <button id="manage-handle" type="button" class="secondary compact">Manage handle</button>
+              </div>
+              <select name="attribution" id="post-attribution">
+                <option value="anonymous">Post anonymously</option>
+              </select>
+            </div>
             <label>Category <select name="category" required></select></label>
             <label>Title <input name="title" maxlength="160" required></label>
             <label>Post <textarea name="body" rows="4" required></textarea></label>
