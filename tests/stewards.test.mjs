@@ -3,8 +3,8 @@ import { createHmac } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claimRequest, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signValue, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
-import { api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
+import { claimRequest, directoryIdentity, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signValue, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
+import { adminClient, api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
@@ -658,12 +658,16 @@ console.log('Configurable quorum encryption, DLEQ, revocation, and boundary test
   }
   const coordinator = await listen(0, (_req, res) => send(res, { active_epoch: null }));
   const options = { port: 0, D, coordinatorUrl: coordinator.url };
+  const setupAdminEntropy = randomBytes(16);
+  const setupAdminKey = directoryIdentity(setupAdminEntropy, D);
   async function readSetup(dataDir, policy = {}) {
     const service = await startStewards({ ...options, dataDir, ...policy });
     try {
-      const response = await fetch(service.url + '/api/stewards/setup');
-      assert.equal(response.status, 200);
-      return await response.json();
+      service.db.prepare("INSERT OR IGNORE INTO members VALUES (?, ?, 'active', 1)").run('aa'.repeat(16), setupAdminKey.auth_pubkey);
+      service.db.prepare("INSERT OR IGNORE INTO admins VALUES (?, 'Test', 1)").run(setupAdminKey.auth_pubkey);
+      const client = adminClient({ deploymentId: D, directoryUrl: service.url }, setupAdminEntropy);
+      const [setup, quorum] = await Promise.all([client.adminSetup(), client.adminQuorum()]);
+      return { ...setup, ...quorum };
     } finally {
       await new Promise(resolve => service.server.close(resolve));
       service.db.close();
@@ -1064,8 +1068,12 @@ console.log('Existing directory invite-schema migration passed');
     return send(res, [], 200);
   });
   const options = { port: 0, dataDir, D, clientOrigin, coordinatorUrl: probe.url, autoSealIntervalSeconds: 0 };
+  const adminEntropy = randomBytes(16);
+  const adminKey = directoryIdentity(adminEntropy, D);
   const call = (path, body) => api(service.url, path, body);
-  const role = (operation, hash = actor.persona_pk_hash) => call('/api/stewards/moderators/' + operation, { persona_pk_hash: hash });
+  let modAdmin;
+  const role = (operation, hash = actor.persona_pk_hash) => operation === 'grant'
+    ? modAdmin.adminGrantModerator(hash) : modAdmin.adminRevokeModerator(hash);
   function signed(kind, patch = {}, domain = D) {
     const request = { epoch: 1, persona_pk: actor.persona_pk, timestamp: Math.floor(Date.now() / 1000), nonce: hex(randomBytes(16)),
       ...(kind === 'hide' ? { object_type: 'board_comment', object_id: '78'.repeat(16) } : { persona_pk_hash: peer.persona_pk_hash }), ...patch };
@@ -1076,6 +1084,9 @@ console.log('Existing directory invite-schema migration passed');
   }
   try {
     service = await startStewards(options);
+    service.db.prepare("INSERT INTO members VALUES (?, ?, 'active', 1)").run('10'.repeat(16), adminKey.auth_pubkey);
+    service.db.prepare("INSERT INTO admins VALUES (?, 'ModTest', 1)").run(adminKey.auth_pubkey);
+    modAdmin = adminClient({ deploymentId: D, directoryUrl: service.url }, adminEntropy);
     service.db.prepare('INSERT INTO settings VALUES (?, ?)').run('active_epoch', '1');
     service.db.prepare('INSERT INTO epoch_keys VALUES (?, ?, ?, ?, ?, ?, ?)').run(1, 'spki', 'private', 'key', 1, 2, boardKey);
     for (const name of ['moderators', 'mod_nonces']) {
@@ -1089,7 +1100,7 @@ console.log('Existing directory invite-schema migration passed');
     await role('grant', peer.persona_pk_hash);
     const hashes = [actor.persona_pk_hash, peer.persona_pk_hash].sort();
     assert.deepEqual((await call('/api/directory/moderators')).moderators, hashes);
-    assert.deepEqual((await call('/api/stewards/content')).moderators, hashes);
+    assert.deepEqual((await modAdmin.adminContent()).moderators, hashes);
     await assert.rejects(role('grant', 'ff'.repeat(32)), { status: 403 });
     await assert.rejects(role('grant', 'bad'), { status: 400 });
     await assert.rejects(call('/api/mod/mute-persona', signed('mute', { persona_pk_hash: actor.persona_pk_hash })),
@@ -1142,6 +1153,7 @@ console.log('Existing directory invite-schema migration passed');
     assert.equal(service.db.prepare('SELECT 1 FROM mod_nonces WHERE nonce = ?').get('expired'), undefined);
     await new Promise(resolve => service.server.close(resolve)); service.db.close();
     service = await startStewards(options);
+    modAdmin = adminClient({ deploymentId: D, directoryUrl: service.url }, adminEntropy);
     assert.deepEqual((await call('/api/directory/moderators')).moderators, [actor.persona_pk_hash]);
     await assert.rejects(call('/api/mod/hide', future), { status: 403, message: 'Moderation nonce already used' });
 
@@ -1172,10 +1184,10 @@ console.log('Existing directory invite-schema migration passed');
         assert.equal(denied.headers.get('access-control-allow-origin'), null);
       }
     }
-    for (const operation of ['grant', 'revoke']) {
-      const denied = await fetch(service.url + '/api/stewards/moderators/' + operation, { method: 'POST',
-        headers: { Origin: clientOrigin, 'Content-Type': 'application/json' }, body: JSON.stringify({ persona_pk_hash: actor.persona_pk_hash }) });
-      assert.equal(denied.status, 403);
+    for (const legacy of ['/', '/ui.html', '/stewards.js', '/api/stewards/setup',
+      '/api/stewards/moderators/grant', '/api/stewards/moderators/revoke']) {
+      const removed = await fetch(service.url + legacy, { method: legacy.startsWith('/api/') ? 'POST' : 'GET' });
+      assert.equal(removed.status, 404, legacy);
     }
     // SDK fallback and signed wire requests use the same real HTTP boundary.
     const manifest = { D, active_epoch: 1 };
@@ -1248,7 +1260,7 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   const materials = [randomBytes(16), randomBytes(16), randomBytes(16)];
   const identities = materials.map(entropy => directoryIdentity(entropy, D));
   const ids = ['a1', 'b2', 'c3'].map(byte => byte.repeat(16));
-  const routes = ['setup', 'members', 'quorum', 'onboard', 'escrow', 'revoke', 'seal', 'epochs/open',
+  const routes = ['setup', 'members', 'quorum', 'content', 'onboard', 'escrow', 'revoke', 'seal', 'epochs/open',
     'invites/mint', 'invites/revoke', 'moderators/grant', 'moderators/revoke', 'hide', 'mute-persona',
     'grants/mint', 'admins/revoke'];
   const forwarded = [];
@@ -1322,8 +1334,15 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     const revokeDanaSigs = quorum.shares.slice(0, quorum.threshold).map(share => signRevocation(D, onboardedId, share));
     assert.deepEqual(await admin.adminRevokeStanding({ pseudonym_id: onboardedId, signatures: revokeDanaSigs }),
       { pseudonym_id: onboardedId, standing: 'revoked' });
-    // Use the same quorum wire shape as the existing steward revocation tests.
-    await assert.rejects(api(service.url, '/api/stewards/revoke', { pseudonym_id: ids[0], signatures: validSignatures }), { status: 409 });
+    // bootstrap-admin is idempotent on existing active members and registers new keys directly.
+    const bootKey = publicKey(randomBytes(32));
+    const bootstrapped = cli('bootstrap-admin', bootKey, 'Bootstrapped');
+    assert.equal(bootstrapped.auth_pubkey, bootKey);
+    assert.equal(bootstrapped.role, 'admin');
+    assert.equal(cli('bootstrap-admin', bootKey, 'Bootstrapped').pseudonym_id, bootstrapped.pseudonym_id);
+    cli('revoke-admin', bootstrapped.pseudonym_id);
+    service.db.prepare('DELETE FROM members WHERE pseudonym_id = ?').run(bootstrapped.pseudonym_id);
+    assert.equal((await fetch(service.url + '/api/stewards/revoke', { method: 'POST' })).status, 404);
     const minted = await admin.adminMintInvites({ count: 2, expires_in_hours: 1 });
     assert.equal(minted.invites.length, 2);
     assert.equal((await admin.adminRevokeBatch(minted.batch_id)).revoked, 2);

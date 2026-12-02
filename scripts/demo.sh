@@ -52,24 +52,26 @@ steward_pubkey="$(node stewards/admin-key.mjs "$run_dir/stewards")"
   --client-origin "$COORDINATOR_CLIENT_ORIGIN" --steward-origin "$STEWARD_ORIGIN" \
   --steward-pubkey "$steward_pubkey" --bind "127.0.0.1:$coordinator_port" & pids+=("$!")
 DATA_DIR="$run_dir/stewards" PORT="$steward_port" node stewards/server.mjs & pids+=("$!")
-node scripts/bootstrap.mjs
+DATA_DIR="$run_dir/stewards" DEMO_ADMIN_PHRASE_FILE="$run_dir/admin-phrase.txt" node scripts/bootstrap.mjs
 PORT="$client_port" PWA_DIST="$PWD/pwa/dist" node pwa/serve.mjs & pids+=("$!")
 node scripts/bootstrap.mjs --pwa
 for pid in "${pids[@]}"; do kill -0 "$pid"; done
+admin_phrase="$(cat "$run_dir/admin-phrase.txt")"
 
 cat <<WALKTHROUGH
 
 Proxeny is ready
 
-  Member PWA   $COORDINATOR_CLIENT_ORIGIN/
-  Steward app  $STEWARD_ORIGIN/
-  Coordinator  $COORDINATOR_URL/v1/manifest
+  Member PWA    $COORDINATOR_CLIENT_ORIGIN/
+  Directory API $STEWARD_ORIGIN/api/health
+  Coordinator   $COORDINATOR_URL/v1/manifest
+  Admin phrase  $admin_phrase
 
-  1. Generate and confirm a recovery phrase in the Member PWA. Copy its public key.
-  2. Register the key with a person reference in the Steward app. When the PWA
-     shows "Awaiting seal", trigger a Coordinator seal and watch inclusion verify.
-  3. For an exclusion demo, open escrow with any three steward shares, revoke
-     standing, then open the next epoch. An active member renews on the next poll.
+  1. Open the Member PWA and unlock with the Admin phrase above to access the Admin tab.
+  2. Mint bearer invite links/QR cards or register a member's public key in the Admin tab,
+     then trigger a Coordinator seal and watch inclusion verify.
+  3. For an exclusion demo, open escrow with any three steward shares in the Admin tab,
+     revoke standing, and open the next epoch. An active member renews on the next poll.
 
 Press Ctrl-C to stop all three services.
 WALKTHROUGH

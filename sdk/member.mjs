@@ -163,6 +163,7 @@ export function adminClient(config, entropy, fetcher) {
     adminSetup: () => call('setup'),
     adminMembers: () => call('members'),
     adminQuorum: () => call('quorum'),
+    adminContent: () => call('content'),
     adminSeal: epoch => call('seal', { epoch }),
     adminOpenEpoch: epoch => call('epochs/open', { epoch }),
     adminMintInvites: options => call('invites/mint', options),

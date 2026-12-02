@@ -7,7 +7,7 @@ import { adminClient } from '../sdk/member.mjs';
 
 // Optional: point PROXENY_PLAYWRIGHT_MODULE at an existing Playwright installation.
 // No browser automation dependency is added to the SDK or production bundles.
-export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alice, carol, aliceClient, peerClient, bootstrapAdmin, outputDir }) {
+export async function browserChecks({ pwaUrl, config, branding, alice, carol, handleSalt, aliceClient, peerClient, operatorAdmin, bootstrapAdmin, outputDir }) {
   const { chromium } = await import(process.env.PROXENY_PLAYWRIGHT_MODULE);
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PROXENY_CHROMIUM_BIN });
   const errors = [];
@@ -206,16 +206,8 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     console.log('Chromium: multiple incoming/outgoing introductions, switching, response gating and reload persistence passed');
 
     await aliceClient.createPoll('Choose a workshop format', ['Pair review', 'Group review']);
-    const steward = await context.newPage();
-    steward.on('pageerror', error => errors.push(error.message));
-    await steward.goto(stewardUrl);
-    await steward.locator('#load-content:enabled').waitFor();
-    await steward.locator('#load-content').click();
-    await steward.getByText('Choose a workshop format', { exact: true }).waitFor();
-    const moderationReply = steward.locator('#moderation-content article').filter({ hasText: 'Edited nested reply from the outline' });
-    await moderationReply.getByText('Comment · Anonymous', { exact: true }).waitFor();
-    await moderationReply.getByRole('button', { name: 'Hide', exact: true }).click();
-    await moderationReply.waitFor({ state: 'detached' });
+    const [commentToHide] = await aliceClient.comments(peerPost);
+    await operatorAdmin.adminHide({ epoch: 2, objectType: 'board_comment', objectId: commentToHide.comment_id });
     assert.deepEqual(await aliceClient.comments(peerPost), []);
     await page.locator('#tab-board').click();
     await card.locator('.post-toggle').waitFor();
@@ -238,47 +230,17 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await page.keyboard.press('2');
     assert.equal(await page.locator('#tab-board').getAttribute('aria-selected'), 'true');
     console.log('Chromium: collapsible outline, nested replies, edits, deleted-parent stub, Vim hotkeys, moderation and mobile layout passed');
-    const moderationPost = steward.locator('#moderation-content article').filter({ hasText: 'Second exchange' });
-    await moderationPost.waitFor();
-    await steward.screenshot({ path: join(outputDir, 'moderation.png'), fullPage: true });
-    await moderationPost.getByRole('button', { name: 'Hide', exact: true }).click();
-    await moderationPost.waitFor({ state: 'detached' });
+    await operatorAdmin.adminHide({ epoch: 2, objectType: 'board_post', objectId: second.post_id });
     assert(!(await aliceClient.board()).some(post => post.title === 'Second exchange'));
-    const poll = (await aliceClient.polls()).find(item => item.question === 'Choose a workshop format');
-    await steward.locator('#moderation-section summary').click();
-    await steward.locator('#hide-content select').selectOption('poll');
-    await steward.locator('#hide-content input').fill(poll.poll_id);
-    await steward.locator('#hide-content button').click();
-    await steward.getByText('Choose a workshop format', { exact: true }).waitFor({ state: 'detached' });
-    assert(!(await aliceClient.polls()).some(item => item.poll_id === poll.poll_id));
-    await steward.locator('#invite-count').fill('6');
-    await steward.locator('#mint-invites button').click();
-    await steward.waitForFunction(() => document.querySelectorAll('.qr-card').length === 6);
-    await steward.emulateMedia({ media: 'print' });
-    assert.equal(await steward.locator('#moderation-section').isVisible(), false);
-    assert.equal(await steward.locator('header').isVisible(), false);
-    const print = await steward.locator('#qr-cards').evaluate(grid => ({
-      columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
-      widths: [...grid.querySelectorAll('.invite-qr')].map(qr => getComputedStyle(qr).width),
-      visibleCards: [...grid.children].filter(card => card.getBoundingClientRect().height > 0).length,
-    }));
-    assert.equal(print.columns, 3);
-    assert.equal(print.visibleCards, 6);
-    assert(print.widths.every(width => Math.abs(parseFloat(width) - 42 * 96 / 25.4) < 1));
-    await steward.screenshot({ path: join(outputDir, 'qr-print.png'), fullPage: true });
-    await steward.pdf({ path: join(outputDir, 'qr-print.pdf'), format: 'A4', preferCSSPageSize: true });
-    await steward.emulateMedia({ media: 'screen' });
     // Grant a handle-bound role, then moderate all content types from the member PWA.
     await page.locator('#tab-board').click();
     await page.locator('#refresh-board:enabled').click();
     await page.locator('#refresh-board:enabled').waitFor();
     assert.equal(await page.locator('.mod-control').count(), 0);
-    const grantCard = steward.locator('#moderation-content article').filter({ hasText: owned.title });
-    await grantCard.getByRole('button', { name: 'Make moderator', exact: true }).click();
-    await steward.locator('#moderators-list').getByText('@cedar-harbor · active', { exact: true }).waitFor();
+    const moderator = await aliceClient.myPersona();
+    await operatorAdmin.adminGrantModerator(moderator.persona_pk_hash);
     await page.locator('#tab-membership').click();
     await page.locator('#persona-bar .mod-tag').getByText('Mod', { exact: true }).waitFor();
-    const moderator = await aliceClient.myPersona();
     const target = await peerClient.claimPersona({ handle: 'willow-anchor' });
     const targetPost = await peerClient.postBoard({ category: config.categories[0], title: 'Member moderation exercise', body: 'A post for inline moderation.' });
     const targetRow = (await peerClient.board()).find(row => row.post_id === targetPost.post_id);
@@ -321,8 +283,7 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await targetPollCard.getByRole('button', { name: 'Confirm hide', exact: true }).click();
     await targetPollCard.waitFor({ state: 'detached' });
     assert(!(await aliceClient.polls()).some(row => row.poll_id === targetPoll.poll_id));
-    await steward.locator('#moderators-list').getByRole('button', { name: 'Revoke moderator', exact: true }).click();
-    await steward.locator('#moderators-list').getByText('No moderators.', { exact: true }).waitFor();
+    await operatorAdmin.adminRevokeModerator(moderator.persona_pk_hash);
     await page.locator('#tab-board').click();
     await page.locator('#persona-bar .mod-tag').waitFor({ state: 'detached' });
     await page.waitForFunction(() => document.querySelectorAll('.mod-control').length === 0);
@@ -333,10 +294,8 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await peerClient.burnPersona(target);
     console.log('Chromium: grant @cedar-harbor, Mod tags, inline comment/post/poll hides, persona mute, revoke and 403 enforcement passed');
 
-    // Mute through the console, then retire and rotate the muted persona from the PWA.
-    const personaCard = steward.locator('#moderation-content article').filter({ hasText: owned.title });
-    await personaCard.getByRole('button', { name: 'Mute persona', exact: true }).click();
-    await steward.getByText('@cedar-harbor muted.', { exact: true }).waitFor();
+    // Mute through admin API, then retire and rotate the muted persona from the PWA.
+    await operatorAdmin.adminMutePersona(moderator.persona_pk_hash);
     await page.locator('#tab-board').click();
     await page.locator('#board-posts .post-meta').filter({ hasText: '@cedar-harbor (muted)' }).first().waitFor();
     assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
@@ -410,9 +369,7 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await newcomer.getByText('Encrypted membership saved on this device.', { exact: true }).waitFor();
     const cache = await newcomer.evaluate(() => Object.entries(localStorage).filter(([key]) => key.includes(':handle-salt:')));
     assert.equal(cache.length, 1);
-    const contentResponse = await fetch(stewardUrl + '/api/stewards/content');
-    const salt = (await contentResponse.json()).handle_salt;
-    assert(!cache[0][1].includes(salt));
+    assert(!cache[0][1].includes(handleSalt));
     let issues = 0;
     await newcomer.route('**/api/directory/issue', route => { issues++; return route.continue(); });
     await newcomer.locator('#lock').click();
@@ -460,22 +417,40 @@ export async function browserChecks({ pwaUrl, stewardUrl, config, branding, alic
     await page.locator('#admin-open').click();
     await page.locator('#admin-epoch-confirm').getByText('Open epoch 3?', { exact: true }).waitFor();
     await page.locator('#admin-epoch-confirm').getByRole('button', { name: 'Cancel', exact: true }).click();
-    await page.locator('#admin-mint-invites input[name=count]').fill('1');
+    const poll = (await aliceClient.polls()).find(item => item.question === 'Choose a workshop format');
+    await page.locator('#admin-panel details summary', { hasText: 'Hide by ID' }).click();
+    await page.locator('#admin-hide select[name=object_type]').selectOption('poll');
+    await page.locator('#admin-hide input[name=object_id]').fill(poll.poll_id);
+    await page.locator('#admin-hide button[type=submit]').click();
+    await page.getByText('Item hidden.', { exact: true }).waitFor();
+    assert(!(await aliceClient.polls()).some(item => item.poll_id === poll.poll_id));
+    await page.locator('#admin-mint-invites input[name=count]').fill('6');
     await page.locator('#admin-mint-invites button').click();
-    await page.locator('#admin-qr-cards .qr-card').waitFor();
+    await page.waitForFunction(() => document.querySelectorAll('#admin-qr-cards .qr-card').length === 6);
     assert.equal(await page.locator('#admin-download-invites').isVisible(), true);
     assert.equal(await page.locator('#admin-clear-invites').isVisible(), true);
     assert.equal(await page.locator('#admin-batches button', { hasText: 'Revoke unused' }).count() >= 1, true);
-    const inviteUrl = await page.locator('#admin-qr-cards small').textContent();
-    assert.equal(await page.locator('#admin-qr-cards svg').count(), 1);
+    const inviteUrl = await page.locator('#admin-qr-cards small').first().textContent();
+    assert.equal(await page.locator('#admin-qr-cards svg').count(), 6);
     await page.emulateMedia({ media: 'print' });
     assert.equal(await page.locator('#admin-mint-invites').isVisible(), false);
     assert.equal(await page.locator('#admin-qr-cards').isVisible(), true);
-    assert.equal(await page.locator('#admin-qr-cards button').isVisible(), false);
+    assert.equal(await page.locator('#admin-qr-cards button').first().isVisible(), false);
     assert.equal(await page.locator('#member-tabs').isVisible(), false);
+    const print = await page.locator('#admin-qr-cards').evaluate(grid => ({
+      columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+      widths: [...grid.querySelectorAll('.invite-qr')].map(qr => getComputedStyle(qr).width),
+      visibleCards: [...grid.children].filter(card => card.getBoundingClientRect().height > 0).length,
+    }));
+    assert.equal(print.columns, 3);
+    assert.equal(print.visibleCards, 6);
+    assert(print.widths.every(width => Math.abs(parseFloat(width) - 42 * 96 / 25.4) < 1));
     await page.screenshot({ path: join(outputDir, 'admin-qr-print.png'), fullPage: true });
+    await page.pdf({ path: join(outputDir, 'qr-print.pdf'), format: 'A4', preferCSSPageSize: true });
     await page.emulateMedia({ media: 'screen' });
     await page.screenshot({ path: join(outputDir, 'admin-desktop.png'), fullPage: true });
+    await page.locator('#admin-clear-invites').click();
+    assert.equal(await page.locator('#admin-qr-cards .qr-card').count(), 0);
 
     const bobPhrase = generatePhrase();
     const bobPage = await context.newPage();

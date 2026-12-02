@@ -8,7 +8,7 @@ import {
 import { createStewards, parseQuorumPolicy, parseStewardQuorum, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
 import {
   announce, CLIENT_ORIGIN, COORDINATOR_ORIGIN, cors, demand, DEPLOYMENT, fields, HttpError,
-  listen, openDb, readJson, send, sendFile, transaction, validated,
+  listen, openDb, readJson, send, transaction, validated,
 } from '../sdk/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
@@ -83,13 +83,6 @@ const DIRECTORY_SCHEMA = `
   ) STRICT;
 `;
 
-const STATIC_ASSETS = new Map([
-  ['/', ['ui.html', 'text/html; charset=utf-8']],
-  ['/ui.html', ['ui.html', 'text/html; charset=utf-8']],
-  ['/stewards.js', ['dist/stewards.js', 'text/javascript; charset=utf-8']],
-  ['/style.css', ['../pwa/style.css', 'text/css; charset=utf-8']],
-]);
-
 const PUBLIC_DIRECTORY_ROUTES = new Map([
   ['/api/directory/claim', 'POST'],
   ['/api/directory/claim-admin', 'POST'],
@@ -100,23 +93,6 @@ const PUBLIC_DIRECTORY_ROUTES = new Map([
   ['/api/directory/moderators', 'GET'],
   ['/api/mod/hide', 'POST'],
   ['/api/mod/mute-persona', 'POST'],
-]);
-
-const STEWARD_ADMIN_ROUTES = new Map([
-  ['/api/stewards/invites', ['GET', 'POST']],
-  ['/api/stewards/invites/revoke-batch', 'POST'],
-  ['/api/stewards/setup', 'GET'],
-  ['/api/stewards/members', 'GET'],
-  ['/api/stewards/escrow', 'GET'],
-  ['/api/stewards/content', 'GET'],
-  ['/api/stewards/onboard', 'POST'],
-  ['/api/stewards/revoke', 'POST'],
-  ['/api/stewards/open-epoch', 'POST'],
-  ['/api/stewards/seal', 'POST'],
-  ['/api/stewards/hide', 'POST'],
-  ['/api/stewards/mute-persona', 'POST'],
-  ['/api/stewards/moderators/grant', 'POST'],
-  ['/api/stewards/moderators/revoke', 'POST'],
 ]);
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -164,13 +140,11 @@ export async function startStewards({
   dataDir = process.env.DATA_DIR ?? fileURLToPath(new URL('../.demo-data/stewards/', import.meta.url)),
   D = process.env.DEPLOYMENT_ID ?? DEPLOYMENT,
   clientOrigin = process.env.COORDINATOR_CLIENT_ORIGIN ?? CLIENT_ORIGIN,
-  stewardOrigin = process.env.STEWARD_ORIGIN,
   coordinatorUrl = process.env.COORDINATOR_URL ?? COORDINATOR_ORIGIN,
   adminSeed = process.env.STEWARD_ADMIN_SEED ?? process.env.STEWARD_ADMIN_SEED_HEX,
   threshold,
   total,
   autoSealIntervalSeconds = process.env.AUTO_SEAL_INTERVAL_SECONDS,
-  bundleFile = fileURLToPath(new URL('./dist/stewards.js', import.meta.url)),
 } = {}) {
   demand(validDeployment(D), 'Invalid deployment ID');
   const sealInterval = parseAutoSealInterval(autoSealIntervalSeconds);
@@ -405,7 +379,8 @@ export async function startStewards({
         const epoch = await epochSetup();
         authorize();
         return {
-          deploymentId: D, PK_stewards: setup.PK_stewards, threshold: setup.threshold, total: setup.total,
+          deploymentId: D, admin_pubkey: adminKey.publicKey,
+          PK_stewards: setup.PK_stewards, threshold: setup.threshold, total: setup.total,
           ...epoch, directory_epoch: getActiveEpoch(),
           invites: handleListInvites(), moderators: listModerators(), admins: listAdmins(db),
         };
@@ -417,6 +392,30 @@ export async function startStewards({
       case '/api/admin/quorum': {
         fields(payload, []);
         return { threshold: setup.threshold, total: setup.total, shares: setup.shares };
+      }
+      case '/api/admin/content': {
+        fields(payload, []);
+        const epoch = getActiveEpoch();
+        if (epoch === null) {
+          return {
+            epoch: null, board_key: null, handle_salt: handleSalt,
+            moderators: listModerators(), personas: [], posts: [], comments: [], polls: [],
+          };
+        }
+        const epochKey = getEpochKey(epoch);
+        demand(epochKey, 'Active epoch key is unavailable', 409);
+        const headers = { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, epochKey.board_key) };
+        const [posts, polls, personas, comments] = await Promise.all([
+          callCoordinator('/epochs/' + epoch + '/board', undefined, headers),
+          callCoordinator('/epochs/' + epoch + '/polls', undefined, headers),
+          callCoordinator('/epochs/' + epoch + '/personas', undefined, headers),
+          callCoordinator('/epochs/' + epoch + '/comments', undefined, headers),
+        ]);
+        authorize();
+        return {
+          epoch, board_key: epochKey.board_key, handle_salt: handleSalt,
+          moderators: listModerators(), personas, posts, comments, polls,
+        };
       }
       case '/api/admin/seal': {
         const { epoch } = fields(payload, ['epoch']);
@@ -706,16 +705,10 @@ export async function startStewards({
         return send(res, { service: 'stewards', ok: true });
       }
 
-      if (req.method === 'GET' && STATIC_ASSETS.has(path)) {
-        const [file, contentType] = STATIC_ASSETS.get(path);
-        res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-        const resolved = path === '/stewards.js' ? bundleFile : new URL(file, import.meta.url);
-        return sendFile(res, resolved, contentType);
-      }
-
       if (path.startsWith('/api/admin/')) {
         if (cors(req, res, { origins: [clientOrigin], methods: ['POST'] })) return;
-        const request = consumeCommunityAdmin(path, await readJson(req));
+        const limit = path === '/api/admin/invites/mint' ? 2 * 1024 * 1024 : 24 * 1024;
+        const request = consumeCommunityAdmin(path, await readJson(req, limit));
         return send(res, await handleCommunityAdmin(path, request.payload,
           () => requireCommunityAdmin(request.auth_pubkey)));
       }
@@ -736,61 +729,7 @@ export async function startStewards({
         return send(res, handleIssue(body));
       }
 
-      demand(STEWARD_ADMIN_ROUTES.has(path), 'Route not found', 404);
-      const methods = [STEWARD_ADMIN_ROUTES.get(path)].flat();
-      demand(methods.includes(req.method), 'Method is not allowed', 405);
-
-      const { origin, 'sec-fetch-site': fetchSite } = req.headers;
-      const allowedStewardOrigin = origin === undefined
-        || origin === 'http://' + req.headers.host
-        || (stewardOrigin !== undefined && origin === stewardOrigin);
-      const sameOrigin = allowedStewardOrigin
-        && (fetchSite === undefined || ['same-origin', 'none'].includes(fetchSite));
-      demand(sameOrigin, 'Steward origin required', 403);
-
-      if (path === '/api/stewards/setup') {
-        return send(res, { deploymentId: D, admin_pubkey: adminKey.publicKey, ...setup,
-          ...await epochSetup(), directory_epoch: getActiveEpoch() });
-      }
-      if (path === '/api/stewards/members') return send(res, handleListMembers());
-      if (path === '/api/stewards/escrow') {
-        return send(res, db.prepare('SELECT * FROM escrow_blobs ORDER BY created_at, blob_id').all());
-      }
-      if (path === '/api/stewards/content') {
-        const epoch = getActiveEpoch();
-        if (epoch === null) return send(res, { epoch: null, board_key: null, handle_salt: handleSalt, moderators: listModerators(), personas: [], posts: [], comments: [], polls: [] });
-        const epochKey = getEpochKey(epoch);
-        demand(epochKey, 'Active epoch key is unavailable', 409);
-        const headers = { 'X-Proxeny-Read-Token': deriveReadToken(D, epoch, epochKey.board_key) };
-        const [posts, polls, personas, comments] = await Promise.all([
-          callCoordinator('/epochs/' + epoch + '/board', undefined, headers),
-          callCoordinator('/epochs/' + epoch + '/polls', undefined, headers),
-          callCoordinator('/epochs/' + epoch + '/personas', undefined, headers),
-          callCoordinator('/epochs/' + epoch + '/comments', undefined, headers),
-        ]);
-        return send(res, { epoch, board_key: epochKey.board_key, handle_salt: handleSalt, moderators: listModerators(), personas, posts, comments, polls });
-      }
-
-      if (path === '/api/stewards/invites' && req.method === 'GET') return send(res, handleListInvites());
-      const body = await readJson(req, path === '/api/stewards/invites' ? 2 * 1024 * 1024 : 24 * 1024);
-      if (path === '/api/stewards/invites') return send(res, handleMintInvites(body), 201);
-      if (path === '/api/stewards/invites/revoke-batch') return send(res, handleRevokeBatch(body));
-      if (path === '/api/stewards/open-epoch') return send(res, await handleOpenEpoch(body));
-      if (path === '/api/stewards/seal') {
-        const { epoch } = fields(body, ['epoch']);
-        demand(validEpoch(epoch), 'Invalid epoch');
-        return send(res, await callCoordinator('/admin/seal', { epoch }));
-      }
-      if (path === '/api/stewards/moderators/grant') return send(res, await handleGrantModerator(body));
-      if (path === '/api/stewards/moderators/revoke') return send(res, handleRevokeModerator(body));
-      if (path === '/api/stewards/onboard') return send(res, handleOnboard(body), 201);
-      if (path === '/api/stewards/mute-persona') {
-        return send(res, await callCoordinator('/admin/mute-persona', parseMutePersonaRequest(body)));
-      }
-      if (path === '/api/stewards/hide') {
-        return send(res, await callCoordinator('/admin/hide', parseHideRequest(body)));
-      }
-      return send(res, handleRevoke(body));
+      throw new HttpError(404, 'Route not found');
     });
 
     let sealInFlight = false;
@@ -851,13 +790,37 @@ function runAdminCli(args) {
       dataDir = options[++i];
     } else positional.push(options[i]);
   }
-  demand(['grant-admin', 'revoke-admin', 'list-admins'].includes(command), 'Unknown command');
+  demand(['bootstrap-admin', 'grant-admin', 'revoke-admin', 'list-admins'].includes(command), 'Unknown command');
+  const acceptsLabel = command === 'grant-admin' || command === 'bootstrap-admin';
   const expected = command === 'list-admins' ? 0 : 1;
-  demand(positional.length >= expected && positional.length <= expected + (command === 'grant-admin' ? 1 : 0), 'Invalid command arguments');
-  if (expected) parseRevokeAdminPayload({ pseudonym_id: positional[0] });
+  demand(positional.length >= expected && positional.length <= expected + (acceptsLabel ? 1 : 0), 'Invalid command arguments');
+  if (command === 'bootstrap-admin') {
+    demand(validPublicKey(positional[0]), 'Invalid member public key');
+  } else if (expected) {
+    parseRevokeAdminPayload({ pseudonym_id: positional[0] });
+  }
   const db = openDb(join(dataDir, 'directory.sqlite'), DIRECTORY_SCHEMA);
   try {
     if (command === 'list-admins') return listAdmins(db);
+    if (command === 'bootstrap-admin') {
+      const [auth_pubkey, rawLabel] = positional;
+      const { label } = parseMintAdminGrantPayload({ label: rawLabel });
+      return transaction(db, () => {
+        const now = nowSeconds();
+        let member = db.prepare('SELECT pseudonym_id, standing FROM members WHERE auth_pubkey = ?').get(auth_pubkey);
+        if (member) {
+          demand(member.standing === 'active', 'Active membership required', 403);
+        } else {
+          let pseudonym_id;
+          do { pseudonym_id = hex(randomBytes(16)); }
+          while (db.prepare('SELECT 1 FROM members WHERE pseudonym_id = ?').get(pseudonym_id));
+          db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)').run(pseudonym_id, auth_pubkey, 'active', now);
+          member = { pseudonym_id, standing: 'active' };
+        }
+        db.prepare('INSERT OR REPLACE INTO admins VALUES (?, ?, ?)').run(auth_pubkey, label, now);
+        return { pseudonym_id: member.pseudonym_id, auth_pubkey, role: DirectoryRole.Admin, label };
+      });
+    }
     const [pseudonym_id, rawLabel] = positional;
     if (command === 'revoke-admin') return revokeAdmin(db, pseudonym_id);
     const { label } = parseMintAdminGrantPayload({ label: rawLabel });

@@ -30,10 +30,8 @@ function bundle(args) {
 
 export async function build({
   pwaDir = resolve(root, 'pwa/dist'),
-  stewardDir = resolve(root, 'stewards/dist'),
 } = {}) {
   mkdirSync(pwaDir, { recursive: true });
-  mkdirSync(stewardDir, { recursive: true });
   mkdirSync(resolve(pwaDir, 'artifacts'), { recursive: true });
   const artifactDirectory = process.env.PROXENY_ZK_ARTIFACTS;
   for (const [file, expected] of Object.entries(artifacts)) {
@@ -69,12 +67,8 @@ export async function build({
     mkdirSync(dirname(destination), { recursive: true });
     writeFileSync(destination, readFileSync(source));
   }
-  for (const [entry, directory, name] of [
-    ['pwa/browser.mjs', pwaDir, 'member.js'], ['stewards/browser.mjs', stewardDir, 'stewards.js'],
-  ]) {
-    bundle([entry, '--platform', 'browser', '--format', 'esm', '--minify', '--no-codeSplitting', '--file', resolve(directory, name)]);
-  }
-  return { pwaDir, stewardBundle: resolve(stewardDir, 'stewards.js') };
+  bundle(['pwa/browser.mjs', '--platform', 'browser', '--format', 'esm', '--minify', '--no-codeSplitting', '--file', resolve(pwaDir, 'member.js')]);
+  return { pwaDir };
 }
 export function communityConfig(manifest, coordinatorUrl, directoryUrl) {
   const source = JSON.parse(readFileSync(resolve(root, 'pwa/community.json'), 'utf8'));

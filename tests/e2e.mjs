@@ -18,7 +18,7 @@ import {
 import { listen, send } from '../sdk/http.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
-import { api, adminClient, claimAdminGrant, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import { api, adminCall, adminClient, claimAdminGrant, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import { commentPayloadDigest, paddedSizes } from '../sdk/community-format.mjs';
 import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from '../sdk/zk.mjs';
@@ -97,7 +97,7 @@ try {
   writeFileSync(join(root, 'pwa', 'brand', 'mark.svg'), mark);
   const template = JSON.parse(readFileSync(new URL('../pwa/community.json', import.meta.url), 'utf8'));
   writeFileSync(join(root, 'pwa', 'community.json'), JSON.stringify({ ...template, branding }));
-  const buildPaths = await build({ pwaDir: join(root, 'pwa'), stewardDir: join(root, 'stewards-ui') });
+  const buildPaths = await build({ pwaDir: join(root, 'pwa') });
   assert.equal(readFileSync(join(buildPaths.pwaDir, 'brand', 'mark.svg'), 'utf8'), mark);
   for (const file of ['index.html', 'member.js', 'community.json']) assert(existsSync(join(buildPaths.pwaDir, file)));
 
@@ -111,10 +111,16 @@ try {
   services.push(coord);
   const directory = await startStewards({
     port: stewardPort, dataDir: join(root, 'directory'), D, clientOrigin: pwa.url, coordinatorUrl: coord.url,
-    adminSeed: hex(adminSeed), bundleFile: buildPaths.stewardBundle,
+    adminSeed: hex(adminSeed),
   });
   services.push(directory);
   assert.equal(new Set(services.map(service => service.url)).size, 3);
+
+  const operatorEntropy = randomBytes(16);
+  const operatorIdentity = directoryIdentity(operatorEntropy, D);
+  const bootstrapAdminKey = (dataDir, authPubkey, label = 'Operator') => JSON.parse(execFileSync(process.execPath,
+    ['stewards/server.mjs', 'bootstrap-admin', '--data-dir', dataDir, authPubkey, label], { encoding: 'utf8' }));
+  bootstrapAdminKey(join(root, 'directory'), operatorIdentity.auth_pubkey, 'Operator');
 
   // Verify the actual request target and body, including a percent-escaped tenant.
   const signingProbe = await listen(0, async (req, res) => {
@@ -127,21 +133,41 @@ try {
   });
   services.push(signingProbe);
   for (const [index, prefix] of ['/v1', '/v1/c/introducer-e2e', '/v1/c/introducer%2De2e'].entries()) {
+    const probeDir = join(root, 'signing-probe-' + index);
     const scopedDirectory = await startStewards({
-      port: 0, dataDir: join(root, 'signing-probe-' + index), D,
+      port: 0, dataDir: probeDir, D, clientOrigin: pwa.url,
       coordinatorUrl: signingProbe.url + prefix + '/', adminSeed: hex(adminSeed),
     });
     services.push(scopedDirectory);
-    const result = await api(scopedDirectory.url, '/api/stewards/seal', { epoch: 1 });
+    bootstrapAdminKey(probeDir, operatorIdentity.auth_pubkey, 'Probe');
+    const result = await adminClient({ deploymentId: D, directoryUrl: scopedDirectory.url }, operatorEntropy).adminSeal(1);
     assert.deepEqual(result, { path: prefix + '/admin/seal', body: { epoch: 1 }, valid: true });
   }
   console.log('Versioned and tenant coordinator URLs preserve signed HTTP paths');
 
-  const steward = (path, body) => api(directory.url, '/api/stewards/' + path, body);
   const memberFetch = async (url, options) => {
     const response = await fetch(url, { ...options, headers: { ...options.headers, Origin: pwa.url } });
     assert.equal(response.headers.get('Access-Control-Allow-Origin'), pwa.url, url);
     return response;
+  };
+  const adminConfig = { deploymentId: D, directoryUrl: directory.url };
+  const steward = async (path, body) => {
+    if (path === 'setup') {
+      const [setupInfo, quorumInfo] = await Promise.all([
+        adminCall(adminConfig, operatorEntropy, '/api/admin/setup', {}, memberFetch),
+        adminCall(adminConfig, operatorEntropy, '/api/admin/quorum', {}, memberFetch),
+      ]);
+      return { ...setupInfo, ...quorumInfo };
+    }
+    if (path === 'invites' && body === undefined) {
+      return (await adminCall(adminConfig, operatorEntropy, '/api/admin/setup', {}, memberFetch)).invites;
+    }
+    const routeMap = {
+      'invites': '/api/admin/invites/mint',
+      'invites/revoke-batch': '/api/admin/invites/revoke',
+      'open-epoch': '/api/admin/epochs/open',
+    };
+    return adminCall(adminConfig, operatorEntropy, routeMap[path] ?? '/api/admin/' + path, body ?? {}, memberFetch);
   };
   const memberAPI = (origin, route, body) => api(origin, route, body, memberFetch);
   const dir = (path, body) => memberAPI(directory.url, '/api/directory/' + path, body);
@@ -186,14 +212,17 @@ try {
   assert.match(emptyContent.board_key, /^[0-9a-f]{64}$/u);
   assert.deepEqual(emptyContent.posts, []);
   assert.deepEqual(emptyContent.polls, []);
-  for (const headers of [{ Origin: pwa.url }, { 'Sec-Fetch-Site': 'cross-site' }, { Origin: 'https://other.example' }]) {
-    const response = await fetch(directory.url + '/api/stewards/content', { headers });
+  for (const legacy of ['/', '/ui.html', '/stewards.js', '/api/stewards/setup', '/api/stewards/content', '/api/stewards/invites']) {
+    const response = await fetch(directory.url + legacy);
+    assert.equal(response.status, 404, legacy);
+  }
+  for (const origin of ['https://other.example', coord.url]) {
+    const response = await fetch(directory.url + '/api/admin/content', {
+      method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: '{}',
+    });
     assert.equal(response.status, 403);
     assert(!JSON.stringify(await response.json()).includes(emptyContent.board_key));
   }
-  assert.equal((await fetch(directory.url + '/api/stewards/content', {
-    headers: { Origin: directory.url, 'Sec-Fetch-Site': 'same-origin' },
-  })).status, 200);
   assert.throws(() => trustManifest({ ...config, manifestFingerprint: '00'.repeat(32) }, manifest), /fingerprint/iu);
   const wrongSpki = structuredClone(manifest);
   wrongSpki.epochs[0].spki = wrongSpki.epochs[0].spki.replace(/^../u, '00');
@@ -206,8 +235,6 @@ try {
     [pwa.url + '/manifest.webmanifest', 'application/manifest+json', 'standalone'],
     [pwa.url + '/sw.js', 'text/javascript', 'proxeny-shell'],
     [pwa.url + '/brand/mark.svg', 'image/svg+xml', 'viewBox'],
-    [directory.url, 'text/html', 'Steward console'],
-    [directory.url + '/stewards.js', 'text/javascript'],
   ]) {
     const response = await fetch(url);
     assert.equal(response.status, 200);
@@ -232,7 +259,8 @@ try {
     [directory.url + '/api/directory/claim', 'POST', coord.url, 403],
     [directory.url + '/api/directory/issue', 'POST', pwa.url, 204],
     [directory.url + '/api/directory/issue', 'POST', coord.url, 403],
-    [directory.url + '/api/stewards/setup', 'GET', pwa.url, 405],
+    [directory.url + '/api/admin/setup', 'POST', pwa.url, 204],
+    [directory.url + '/api/admin/setup', 'POST', coord.url, 403],
     [coord.url + '/v1/redeem', 'POST', pwa.url, 204],
     [coord.url + '/v1/redeem', 'POST', directory.url, 403],
     [coord.url + '/v1/admin/seal', 'POST', directory.url, 204],
@@ -248,8 +276,6 @@ try {
     assert.equal(response.status, status, url);
     assert.equal(response.headers.get('Access-Control-Allow-Origin'), status === 204 ? origin : null);
   }
-  await assert.rejects(api(directory.url, '/api/stewards/setup', undefined,
-    (url, options) => fetch(url, { ...options, headers: { Origin: pwa.url } })), expectHttp(403, /Steward origin/u));
   await assert.rejects(api(coord.url, '/v1/admin/seal', { epoch: 1 }), expectHttp(403, /Administrator/u));
   await assert.rejects(coordinatorAdmin('seal', { epoch: 1 }, pwa.url), expectHttp(403, /Origin/u));
 
@@ -308,8 +334,6 @@ try {
     expectHttp(401, /signature/u));
   await assert.rejects(dir('claim', { invite_code: batch.invites[0].code, auth_pubkey: {}, auth_sig: null }),
     expectHttp(401, /signature/u));
-  await assert.rejects(api(directory.url, '/api/stewards/invites', { count: 1 },
-    (url, options) => fetch(url, { ...options, headers: { ...options.headers, Origin: pwa.url } })), expectHttp(403, /Steward origin/u));
   for (const body of [{ count: 0 }, { count: 201 }, { count: 1, named: [] }]) {
     await assert.rejects(steward('invites', body), expectHttp(400, /count|both/u));
   }
@@ -340,6 +364,7 @@ try {
   const bootstrapAdmin = person => JSON.parse(execFileSync(process.execPath,
     ['stewards/server.mjs', 'grant-admin', '--data-dir', join(root, 'directory'), person.pseudonym_id, 'Primary'], { encoding: 'utf8' }));
   bootstrapAdmin(alice);
+  directory.db.prepare('DELETE FROM admins WHERE auth_pubkey = ?').run(operatorIdentity.auth_pubkey);
   const aliceAdmin = adminClient(config, alice.entropy, memberFetch);
   const bobAdmin = adminClient(config, bob.entropy, memberFetch);
   assert.equal((await lookupMember(config, alice.entropy, memberFetch)).role, 'admin');
@@ -350,10 +375,11 @@ try {
   assert.equal((await bobAdmin.adminSetup()).admins.length, 2);
   await assert.rejects(claimAdminGrant(config, bob.entropy, promotion.code, memberFetch), expectHttp(409, /already used/u));
   await aliceAdmin.adminRevokeAdmin(bob.pseudonym_id);
-  // Existing moderator-only browser checks run before the admin UI bootstrap below.
+  // Restore operator admin for the rest of the E2E harness; Alice starts non-admin in browser checks.
+  bootstrapAdminKey(join(root, 'directory'), operatorIdentity.auth_pubkey, 'Operator');
   directory.db.prepare('DELETE FROM admins WHERE auth_pubkey = ?').run(alice.auth_pubkey);
   assert.equal((await steward('escrow')).length, 2);
-  assert.equal(directory.db.prepare('SELECT COUNT(*) AS n FROM members').get().n, 2);
+  assert.equal(directory.db.prepare('SELECT COUNT(*) AS n FROM members').get().n, 3);
   const unusedCode = batch.invites[1].code;
   directory.db.prepare('UPDATE invites SET expires_at = 0 WHERE code_hash = ?').run(inviteCodeHash(D, unusedCode));
   await assert.rejects(claimInvite(config, randomBytes(16), unusedCode, memberFetch), expectHttp(403, /^Invite invalid or expired$/u));
@@ -471,12 +497,12 @@ try {
   await assert.rejects(redeem({ ...alice1, commitment: '01' }), expectHttp(400, /^Invalid commitment$/u));
   assert.equal((await snapshot(1)).members.length, 0);
   assert.deepEqual((await steward('setup')).epoch_counts, {
-    epoch: 1, issued_count: 2, sealed_count: 0, awaiting_seal: 2, unissued_active: 0,
+    epoch: 1, issued_count: 2, sealed_count: 0, awaiting_seal: 2, unissued_active: 1,
   });
 
   assert.equal((await seal(1)).added, 2);
   assert.deepEqual((await steward('setup')).epoch_counts, {
-    epoch: 1, issued_count: 2, sealed_count: 2, awaiting_seal: 0, unissued_active: 0,
+    epoch: 1, issued_count: 2, sealed_count: 2, awaiting_seal: 0, unissued_active: 1,
   });
   const first = await snapshot(1);
   assert.deepEqual(new Set(first.members), new Set([alice1.commitment, bob1.commitment]));
@@ -1103,9 +1129,17 @@ try {
   console.log('Coordinator restart, phrase-only restore, signed moderation and final schema, row and WAL privacy checks passed');
   if (process.env.PROXENY_PLAYWRIGHT_MODULE) {
     const { browserChecks } = await import('./browser.mjs');
-    await browserChecks({ pwaUrl: pwa.url, stewardUrl: directory.url, config, branding, alice, carol,
-      aliceClient: restoredCommunity, peerClient: invitedCommunity, bootstrapAdmin, bob,
-      outputDir: process.env.PROXENY_BROWSER_OUTPUT ?? join(root, 'browser-output') });
+    const operatorAdmin = adminClient(config, operatorEntropy, memberFetch);
+    await browserChecks({
+      pwaUrl: pwa.url, config, branding, alice, carol, handleSalt,
+      aliceClient: restoredCommunity, peerClient: invitedCommunity,
+      operatorAdmin,
+      bootstrapAdmin: person => {
+        bootstrapAdmin(person);
+        directory.db.prepare('DELETE FROM admins WHERE auth_pubkey = ?').run(operatorIdentity.auth_pubkey);
+      },
+      outputDir: process.env.PROXENY_BROWSER_OUTPUT ?? join(root, 'browser-output'),
+    });
   }
   console.log('All end-to-end assertions passed');
 } finally {

@@ -14,7 +14,7 @@ Protocol documentation: [proxeny.net](https://proxeny.net). See the [architectur
 | [crates/proxeny-coordinator/](crates/proxeny-coordinator/) | Single-tenant Axum/SQLite reference Coordinator |
 | [sdk/](sdk/) | Shared JS protocol client, cryptography, history verification and proofs |
 | [pwa/](pwa/) | Static Member PWA configured by `community.json` |
-| [stewards/](stewards/) | Standing Directory and 3-of-5 Steward Console |
+| [stewards/](stewards/) | Headless Standing Directory and signed Community Admin API |
 | [scripts/](scripts/) | Build, bootstrap and three-service demo |
 | [tests/](tests/) | Directory unit tests and E2E tests against the real Rust binary |
 | [specs/](specs/) | Protocol specifications, 71-check event suite and ThreeService model |
@@ -33,16 +33,16 @@ npm ci --ignore-scripts
 just demo
 ```
 
-The demo builds `target/debug/proxeny-coordinator` and starts the Member PWA at `http://127.0.0.1:5173`, Coordinator at `http://127.0.0.1:8787`, and Steward Console at `http://127.0.0.1:8790`. Ports can be overridden with `DEMO_CLIENT_PORT`, `DEMO_COORDINATOR_PORT`, and `DEMO_STEWARD_PORT`.
+The demo builds `target/debug/proxeny-coordinator` and starts the Member PWA at `http://127.0.0.1:5173`, Coordinator at `http://127.0.0.1:8787`, and Directory API at `http://127.0.0.1:8790`, printing a bootstrapped Admin recovery phrase. Ports can be overridden with `DEMO_CLIENT_PORT`, `DEMO_COORDINATOR_PORT`, and `DEMO_STEWARD_PORT`.
 
-1. Generate and confirm a recovery phrase in the Member PWA; copy its directory public key.
-2. Register the key and a person reference in the Steward Console.
+1. Unlock the Member PWA with the printed Admin phrase to access the **Admin** tab (or run `proxeny-stewards bootstrap-admin <auth_pubkey> [label]` / `grant-admin <pseudonym_id> [label]`).
+2. Mint bearer invite links/QR cards or register a member's public key in the **Admin** tab.
 3. Seal the Coordinator's pending admissions and verify inclusion in the PWA.
-4. To exercise exclusion, recover the member's escrow with three steward shares, revoke standing, and open the next epoch.
+4. To exercise exclusion, recover the member's escrow with three steward shares in the **Admin** tab, revoke standing, and open the next epoch.
 
-For QR onboarding, mint a bearer batch in **Bearer invites & QR cards**, then print the cut-out sheet or download its URLs. The default is 20 cards expiring in 168 hours. Opening a card's URL removes its secret fragment from browser history immediately; after phrase confirmation, the PWA claims the invitation and proceeds through blind issuance and redemption to **Awaiting seal**. Codes remain only in the current console session and are returned once; **Clear minted codes** removes them from the console, while **Revoke unused** invalidates unclaimed cards in a batch.
+For QR onboarding, mint a bearer batch in **Bearer invites & QR cards**, then print the cut-out sheet or download its URLs. The default is 20 cards expiring in 168 hours. Opening a card's URL removes its secret fragment from browser history immediately; after phrase confirmation, the PWA claims the invitation and proceeds through blind issuance and redemption to **Awaiting seal**. Codes remain only in the current browser session and are returned once; **Clear minted codes** removes them from the page, while **Revoke unused** invalidates unclaimed cards in a batch.
 
-`POST /api/stewards/invites` also accepts `{ named: [{ pseudonym_id, escrow }], expires_in_hours }` instead of `count` to reserve pseudonyms with encrypted escrow. Bearer invitations create pseudonyms at claim time and have no person-reference escrow. The Directory stores only deployment-bound invite hashes; retries by the claiming key remain valid after expiry and return current standing.
+`POST /api/admin/invites/mint` also accepts `{ named: [{ pseudonym_id, escrow }], expires_in_hours }` instead of `count` to reserve pseudonyms with encrypted escrow. Bearer invitations create pseudonyms at claim time and have no person-reference escrow. The Directory stores only deployment-bound invite hashes; retries by the claiming key remain valid after expiry and return current standing.
 
 Auto-seal is opt-in: set `AUTO_SEAL_INTERVAL_SECONDS=30` on the Steward service (or pass `autoSealIntervalSeconds: 30` to `startStewards`). Unset or `0` disables it. Enabled intervals must be canonical integers from 5 through 2147483 seconds. The timer seals the active epoch, skips overlapping timer requests, logs failures, and stops when the server closes. Invite URLs use `COORDINATOR_CLIENT_ORIGIN`; redemption uses the PWA's configured `coordinatorUrl`, including tenant paths.
 
@@ -50,7 +50,7 @@ Auto-seal is opt-in: set `AUTO_SEAL_INTERVAL_SECONDS=30` on the Steward service 
 
 The demo stores all five disposable steward shares together. Independent steward custody is required outside this local demonstration. The current PWA supports local password wrapping; recovery requires the phrase and an authenticated deployment configuration.
 
-`just web-build` bundles the two browser applications using the pure-JS root lockfile and Nix-provided `rolldown`. Inside `nix develop`, `PROXENY_ZK_ARTIFACTS` supplies immutable, hash-pinned Semaphore artifacts from the Nix store without runtime downloads. Outside the shell, missing artifacts are downloaded into `pwa/artifacts/`; all artifacts are SHA-256 verified before bundling. `ROLLDOWN_BIN` can override the bundler, and `PROXENY_COORDINATOR_BIN` can select a prebuilt Coordinator for the demo and E2E tests. Generated bundles and artifacts are ignored by Git.
+`just web-build` bundles the Member PWA using the pure-JS root lockfile and Nix-provided `rolldown`. Inside `nix develop`, `PROXENY_ZK_ARTIFACTS` supplies immutable, hash-pinned Semaphore artifacts from the Nix store without runtime downloads. Outside the shell, missing artifacts are downloaded into `pwa/artifacts/`; all artifacts are SHA-256 verified before bundling. `ROLLDOWN_BIN` can override the bundler, and `PROXENY_COORDINATOR_BIN` can select a prebuilt Coordinator for the demo and E2E tests. Generated bundles and artifacts are ignored by Git.
 
 `nix build .#pwa` produces the self-contained static Member PWA in `result/`, including its ZK artifacts.
 

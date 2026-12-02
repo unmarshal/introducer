@@ -96,7 +96,7 @@ let
     ${prepareWeb}
     node --input-type=module -e '
       import { build } from "./scripts/build.mjs";
-      await build({ pwaDir: process.env.out, stewardDir: process.env.TMPDIR + "/stewards-ui" });
+      await build({ pwaDir: process.env.out });
     '
   '';
 
@@ -111,15 +111,11 @@ let
       ''
         ${prepareWeb}
         app="$out/share/proxeny-stewards"
-        mkdir -p "$app/pwa" "$app/stewards/dist" "$out/bin"
+        mkdir -p "$app/stewards" "$out/bin"
         cp package.json "$app/package.json"
         cp -r sdk "$app/sdk"
         cp -r stewards/* "$app/stewards/"
-        cp pwa/style.css "$app/pwa/style.css"
         ln -s ${nodeModules}/node_modules "$app/node_modules"
-        "$ROLLDOWN_BIN" stewards/browser.mjs \
-          --platform browser --format esm --minify --no-codeSplitting \
-          --file "$app/stewards/dist/stewards.js"
         cat > "$out/bin/proxeny-stewards" <<EOF
         #!${pkgs.runtimeShell}
         exec ${pkgs.nodejs_24}/bin/node "$app/stewards/server.mjs" "\$@"

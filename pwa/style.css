@@ -167,15 +167,7 @@ td code { font-size: .75rem; }
 .moderation-item > div { min-width: 0; }
 .moderation-item p { overflow-wrap: anywhere; }
 @media print {
-  #moderation-section { display: none !important; }
   @page { margin: 12mm; }
-  body.steward-console { background: white; min-width: 0; }
-  .steward-console > :not(main),
-  .steward-console main > :not(.layout),
-  .steward-console .layout > :not(#invite-section),
-  #invite-section > :not(#minted-batch),
-  #minted-batch > :not(#qr-cards) { display: none !important; }
-  .steward-console :is(main, .layout, #invite-section, #minted-batch) { display: block; margin: 0; padding: 0; border: 0; max-width: none; }
   .qr-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0; }
   .qr-card { padding: 4mm; break-inside: avoid-page; }
   .invite-qr { width: 42mm; }
