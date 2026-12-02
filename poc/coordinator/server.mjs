@@ -5,10 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
   digest, hashValue, hex, isHex, publicKey, randomBytes, RSA_BYTES, signValue, unhex, validDeployment, validEpoch,
 } from '../lib/crypto.mjs';
-import {
-  applyEntry, checkpointPayload, commitmentValue, deploymentManifest, epochManifest, makeEntry, MAX_LEAVES,
-  newEpochState, replayHistory, signRoster,
-} from '../lib/history.mjs';
+import { checkpointPayload, commitmentValue, deploymentManifest, replayHistory, signRoster } from '../lib/history.mjs';
 import {
   announce, CLIENT_ORIGIN, cors, demand, DEMO_TOKEN, DEPLOYMENT, fields, listen, openDb, readJson, send,
   STEWARD_ORIGIN, transaction, validated,
@@ -16,6 +13,7 @@ import {
 import { parseEpochKey, verifyRenewal } from '../lib/rsa-server.mjs';
 import { terminateZk } from '../lib/zk.mjs';
 import { communityRoutes, communitySchema } from './community.mjs';
+import { decideRedemption, planEpochRegistration, planSeal } from './core.mjs';
 
 const COORDINATOR_SCHEMA = `
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -119,11 +117,6 @@ export async function startCoordinator({
   const latestEntryStmt = db.prepare('SELECT entry FROM history WHERE epoch = ? ORDER BY sequence DESC LIMIT 1');
   const getSealedRoot = epoch => JSON.parse(latestEntryStmt.get(epoch).entry)[11];
 
-  const isWithinWindow = ({ opens, closes }) => {
-    const t = nowSeconds();
-    return opens <= t && t < closes;
-  };
-
   const handleCommunityRoute = communityRoutes({
     db,
     D,
@@ -134,7 +127,7 @@ export async function startCoordinator({
     now: nowSeconds,
   });
 
-  // --- Checkpoints & sealing ---
+  // --- Effect executors ---
 
   function getOrSignCheckpoint(epoch, payload) {
     const sequence = Number(payload[4]);
@@ -142,7 +135,6 @@ export async function startCoordinator({
     if (saved) {
       return JSON.parse(saved.envelope);
     }
-    // Only committed history is ever signed; re-signing after a crash is idempotent.
     const envelope = [payload, signValue(seed, payload)];
     db.prepare('INSERT OR IGNORE INTO checkpoints VALUES (?, ?, ?)').run(epoch, sequence, JSON.stringify(envelope));
     return envelope;
@@ -158,23 +150,22 @@ export async function startCoordinator({
     return { epoch, log, members: state.members, checkpoint };
   }
 
-  function sealPendingInTx(config) {
+  function applySealInTx(config) {
     const { epoch, fingerprint } = config;
     const { state } = replayHistory(D, fingerprint, getLog(epoch));
     const pendingRows = db.prepare('SELECT commitment FROM pending WHERE epoch = ?').all(epoch);
-    const batch = shuffleInPlace(pendingRows.map(row => row.commitment));
+    const shuffledBatch = shuffleInPlace(pendingRows.map(row => row.commitment));
 
-    if (batch.length > 0) {
+    const plan = planSeal({ D, fingerprint, state, shuffledBatch });
+    if (plan.added > 0) {
       const insertMember = db.prepare('INSERT INTO members VALUES (?, ?, ?)');
-      batch.forEach((member, index) => insertMember.run(epoch, state.count + index, member));
-
-      const entry = makeEntry(D, fingerprint, state, 'append', batch);
-      applyEntry(D, fingerprint, state, entry);
-      insertLogEntry(epoch, state.length, entry);
+      for (const row of plan.memberRows) {
+        insertMember.run(epoch, row.position, row.commitment);
+      }
+      insertLogEntry(epoch, plan.sequence, plan.entry);
       db.prepare('DELETE FROM pending WHERE epoch = ?').run(epoch);
     }
-
-    return { added: batch.length, payload: checkpointPayload(D, fingerprint, state) };
+    return { added: plan.added, payload: plan.payload };
   }
 
   // --- Route handlers ---
@@ -182,8 +173,7 @@ export async function startCoordinator({
   function handleManifest() {
     const epochs = listEpochs();
     const active_epoch = getActiveEpoch();
-    const roster_signature = signRoster(seed, F, active_epoch, epochs);
-    return { D, K, F, active_epoch, epochs, roster_signature };
+    return { D, K, F, active_epoch, epochs, roster_signature: signRoster(seed, F, active_epoch, epochs) };
   }
 
   function handleRegisterEpoch(body) {
@@ -193,39 +183,40 @@ export async function startCoordinator({
     const parsedKey = spki === undefined ? null : validated(() => parseEpochKey(spki));
 
     const { config, previous } = transaction(db, () => {
-      const active = getActiveEpoch() ?? 0;
-      let config = getEpoch(epoch);
+      const existing = getEpoch(epoch);
+      const keyConflict = parsedKey
+        ? Boolean(db.prepare('SELECT 1 FROM epochs WHERE key_id = ?').get(parsedKey.key_id))
+        : false;
 
-      if (config) {
-        demand(!parsedKey || config.spki === spki, 'Epoch RSA key is already pinned', 409);
-        const windowMatches = (opens === undefined || config.opens === opens)
-          && (closes === undefined || config.closes === closes);
-        demand(windowMatches, 'Epoch validity window is already pinned', 409);
-      } else {
-        demand(parsedKey && validEpoch(opens) && validEpoch(closes) && opens < closes, 'Epoch requires RSA SPKI and validity window');
-        demand(epoch === active + 1, 'Epochs must open in order', 409);
-        demand(!db.prepare('SELECT 1 FROM epochs WHERE key_id = ?').get(parsedKey.key_id), 'RSA key already belongs to another epoch', 409);
+      const plan = planEpochRegistration({
+        D,
+        K,
+        activeEpoch: getActiveEpoch(),
+        existing,
+        epoch,
+        spki,
+        parsedKey,
+        opens,
+        closes,
+        activate,
+        now: nowSeconds(),
+        keyConflict,
+      });
 
-        config = { epoch, spki, key_id: parsedKey.key_id, opens, closes };
-        config.fingerprint = hashValue(epochManifest(D, K, config));
-        db.prepare('INSERT INTO epochs VALUES (?, ?, ?, ?, ?, ?)').run(
-          epoch, spki, parsedKey.key_id, opens, closes, config.fingerprint,
-        );
-
-        const state = newEpochState(config.fingerprint);
-        const mint = makeEntry(D, config.fingerprint, state, 'mint', [], MAX_LEAVES);
-        insertLogEntry(epoch, 1, mint);
+      if (plan.newEpoch) {
+        const { spki: s, key_id, opens: o, closes: c, fingerprint } = plan.newEpoch;
+        db.prepare('INSERT INTO epochs VALUES (?, ?, ?, ?, ?, ?)').run(epoch, s, key_id, o, c, fingerprint);
+        insertLogEntry(epoch, 1, plan.mintEntry);
       }
 
       let outgoing = null;
-      if (activate && epoch > active) {
-        demand(epoch === active + 1 && isWithinWindow(config), 'Epoch cannot cut over outside its validity window', 409);
-        if (active > 0) {
-          outgoing = { epoch: active, ...sealPendingInTx(getEpoch(active)) };
-        }
+      if (plan.sealOutgoingEpoch !== null) {
+        outgoing = { epoch: plan.sealOutgoingEpoch, ...applySealInTx(getEpoch(plan.sealOutgoingEpoch)) };
+      }
+      if (plan.shouldActivate) {
         setSetting('active_epoch', String(epoch));
       }
-      return { config, previous: outgoing };
+      return { config: plan.config, previous: outgoing };
     });
 
     if (previous) {
@@ -243,37 +234,37 @@ export async function startCoordinator({
     demand(config, 'Unknown epoch', 404);
 
     const tokenHash = digest(unhex(token_msg, 32));
+    const epochPublicKey = parseEpochKey(config.spki).key;
 
-    // Evaluate EVENT.md ordered first-match redemption precedence inside one serialized transaction.
     return transaction(db, () => {
-      const exactPending = db.prepare('SELECT 1 FROM pending WHERE epoch = ? AND token_hash = ? AND commitment = ?');
-      if (exactPending.get(epoch, tokenHash, commitment)) {
-        return 'accepted';
-      }
-
-      const pendingCommit = db.prepare('SELECT 1 FROM pending WHERE epoch = ? AND commitment = ?');
-      const sealedCommit = db.prepare('SELECT 1 FROM members WHERE epoch = ? AND commitment = ?');
-      if (pendingCommit.get(epoch, commitment) || sealedCommit.get(epoch, commitment)) {
-        return 'already-enrolled';
-      }
-
-      const alreadySpent = db.prepare('SELECT 1 FROM spent WHERE epoch = ? AND token_hash = ?');
-      if (alreadySpent.get(epoch, tokenHash)) {
-        return 'used';
-      }
-
+      const exactPending = Boolean(db.prepare('SELECT 1 FROM pending WHERE epoch = ? AND token_hash = ? AND commitment = ?')
+        .get(epoch, tokenHash, commitment));
+      const commitmentPendingOrSealed = Boolean(
+        db.prepare('SELECT 1 FROM pending WHERE epoch = ? AND commitment = ?').get(epoch, commitment)
+        || db.prepare('SELECT 1 FROM members WHERE epoch = ? AND commitment = ?').get(epoch, commitment),
+      );
+      const tokenSpent = Boolean(db.prepare('SELECT 1 FROM spent WHERE epoch = ? AND token_hash = ?').get(epoch, tokenHash));
       const spentCount = db.prepare('SELECT COUNT(*) AS n FROM spent WHERE epoch = ?').get(epoch).n;
-      const validSig = epoch === getActiveEpoch()
-        && isWithinWindow(config)
-        && spentCount < MAX_LEAVES
-        && verifyRenewal(token_msg, token_sig, parseEpochKey(config.spki).key);
-      if (!validSig) {
-        return 'invalid';
-      }
 
-      db.prepare('INSERT INTO spent VALUES (?, ?)').run(epoch, tokenHash);
-      db.prepare('INSERT INTO pending VALUES (?, ?, ?)').run(epoch, tokenHash, commitment);
-      return 'accepted';
+      const decision = decideRedemption({
+        epoch,
+        activeEpoch: getActiveEpoch(),
+        config,
+        now: nowSeconds(),
+        exactPending,
+        commitmentPendingOrSealed,
+        tokenSpent,
+        spentCount,
+        signatureValid: !exactPending && !commitmentPendingOrSealed && !tokenSpent
+          ? verifyRenewal(token_msg, token_sig, epochPublicKey)
+          : false,
+      });
+
+      if (decision.persist) {
+        db.prepare('INSERT INTO spent VALUES (?, ?)').run(epoch, tokenHash);
+        db.prepare('INSERT INTO pending VALUES (?, ?, ?)').run(epoch, tokenHash, commitment);
+      }
+      return decision.status;
     });
   }
 
@@ -284,7 +275,7 @@ export async function startCoordinator({
     const config = getEpoch(epoch);
     demand(config, 'Unknown epoch', 404);
 
-    const { added, payload } = transaction(db, () => sealPendingInTx(config));
+    const { added, payload } = transaction(db, () => applySealInTx(config));
     return { epoch, added, checkpoint: getOrSignCheckpoint(epoch, payload) };
   }
 
@@ -315,9 +306,7 @@ export async function startCoordinator({
         demand(constantTimeEquals(req.headers['x-demo-admin'], adminToken), 'Administrator authentication required', 403);
       }
 
-      if (path === '/api/manifest') {
-        return send(res, handleManifest());
-      }
+      if (path === '/api/manifest') return send(res, handleManifest());
       if (snapshotMatch) {
         const epoch = Number(snapshotMatch[1]);
         demand(validEpoch(epoch), 'Invalid epoch');
@@ -325,12 +314,8 @@ export async function startCoordinator({
       }
 
       const body = await readJson(req);
-      if (isRedeem) {
-        return send(res, { status: handleRedeem(body) });
-      }
-      if (path === '/api/admin/epochs') {
-        return send(res, handleRegisterEpoch(body));
-      }
+      if (isRedeem) return send(res, { status: handleRedeem(body) });
+      if (path === '/api/admin/epochs') return send(res, handleRegisterEpoch(body));
       return send(res, handleSeal(body));
     });
 

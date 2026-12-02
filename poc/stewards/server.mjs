@@ -6,12 +6,12 @@ import {
   validPublicKey, verifyValue,
 } from '../lib/crypto.mjs';
 import { createStewards, validateEscrow, verifyRevocationQuorum } from '../lib/escrow.mjs';
-import { MAX_LEAVES } from '../lib/history.mjs';
 import {
   announce, CLIENT_ORIGIN, COORDINATOR_ORIGIN, cors, demand, DEMO_TOKEN, DEPLOYMENT, fields, HttpError,
   listen, openDb, readJson, send, sendFile, transaction, validated,
 } from '../lib/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../lib/rsa-server.mjs';
+import { decideIssuance, decideLookup, decideOnboard, decideOpenEpoch } from './core.mjs';
 
 const DIRECTORY_SCHEMA = `
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -83,9 +83,7 @@ function loadOrCreateDemoShares(dataDir) {
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch (error) {
-    if (error.code !== 'ENOENT') {
-      throw error;
-    }
+    if (error.code !== 'ENOENT') throw error;
     const setup = createStewards();
     writeFileSync(path, JSON.stringify(setup), { mode: 0o600, flag: 'wx' });
     return setup;
@@ -107,7 +105,6 @@ export async function startStewards({
   const setup = loadOrCreateDemoShares(dataDir);
   const db = openDb(join(dataDir, 'directory.sqlite'), DIRECTORY_SCHEMA);
 
-  // Backward-compatible migration for reused demo databases created before board_key existed.
   transaction(db, () => {
     const hasBoardKey = db.prepare("SELECT 1 FROM pragma_table_info('epoch_keys') WHERE name = 'board_key'").get();
     if (!hasBoardKey) {
@@ -166,12 +163,19 @@ export async function startStewards({
 
     return transaction(db, () => {
       const savedChallenge = db.prepare('SELECT * FROM challenges WHERE nonce = ?').get(nonce);
-      demand(savedChallenge?.auth_pubkey === auth_pubkey && savedChallenge.expires > nowSeconds(), 'Challenge expired or used', 401);
-      demand(verifyValue(auth_pubkey, lookupRequest(D, auth_pubkey, nonce), auth_sig), 'Directory signature is invalid', 401);
+      const signatureValid = verifyValue(auth_pubkey, lookupRequest(D, auth_pubkey, nonce), auth_sig);
+      const member = db.prepare('SELECT pseudonym_id, standing FROM members WHERE auth_pubkey = ?').get(auth_pubkey);
 
-      db.prepare('DELETE FROM challenges WHERE nonce = ?').run(nonce);
-      return db.prepare('SELECT pseudonym_id, standing FROM members WHERE auth_pubkey = ?').get(auth_pubkey)
-        ?? { pseudonym_id: null, standing: 'unregistered' };
+      const decision = decideLookup({
+        challenge: savedChallenge,
+        authPubkey: auth_pubkey,
+        now: nowSeconds(),
+        signatureValid,
+        member,
+      });
+
+      db.prepare('DELETE FROM challenges WHERE nonce = ?').run(decision.deleteNonce);
+      return decision.result;
     });
   }
 
@@ -187,28 +191,33 @@ export async function startStewards({
 
     return transaction(db, () => {
       const member = db.prepare('SELECT auth_pubkey, standing FROM members WHERE pseudonym_id = ?').get(pseudonym);
-      demand(member && verifyValue(member.auth_pubkey, request, auth_sig), 'Directory signature is invalid', 401);
-      demand(member.standing === 'active', 'revoked', 403);
-
-      const key = getEpochKey(epoch);
-      const time = nowSeconds();
-      const validWindow = key && epoch === getActiveEpoch() && key.key_id === keyId && key.opens <= time && time < key.closes;
-      demand(validWindow, 'Epoch is outside issuance or key does not match', 409);
-
-      const blindedHash = digest(unhex(blinded, RSA_BYTES));
-      const saved = db.prepare('SELECT blinded_msg_hash, blind_sig FROM issuance_ledger WHERE pseudonym_id = ? AND epoch = ?')
+      const signatureValid = Boolean(member) && verifyValue(member.auth_pubkey, request, auth_sig);
+      const epochKey = getEpochKey(epoch);
+      const savedLedgerRow = db.prepare('SELECT blinded_msg_hash, blind_sig FROM issuance_ledger WHERE pseudonym_id = ? AND epoch = ?')
         .get(pseudonym, epoch);
-      if (saved) {
-        demand(saved.blinded_msg_hash === blindedHash, 'A different blind was already issued this epoch', 409);
-        return { blind_sig: saved.blind_sig, board_key: key.board_key };
+      const blindedHash = digest(unhex(blinded, RSA_BYTES));
+      const issuedCount = db.prepare('SELECT COUNT(*) AS n FROM issuance_ledger WHERE epoch = ?').get(epoch).n;
+
+      const decision = decideIssuance({
+        member,
+        signatureValid,
+        epoch,
+        activeEpoch: getActiveEpoch(),
+        epochKey,
+        keyId,
+        now: nowSeconds(),
+        savedLedgerRow,
+        blindedHash,
+        issuedCount,
+      });
+
+      if (decision.action === 'retry') {
+        return { blind_sig: decision.blind_sig, board_key: decision.board_key };
       }
 
-      const issuedCount = db.prepare('SELECT COUNT(*) AS n FROM issuance_ledger WHERE epoch = ?').get(epoch).n;
-      demand(issuedCount < MAX_LEAVES, 'Epoch issuance budget exhausted', 409);
-
-      const blind_sig = validated(() => blindSign(blinded, parseEpochKey(key.spki), key.private_key));
+      const blind_sig = validated(() => blindSign(blinded, parseEpochKey(epochKey.spki), epochKey.private_key));
       db.prepare('INSERT INTO issuance_ledger VALUES (?, ?, ?, ?)').run(pseudonym, epoch, blindedHash, blind_sig);
-      return { blind_sig, board_key: key.board_key };
+      return { blind_sig, board_key: decision.board_key };
     });
   }
 
@@ -216,26 +225,33 @@ export async function startStewards({
 
   async function handleOpenEpoch(body) {
     const { epoch } = fields(body, ['epoch']);
-    demand(validEpoch(epoch), 'Invalid epoch');
-
     const remote = await callCoordinator('/api/manifest');
-    const canOpen = remote.D === D
-      && (epoch === (remote.active_epoch ?? 0) + 1 || (epoch === remote.active_epoch && getEpochKey(epoch)));
-    demand(canOpen, 'Only the next epoch can be opened', 409);
 
-    let keys = getEpochKey(epoch);
-    if (!keys) {
+    const plan = decideOpenEpoch({
+      remoteD: remote.D,
+      D,
+      remoteActiveEpoch: remote.active_epoch,
+      epoch,
+      hasLocalKey: Boolean(getEpochKey(epoch)),
+    });
+
+    if (plan.needsKeyGeneration) {
       const { spki, privateKey, key_id } = generateEpochKey();
       const opens = nowSeconds();
       const closes = opens + 365 * 24 * 60 * 60;
       const boardKey = hex(randomBytes(32));
       db.prepare('INSERT INTO epoch_keys VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(epoch, spki, privateKey, key_id, opens, closes, boardKey);
-      keys = getEpochKey(epoch);
     }
 
-    const { spki, opens, closes } = keys;
-    const synced = await callCoordinator('/api/admin/epochs', { epoch, spki, opens, closes, activate: true });
+    const keys = getEpochKey(epoch);
+    const synced = await callCoordinator('/api/admin/epochs', {
+      epoch,
+      spki: keys.spki,
+      opens: keys.opens,
+      closes: keys.closes,
+      activate: true,
+    });
     demand(synced.active_epoch === epoch && synced.key_id === keys.key_id, 'Coordinator epoch sync failed', 502);
 
     if (epoch > (getActiveEpoch() ?? 0)) {
@@ -246,21 +262,23 @@ export async function startStewards({
 
   function handleOnboard(body) {
     const { pseudonym_id, auth_pubkey, escrow } = fields(body, ['pseudonym_id', 'auth_pubkey', 'escrow']);
-    demand(isHex(pseudonym_id, 16) && validPublicKey(auth_pubkey), 'Invalid pseudonym or directory public key');
     fields(escrow, ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex']);
     validated(() => validateEscrow(escrow));
 
     return transaction(db, () => {
-      demand(!db.prepare('SELECT 1 FROM members WHERE auth_pubkey = ?').get(auth_pubkey), 'Directory public key already registered', 409);
-      demand(!db.prepare('SELECT 1 FROM members WHERE pseudonym_id = ?').get(pseudonym_id), 'Pseudonym collision', 409);
-
-      const { blob_id, c1_x, c1_y, iv_hex, ciphertext_hex } = escrow;
-      demand(!db.prepare('SELECT 1 FROM escrow_blobs WHERE blob_id = ?').get(blob_id), 'Escrow ID collision', 409);
+      const result = decideOnboard({
+        pseudonymId: pseudonym_id,
+        authPubkey: auth_pubkey,
+        authKeyExists: Boolean(db.prepare('SELECT 1 FROM members WHERE auth_pubkey = ?').get(auth_pubkey)),
+        pseudonymExists: Boolean(db.prepare('SELECT 1 FROM members WHERE pseudonym_id = ?').get(pseudonym_id)),
+        blobIdExists: Boolean(db.prepare('SELECT 1 FROM escrow_blobs WHERE blob_id = ?').get(escrow.blob_id)),
+      });
 
       const created = nowSeconds();
+      const { blob_id, c1_x, c1_y, iv_hex, ciphertext_hex } = escrow;
       db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)').run(pseudonym_id, auth_pubkey, 'active', created);
       db.prepare('INSERT INTO escrow_blobs VALUES (?, ?, ?, ?, ?, ?)').run(blob_id, c1_x, c1_y, iv_hex, ciphertext_hex, created);
-      return { pseudonym_id, standing: 'active' };
+      return result;
     });
   }
 
@@ -307,9 +325,7 @@ export async function startStewards({
         if (cors(req, res, { origins: [clientOrigin], methods: [PUBLIC_DIRECTORY_ROUTES.get(path)] })) {
           return;
         }
-        if (path === '/api/directory/status') {
-          return send(res, { active_epoch: getActiveEpoch() });
-        }
+        if (path === '/api/directory/status') return send(res, { active_epoch: getActiveEpoch() });
         const body = await readJson(req);
         if (path === '/api/directory/challenge') return send(res, handleChallenge(body));
         if (path === '/api/directory/lookup') return send(res, handleLookup(body));
@@ -328,9 +344,7 @@ export async function startStewards({
         const remote = await callCoordinator('/api/manifest');
         return send(res, { deploymentId: D, ...setup, active_epoch: remote.active_epoch, directory_epoch: getActiveEpoch() });
       }
-      if (path === '/api/stewards/members') {
-        return send(res, handleListMembers());
-      }
+      if (path === '/api/stewards/members') return send(res, handleListMembers());
       if (path === '/api/stewards/escrow') {
         return send(res, db.prepare('SELECT * FROM escrow_blobs ORDER BY created_at, blob_id').all());
       }

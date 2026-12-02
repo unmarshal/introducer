@@ -1,8 +1,11 @@
-import { digest, hashValue, isHex, unhex, validEpoch, validPublicKey, verifyValue } from '../lib/crypto.mjs';
-import { FIELD } from '../lib/history.mjs';
+import { digest, hashValue, isHex, unhex, validEpoch, verifyValue } from '../lib/crypto.mjs';
 import { cors, demand, fields, readJson, send, transaction } from '../lib/http.mjs';
-import { messageHash, pollScope, scopeHash, slotLimits, utcPeriod, verifyProof, voteMessage, ZK_DEPTH } from '../lib/zk.mjs';
+import { messageHash, pollScope, scopeHash, utcPeriod, verifyProof, voteMessage } from '../lib/zk.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes } from '../lib/community-format.mjs';
+import {
+  aggregatePollTallies, decideIntroAction, decideIntroDeposit, formatIntroStatus,
+  validateEncryptedEnvelope, validateProofStatement, validateRateLimitParams,
+} from './core.mjs';
 
 export const communitySchema = `
   CREATE TABLE IF NOT EXISTS nullifiers (
@@ -72,86 +75,22 @@ const ENVELOPE_FIELDS = ['iv_hex', 'ciphertext_hex'];
 const SEALED_FIELDS = ['ephem_pub', ...ENVELOPE_FIELDS];
 const INTRO_ACTION_FIELDS = ['epoch', 'hid', 'role', 'signature'];
 
-// BN254 base-field modulus for Groth16 curve coordinates.
-const BN254_FQ = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
-
-function isCanonicalScalar(value, modulus) {
-  return typeof value === 'string'
-    && /^(0|[1-9][0-9]{0,76})$/u.test(value)
-    && value.trim() === value
-    && BigInt(value) < modulus;
-}
-
-function validateEncryptedEnvelope(value, paddedSize, requireEphemeralKey = false) {
-  demand(isHex(value.iv_hex, 12), 'Invalid encrypted envelope IV');
-  demand(isHex(value.ciphertext_hex, paddedSize + 16), 'Invalid encrypted envelope ciphertext');
-  if (requireEphemeralKey) {
-    demand(isHex(value.ephem_pub, 32) && value.ephem_pub !== '00'.repeat(32), 'Invalid encrypted envelope ephemeral key');
-  }
-}
-
-function formatIntroStatus(row) {
-  const {
-    hid, epoch, req_pkg_hash, resp_pkg_hash,
-    req_accepted, resp_accepted, committed, req_acked, resp_acked,
-  } = row;
-
-  const status = {
-    hid,
-    epoch,
-    has_req_deposit: req_pkg_hash !== null,
-    has_resp_deposit: resp_pkg_hash !== null,
-    req_pkg_hash,
-    resp_pkg_hash,
-    req_accepted,
-    resp_accepted,
-    committed,
-    req_acked,
-    resp_acked,
-  };
-
-  // Contact packages are released strictly after both deposits and both acceptances commit.
-  if (committed === 1) {
-    for (const prefix of ['req', 'resp']) {
-      if (row[prefix + '_ciphertext_hex'] !== null) {
-        status[prefix + '_package'] = {
-          ephem_pub: row[prefix + '_ephem_pub'],
-          iv_hex: row[prefix + '_iv_hex'],
-          ciphertext_hex: row[prefix + '_ciphertext_hex'],
-        };
-      }
-    }
-  }
-
-  return status;
-}
-
 export function communityRoutes({ db, D, clientOrigin, activeEpoch, epochRow, sealedRoot, now }) {
   const getIntro = (epoch, hid) => db.prepare('SELECT * FROM intros WHERE epoch = ? AND hid = ?').get(epoch, hid);
   const demandActiveEpoch = epoch => demand(validEpoch(epoch) && epoch === activeEpoch(), 'Epoch is not active', 409);
-  const demandLatestRoot = (epoch, root) =>
-    demand(root !== '0' && sealedRoot(epoch) === root, 'Proof must use the latest sealed root', 403);
 
   // Serialize snarkjs verification initialization cleanly across concurrent requests.
   let verificationQueue = Promise.resolve();
 
   async function withVerifiedProof({ epoch, proof }, expectedScope, expectedMessage, commitAction) {
-    demandActiveEpoch(epoch);
-    fields(proof, ['merkleTreeDepth', 'merkleTreeRoot', 'nullifier', 'message', 'scope', 'points']);
-
-    demand(proof.merkleTreeDepth === ZK_DEPTH, 'Invalid Semaphore proof depth');
-    demand(isCanonicalScalar(proof.merkleTreeRoot, FIELD), 'Invalid Semaphore proof root');
-    demand(isCanonicalScalar(proof.nullifier, FIELD), 'Invalid Semaphore proof nullifier');
-    demand(
-      Array.isArray(proof.points) && proof.points.length === 8 && proof.points.every(pt => isCanonicalScalar(pt, BN254_FQ)),
-      'Invalid Semaphore proof encoding',
-    );
-    demandLatestRoot(epoch, proof.merkleTreeRoot);
-    demand(
-      proof.scope === expectedScope && proof.message === expectedMessage,
-      'Semaphore proof scope or message does not match',
-      403,
-    );
+    validateProofStatement({
+      epoch,
+      activeEpoch: activeEpoch(),
+      sealedRoot: validEpoch(epoch) && epoch === activeEpoch() ? sealedRoot(epoch) : '0',
+      proof,
+      expectedScope,
+      expectedMessage,
+    });
 
     const verified = verificationQueue.then(() => verifyProof(proof)).catch(() => false);
     verificationQueue = verified;
@@ -160,7 +99,7 @@ export function communityRoutes({ db, D, clientOrigin, activeEpoch, epochRow, se
     // Re-check epoch and root inside the write transaction to prevent TOCTOU races across seals/cutovers.
     return transaction(db, () => {
       demandActiveEpoch(epoch);
-      demandLatestRoot(epoch, proof.merkleTreeRoot);
+      demand(proof.merkleTreeRoot !== '0' && sealedRoot(epoch) === proof.merkleTreeRoot, 'Proof must use the latest sealed root', 403);
       const inserted = db.prepare('INSERT INTO nullifiers VALUES (?, ?, ?) ON CONFLICT DO NOTHING')
         .run(epoch, expectedScope, proof.nullifier);
       demand(inserted.changes === 1, 'Already spent', 409);
@@ -170,8 +109,7 @@ export function communityRoutes({ db, D, clientOrigin, activeEpoch, epochRow, se
 
   function withRateLimit(body, kind, payloadDigest, commitAction) {
     const { epoch, period, slot } = body;
-    demand(period === utcPeriod(), 'Invalid UTC period');
-    demand(Number.isInteger(slot) && slot >= 0 && slot < slotLimits[kind], 'Invalid slot');
+    validateRateLimitParams({ period, currentPeriod: utcPeriod(), kind, slot });
 
     const scope = scopeHash(D, epoch, kind, period, slot);
     const message = messageHash(D, epoch, kind, payloadDigest);
@@ -203,79 +141,79 @@ export function communityRoutes({ db, D, clientOrigin, activeEpoch, epochRow, se
 
   function handleIntroDeposit(body) {
     const isResponder = body?.role === 'responder';
-    const required = [
+    fields(body, [
       'hid', 'role', 'signature', 'req_sig_pub', 'resp_sig_pub', 'pkg_hash',
       ...SEALED_FIELDS,
       ...(isResponder ? PROOF_FIELDS : ['epoch']),
-    ];
-    fields(body, required);
+    ]);
 
     const { epoch, hid, role, req_sig_pub, resp_sig_pub, pkg_hash, ephem_pub, iv_hex, ciphertext_hex, signature } = body;
     demandActiveEpoch(epoch);
     validateEncryptedEnvelope(body, paddedSizes.contact, true);
     demand(isHex(hid, 32) && (isResponder || role === 'requester'), 'Invalid introduction');
-    demand(validPublicKey(req_sig_pub) && validPublicKey(resp_sig_pub) && req_sig_pub !== resp_sig_pub, 'Invalid introduction keys');
     demand(pkg_hash === packageHash(body), 'Package hash does not match');
 
     const ownPub = isResponder ? resp_sig_pub : req_sig_pub;
     demand(verifyValue(ownPub, depositValue(D, epoch, hid, role, ownPub, pkg_hash), signature), 'Invalid deposit signature', 403);
 
-    const prefix = isResponder ? 'resp' : 'req';
     const commitDeposit = () => {
       demandActiveEpoch(epoch);
       const existing = getIntro(epoch, hid);
-      if (existing) {
-        demand(existing.req_sig_pub === req_sig_pub && existing.resp_sig_pub === resp_sig_pub, 'Introduction keys do not match', 409);
-        const savedHash = existing[prefix + '_pkg_hash'];
-        demand(savedHash === null || savedHash === pkg_hash, 'A package was already deposited for this role', 409);
-        if (savedHash === pkg_hash) {
-          return formatIntroStatus(existing);
-        }
-      } else {
+      const decision = decideIntroDeposit({
+        existing,
+        role,
+        reqSigPub: req_sig_pub,
+        respSigPub: resp_sig_pub,
+        pkgHash: pkg_hash,
+      });
+
+      if (decision.action === 'noop') {
+        return formatIntroStatus(existing);
+      }
+      if (decision.action === 'insert-and-update') {
         const inserted = db.prepare(
           'INSERT INTO intros (hid, epoch, req_sig_pub, resp_sig_pub, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
         ).run(hid, epoch, req_sig_pub, resp_sig_pub, now());
         demand(inserted.changes === 1, 'Introduction ID already exists', 409);
       }
 
+      const { prefix } = decision;
       db.prepare(`
         UPDATE intros
         SET ${prefix}_ephem_pub = ?, ${prefix}_iv_hex = ?, ${prefix}_ciphertext_hex = ?, ${prefix}_pkg_hash = ?
         WHERE hid = ?
       `).run(ephem_pub, iv_hex, ciphertext_hex, pkg_hash, hid);
-
       return formatIntroStatus(getIntro(epoch, hid));
     };
 
-    if (isResponder) {
-      return withRateLimit(body, 'enter', hashValue([hid, pkg_hash]), commitDeposit);
-    }
-    return transaction(db, commitDeposit);
+    return isResponder
+      ? withRateLimit(body, 'enter', hashValue([hid, pkg_hash]), commitDeposit)
+      : transaction(db, commitDeposit);
   }
 
   function handleIntroAction(body, isAck) {
     const { epoch, hid, role, signature } = fields(body, INTRO_ACTION_FIELDS);
     demand(validEpoch(epoch) && isHex(hid, 32) && ['requester', 'responder'].includes(role), 'Invalid introduction');
 
-    const prefix = role === 'requester' ? 'req' : 'resp';
-    const peer = role === 'requester' ? 'resp' : 'req';
-
     return transaction(db, () => {
       const row = getIntro(epoch, hid);
-      demand(row && row.req_pkg_hash && row.resp_pkg_hash, 'Both parties must deposit first', 409);
+      const prefix = role === 'requester' ? 'req' : 'resp';
+      const signatureValid = Boolean(row && row.req_pkg_hash && row.resp_pkg_hash)
+        && verifyValue(
+          row[prefix + '_sig_pub'],
+          isAck ? ackValue(D, epoch, hid, role) : acceptValue(D, epoch, hid, role, row),
+          signature,
+        );
 
-      const expectedPayload = isAck ? ackValue(D, epoch, hid, role) : acceptValue(D, epoch, hid, role, row);
-      demand(verifyValue(row[prefix + '_sig_pub'], expectedPayload, signature), 'Invalid introduction signature', 403);
-
-      if (isAck) {
-        demand(row.committed === 1, 'Both parties must accept first', 409);
+      const decision = decideIntroAction({ row, role, isAck, signatureValid });
+      if (decision.action === 'ack') {
         db.prepare(`
           UPDATE intros
-          SET ${prefix}_acked = 1, ${peer}_ephem_pub = NULL, ${peer}_iv_hex = NULL, ${peer}_ciphertext_hex = NULL
+          SET ${decision.prefix}_acked = 1, ${decision.peer}_ephem_pub = NULL, ${decision.peer}_iv_hex = NULL, ${decision.peer}_ciphertext_hex = NULL
           WHERE hid = ?
         `).run(hid);
       } else {
-        db.prepare(`UPDATE intros SET ${prefix}_accepted = 1, committed = ${peer}_accepted WHERE hid = ?`).run(hid);
+        db.prepare(`UPDATE intros SET ${decision.prefix}_accepted = 1, committed = ${decision.peer}_accepted WHERE hid = ?`).run(hid);
       }
       return formatIntroStatus(getIntro(epoch, hid));
     });
@@ -290,9 +228,7 @@ export function communityRoutes({ db, D, clientOrigin, activeEpoch, epochRow, se
     demand(poll, 'Poll not found', 404);
     demand(option_index >= 0 && option_index < poll.option_count, 'Poll option is out of range');
 
-    const scope = pollScope(D, epoch, poll_id);
-    const message = voteMessage(D, epoch, poll_id, option_index);
-    return withVerifiedProof(body, scope, message, () => {
+    return withVerifiedProof(body, pollScope(D, epoch, poll_id), voteMessage(D, epoch, poll_id, option_index), () => {
       db.prepare('INSERT INTO votes VALUES (?, ?, ?, ?)').run(epoch, poll_id, proof.nullifier, option_index);
       return { poll_id };
     });
@@ -314,20 +250,11 @@ export function communityRoutes({ db, D, clientOrigin, activeEpoch, epochRow, se
       return db.prepare('SELECT * FROM responses WHERE epoch = ? ORDER BY created_at DESC, response_id').all(epoch);
     }
 
-    const polls = db.prepare('SELECT * FROM polls WHERE epoch = ? ORDER BY created_at DESC, poll_id')
-      .all(epoch)
-      .map(row => ({ ...row, tallies: Array(row.option_count).fill(0), total_votes: 0 }));
-    const pollsById = new Map(polls.map(poll => [poll.poll_id, poll]));
-    const counts = db.prepare(
+    const pollRows = db.prepare('SELECT * FROM polls WHERE epoch = ? ORDER BY created_at DESC, poll_id').all(epoch);
+    const voteCounts = db.prepare(
       'SELECT poll_id, option_index, COUNT(*) AS count FROM votes WHERE epoch = ? GROUP BY poll_id, option_index',
     ).all(epoch);
-
-    for (const { poll_id, option_index, count } of counts) {
-      const poll = pollsById.get(poll_id);
-      poll.tallies[option_index] = count;
-      poll.total_votes += count;
-    }
-    return polls;
+    return aggregatePollTallies(pollRows, voteCounts);
   }
 
   const writeHandlers = new Map([
