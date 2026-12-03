@@ -213,9 +213,19 @@ import { startStewards } from '../stewards/server.mjs';
     contacts: [{ persona_pk_hash: key.persona_pk_hash, handle: '  Cedar-Harbor ', contact: 'should-be-stripped' },
       { persona_pk_hash: key.persona_pk_hash, handle: 'duplicate' }, { persona_pk_hash: 'bad', handle: 'nope' }],
     ignored: ['direct:aa', 'direct:aa', 123, ''],
+    seen: {
+      responses: ['01'.repeat(16), '01'.repeat(16), 'not-hex', 42],
+      threads: { 'direct:aa': 'dm:11', '': 'drop', 'bad': '' },
+    },
   }), {
     contacts: [{ persona_pk_hash: key.persona_pk_hash, handle: 'cedar-harbor' }],
     ignored: ['direct:aa'],
+    seen: { responses: ['01'.repeat(16)], threads: { 'direct:aa': 'dm:11' } },
+  });
+  assert.deepEqual(parseContactsVault(null), {
+    contacts: [],
+    ignored: [],
+    seen: { responses: [], threads: {} },
   });
 }
 
@@ -408,12 +418,15 @@ import { startStewards } from '../stewards/server.mjs';
   assert.doesNotThrow(() => parseCommunityConfig(JSON.parse(readFileSync(new URL('../pwa/community.json', import.meta.url)))));
 }
 {
-  const { buildIntroductionList, introductionId, parseRespondedPosts, respondedStorageKey, selectIntroduction } =
-    await import('../pwa/intro-list.mjs');
+  const {
+    RevealActionState, buildIntroductionList, computeActivityCounts, conversationWatermark,
+    filterDirectMessagePeers, introductionId, parseRespondedPosts, respondedStorageKey,
+    revealActionState, selectIntroduction,
+  } = await import('../pwa/intro-list.mjs');
   const own = { post_id: '01'.repeat(16), own: true, title: 'Own post' };
   const peer = { post_id: '02'.repeat(16), own: false, title: 'Peer post' };
   const other = { post_id: '03'.repeat(16), own: false, title: 'Unanswered post' };
-  const responses = [1, 2].map(id => ({ response_id: String(id), post_id: own.post_id, text: 'Response ' + id }));
+  const responses = [1, 2].map(id => ({ response_id: String(id).padStart(32, '0'), post_id: own.post_id, text: 'Response ' + id }));
   const input = [own, peer, other];
   const before = structuredClone(input);
   const list = buildIntroductionList(input, [...responses, responses[0], { post_id: peer.post_id }, { post_id: 'missing' }],
@@ -437,6 +450,60 @@ import { startStewards } from '../stewards/server.mjs';
   assert.notEqual(key, respondedStorageKey('sample', 2, keyA));
   assert.notEqual(key, respondedStorageKey('sample', 1, keyB));
   assert.notEqual(key, respondedStorageKey('other', 1, keyA));
+
+  // Pure activity counters, watermarks, reveal states, and searchable DM peer picker.
+  assert.equal(revealActionState('requester', {}), RevealActionState.None);
+  assert.equal(revealActionState('requester', { has_resp_deposit: true }), RevealActionState.PeerDeposited);
+  assert.equal(revealActionState('requester', { has_req_deposit: true, has_resp_deposit: true }), RevealActionState.AwaitingYourAccept);
+  assert.equal(revealActionState('requester', { committed: true }), RevealActionState.ReadyToReveal);
+  assert.equal(revealActionState('requester', { committed: true, req_acked: true }), RevealActionState.None);
+
+  const ownOnlyDm = {
+    id: 'direct:' + 'aa'.repeat(32),
+    kind: 'direct',
+    messages: [{ msg_id: '11'.repeat(16), own: true }],
+    intro: { role: 'requester' },
+    ignored: false,
+  };
+  assert.equal(conversationWatermark(ownOnlyDm), '');
+  const peerDm = {
+    ...ownOnlyDm,
+    id: 'direct:' + 'bb'.repeat(32),
+    messages: [...ownOnlyDm.messages, { msg_id: '22'.repeat(16), own: false }],
+  };
+  const dmMark = conversationWatermark(peerDm, [], { committed: true });
+  assert.equal(dmMark, 'dm:' + '22'.repeat(16) + '|rev:ready_to_reveal');
+
+  const activity = computeActivityCounts({
+    replies: responses,
+    introductions: [...list, ownOnlyDm, peerDm],
+    vault: {
+      contacts: [],
+      ignored: [list[1].id],
+      seen: { responses: [responses[0].response_id], threads: { [list[0].id]: conversationWatermark(list[0]) } },
+    },
+    introActivity: new Map([[peerDm.id, { messages: [], state: { committed: true } }]]),
+  });
+  assert.equal(activity.boardUnread, 0);
+  assert.equal(activity.messagesUnread, 1);
+  assert.equal(activity.unreadThreadIds.has(peerDm.id), true);
+  assert.equal(activity.unreadThreadIds.has(ownOnlyDm.id), false);
+
+  const peers = [
+    { persona_pk_hash: '11'.repeat(32), handle: 'zebra-oak', status: 'active', active_in_epoch: true, own: false },
+    { persona_pk_hash: '22'.repeat(32), handle: 'amber-pine', status: 'active', active_in_epoch: true, own: false },
+    { persona_pk_hash: '33'.repeat(32), handle: 'self-node', status: 'active', active_in_epoch: true, own: true },
+    { persona_pk_hash: '44'.repeat(32), handle: 'muted-birch', status: 'muted', active_in_epoch: true, own: false },
+    { persona_pk_hash: '55'.repeat(32), handle: 'old-maple', status: 'active', active_in_epoch: false, own: false },
+  ];
+  assert.deepEqual(
+    filterDirectMessagePeers(peers, '', new Set(['11'.repeat(32)])).map(p => p.handle),
+    ['zebra-oak', 'amber-pine'],
+  );
+  assert.deepEqual(
+    filterDirectMessagePeers(peers, '  @PINE ', new Set()).map(p => p.handle),
+    ['amber-pine'],
+  );
 }
 {
   const { parseHideRequest, summarizeEpochSeal } = await import('../stewards/core.mjs');

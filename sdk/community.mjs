@@ -13,7 +13,7 @@ import {
   introChatTag, introMessageSigValue, deriveIntroMessageKey,
   dmInboxTag, dmPairId, dmMessageSigValue, personaKemPublicKey, personaKemSecretKey,
   deriveDmEphemeral, verifyIntroMessage, verifyDirectMessage,
-  contactsVaultStorageKey, parseContactsVault,
+  contactsVaultStorageKey, emptyContactsVault, parseContactsVault,
 } from './messages.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
@@ -1018,10 +1018,10 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function loadLocalVault(storage = globalThis.localStorage) {
-    if (!storage) return { contacts: [], ignored: [] };
+    if (!storage) return emptyContactsVault();
     return withVaultCrypto(async ({ keyBytes, storageKey, aad }) => {
       const raw = storage.getItem(storageKey);
-      if (!raw) return { contacts: [], ignored: [] };
+      if (!raw) return emptyContactsVault();
       try {
         const parsed = JSON.parse(raw);
         const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
@@ -1032,7 +1032,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         );
         return parseContactsVault(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain)));
       } catch {
-        return { contacts: [], ignored: [] };
+        return emptyContactsVault();
       }
     });
   }

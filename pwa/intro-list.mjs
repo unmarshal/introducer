@@ -87,6 +87,104 @@ export function buildIntroductionList(posts, responses, respondedPostIds, direct
   return [...entries.values()];
 }
 
+export const RevealActionState = Object.freeze({
+  None: 'none',
+  PeerDeposited: 'peer_deposited',
+  AwaitingYourAccept: 'awaiting_your_accept',
+  ReadyToReveal: 'ready_to_reveal',
+});
+
 export function selectIntroduction(entries, selectedId) {
   return entries.find(entry => entry.id === selectedId) ?? entries[0] ?? null;
+}
+
+export function revealActionState(role, state) {
+  if (!state || typeof state !== 'object' || (role !== 'requester' && role !== 'responder')) {
+    return RevealActionState.None;
+  }
+  const own = role === 'requester' ? 'req' : 'resp';
+  const peer = role === 'requester' ? 'resp' : 'req';
+  const ownDeposited = Boolean(state['has_' + own + '_deposit']);
+  const peerDeposited = Boolean(state['has_' + peer + '_deposit']);
+  const ownAccepted = Boolean(state[own + '_accepted']);
+  const committed = Boolean(state.committed);
+  const ownAcked = Boolean(state[own + '_acked']);
+  if (committed) {
+    return ownAcked ? RevealActionState.None : RevealActionState.ReadyToReveal;
+  }
+  if (ownDeposited && peerDeposited && !ownAccepted) {
+    return RevealActionState.AwaitingYourAccept;
+  }
+  if (!ownDeposited && peerDeposited) {
+    return RevealActionState.PeerDeposited;
+  }
+  return RevealActionState.None;
+}
+
+// Computes a deterministic watermark for incoming peer activity only (never marks own outgoing actions unread).
+export function conversationWatermark(entry, introMessages = [], revealState = null) {
+  if (!entry) return '';
+  const role = entry.kind === ConversationKind.Direct ? entry.intro?.role : entry.role;
+  const reveal = revealActionState(role, revealState);
+  const parts = [];
+  if (entry.kind === ConversationKind.Direct) {
+    const incoming = (entry.messages ?? []).filter(msg => !msg.own);
+    const lastIncoming = incoming.at(-1);
+    if (lastIncoming?.msg_id) parts.push('dm:' + lastIncoming.msg_id);
+  } else {
+    if (entry.role === 'requester' && entry.response?.response_id) {
+      parts.push('resp:' + entry.response.response_id);
+    }
+    const incoming = (introMessages ?? []).filter(msg => !msg.own);
+    const lastIncoming = incoming.at(-1);
+    if (lastIncoming?.msg_id) parts.push('im:' + lastIncoming.msg_id);
+  }
+  if (reveal !== RevealActionState.None) {
+    parts.push('rev:' + reveal);
+  }
+  return parts.join('|');
+}
+
+export function computeActivityCounts({ replies = [], introductions = [], vault, introActivity = new Map() }) {
+  const ignoredSet = new Set(vault?.ignored ?? []);
+  const seenResponses = new Set(vault?.seen?.responses ?? []);
+  const seenThreads = vault?.seen?.threads ?? {};
+
+  const unreadResponseIds = new Set();
+  for (const response of replies) {
+    if (!response?.response_id) continue;
+    const convId = 'requester:' + response.response_id;
+    if (ignoredSet.has(convId)) continue;
+    if (!seenResponses.has(response.response_id)) unreadResponseIds.add(response.response_id);
+  }
+
+  const unreadThreadIds = new Set();
+  for (const entry of introductions) {
+    if (entry.ignored || ignoredSet.has(entry.id)) continue;
+    const detail = introActivity.get(entry.id);
+    const watermark = conversationWatermark(entry, detail?.messages, detail?.state);
+    if (watermark && seenThreads[entry.id] !== watermark) {
+      unreadThreadIds.add(entry.id);
+    }
+  }
+
+  return {
+    boardUnread: unreadResponseIds.size,
+    messagesUnread: unreadThreadIds.size,
+    unreadResponseIds,
+    unreadThreadIds,
+  };
+}
+
+export function filterDirectMessagePeers(personas, query = '', savedHashes = new Set()) {
+  const normalized = String(query ?? '').trim().replace(/^@+/u, '').toLowerCase();
+  const candidates = (personas ?? []).filter(item =>
+    item && item.status === 'active' && item.active_in_epoch && !item.own && typeof item.handle === 'string'
+    && (!normalized || item.handle.toLowerCase().includes(normalized)));
+  return candidates.sort((a, b) => {
+    const aSaved = savedHashes.has(a.persona_pk_hash) ? 0 : 1;
+    const bSaved = savedHashes.has(b.persona_pk_hash) ? 0 : 1;
+    if (aSaved !== bSaved) return aSaved - bSaved;
+    return a.handle.localeCompare(b.handle);
+  });
 }

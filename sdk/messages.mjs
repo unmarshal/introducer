@@ -178,9 +178,17 @@ export function contactsVaultStorageKey(deploymentId, authPubkey) {
   return 'proxeny-vault:' + hashValue(['proxeny-local-contacts-v1', deploymentId, authPubkey]);
 }
 
+export function emptyContactsVault() {
+  return {
+    contacts: [],
+    ignored: [],
+    seen: { responses: [], threads: {} },
+  };
+}
+
 export function parseContactsVault(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { contacts: [], ignored: [] };
+    return emptyContactsVault();
   }
   const contacts = [];
   const seenHashes = new Set();
@@ -199,5 +207,17 @@ export function parseContactsVault(raw) {
   const ignored = Array.isArray(raw.ignored)
     ? [...new Set(raw.ignored.filter(id => typeof id === 'string' && id.length > 0 && id.length <= 128))]
     : [];
-  return { contacts, ignored };
+  const rawSeen = raw.seen && typeof raw.seen === 'object' && !Array.isArray(raw.seen) ? raw.seen : {};
+  const responses = Array.isArray(rawSeen.responses)
+    ? [...new Set(rawSeen.responses.filter(id => isHex(id, 16)))]
+    : [];
+  const threads = {};
+  if (rawSeen.threads && typeof rawSeen.threads === 'object' && !Array.isArray(rawSeen.threads)) {
+    for (const [conversationId, watermark] of Object.entries(rawSeen.threads)) {
+      if (typeof conversationId !== 'string' || conversationId.length === 0 || conversationId.length > 128) continue;
+      if (typeof watermark !== 'string' || watermark.length === 0 || watermark.length > 128) continue;
+      threads[conversationId] = watermark;
+    }
+  }
+  return { contacts, ignored, seen: { responses, threads } };
 }

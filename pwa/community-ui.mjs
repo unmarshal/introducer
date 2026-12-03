@@ -1,10 +1,11 @@
 import { adminUi } from './admin-ui.mjs';
-import { ConversationKind } from '../sdk/messages.mjs';
+import { ConversationKind, emptyContactsVault } from '../sdk/messages.mjs';
 import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
 import { byId, node } from '../sdk/ui.mjs';
 import {
-  buildIntroductionList, directConversationId, dmPeersStorageKey, introductionId,
-  parseDmPeers, parseRespondedPosts, respondedStorageKey, selectIntroduction,
+  buildIntroductionList, computeActivityCounts, conversationWatermark, directConversationId,
+  dmPeersStorageKey, filterDirectMessagePeers, introductionId, parseDmPeers, parseRespondedPosts,
+  respondedStorageKey, selectIntroduction,
 } from './intro-list.mjs';
 
 function authorLabel(author) {
@@ -84,7 +85,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let responded = [];
   let dmPeers = [];
   let directThreads = [];
-  let vault = { contacts: [], ignored: [] };
+  let vault = emptyContactsVault();
+  const introActivity = new Map();
+  let selectedDmPeerHash;
+  let dmSearchQuery = '';
   let showIgnored = false;
   let storageNotice = '';
   let posts = [];
@@ -553,15 +557,21 @@ export function communityUi(config, changeBusy, refreshMembership) {
     });
     byId('board-posts').replaceChildren(...(cards.length ? cards : [node('p',
       active ? 'No posts in the selected categories.' : 'Sealed membership and the epoch key unlock the board.', 'hint')]));
+    const counts = computeActivityCounts({ replies, introductions, vault, introActivity });
     const byPost = new Map(posts.map(post => [post.post_id, post]));
     const responses = replies.map(response => {
       const post = byPost.get(response.post_id);
       if (!post) return null;
       const card = node('article', undefined, 'feed-item');
+      const heading = node('div', undefined, 'admin-row-meta');
+      heading.append(node('h3', post.title));
+      if (counts.unreadResponseIds.has(response.response_id)) {
+        heading.append(node('span', 'New', 'badge'));
+      }
       const actions = node('div', undefined, 'actions');
       actions.append(button('Open introduction', () => openIntro(post, response)));
       card.append(
-        node('h3', post.title),
+        heading,
         node('small', 'From ' + moderatedAuthorLabel(response.author), 'muted'),
         node('p', response.text),
         actions,
@@ -678,9 +688,81 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return personas;
   }
 
+  function renderActivityCounters() {
+    const counts = computeActivityCounts({ replies, introductions, vault, introActivity });
+    const boardBadge = byId('badge-board');
+    if (boardBadge) {
+      boardBadge.textContent = counts.boardUnread > 0 ? String(counts.boardUnread) : '';
+      boardBadge.hidden = counts.boardUnread === 0;
+    }
+    const messagesBadge = byId('badge-messages');
+    if (messagesBadge) {
+      messagesBadge.textContent = counts.messagesUnread > 0 ? String(counts.messagesUnread) : '';
+      messagesBadge.hidden = counts.messagesUnread === 0;
+    }
+    return counts;
+  }
+
+  async function persistVaultQuietly(active) {
+    if (!active || client !== active) return;
+    try { await active.saveLocalVault(vault); }
+    catch { /* Unavailable localStorage still keeps read state for the active session. */ }
+  }
+
+  async function markBoardResponsesSeen(active) {
+    const counts = computeActivityCounts({ replies, introductions, vault, introActivity });
+    if (!counts.unreadResponseIds.size) return;
+    vault = {
+      ...vault,
+      seen: {
+        ...vault.seen,
+        responses: [...new Set([...vault.seen.responses, ...counts.unreadResponseIds])],
+      },
+    };
+    await persistVaultQuietly(active);
+    renderActivityCounters();
+  }
+
+  async function markConversationSeen(active, entry, messages, state) {
+    const watermark = conversationWatermark(entry, messages, state);
+    let changed = false;
+    const nextThreads = { ...vault.seen.threads };
+    let nextResponses = vault.seen.responses;
+    if (watermark && nextThreads[entry.id] !== watermark) {
+      nextThreads[entry.id] = watermark;
+      changed = true;
+    }
+    if (entry.kind === ConversationKind.PostIntro && entry.role === 'requester' && entry.response?.response_id
+      && !nextResponses.includes(entry.response.response_id)) {
+      nextResponses = [...nextResponses, entry.response.response_id];
+      changed = true;
+    }
+    if (!changed) return;
+    vault = { ...vault, seen: { responses: nextResponses, threads: nextThreads } };
+    await persistVaultQuietly(active);
+    renderIntroductions();
+  }
+
+  async function refreshIntroStatuses(active, entries) {
+    const activeEntries = entries.filter(entry => !entry.ignored).slice(0, 20);
+    await Promise.allSettled(activeEntries.map(async entry => {
+      const data = entry.kind === ConversationKind.Direct
+        ? entry.intro
+        : active.introduction(entry.post, entry.response);
+      if (!data) return;
+      const state = await active.status(data).catch(error => {
+        if (error.status !== 404) throw error;
+        return {};
+      });
+      if (client !== active) return;
+      const prev = introActivity.get(entry.id);
+      introActivity.set(entry.id, { messages: prev?.messages ?? [], state });
+    }));
+  }
+
   async function loadBoard() {
     const active = client;
-    if (!active) { renderPersona(); renderContacts(); return renderBoard(); }
+    if (!active) { renderPersona(); renderContacts(); renderActivityCounters(); return renderBoard(); }
     const personas = await loadPersonas();
     if (client !== active) return;
     const current = await active.board(personas);
@@ -700,9 +782,14 @@ export function communityUi(config, changeBusy, refreshMembership) {
     replies = received;
     directThreads = dms;
     vault = loadedVault;
+    introductions = buildIntroductionList(posts, replies, responded, directThreads, vault.ignored);
+    await refreshIntroStatuses(active, introductions);
+    if (client !== active) return;
     renderBoard();
     renderContacts();
     updateIntroductions();
+    if (selected === 'board') await markBoardResponsesSeen(active);
+    if (!byId('new-dm-panel')?.hidden) renderNewDmPicker();
   }
 
   function visibleIntroductions() {
@@ -805,24 +892,162 @@ export function communityUi(config, changeBusy, refreshMembership) {
   }
 
   function renderIntroductions() {
+    const counts = renderActivityCounters();
     const visible = visibleIntroductions();
     byId('intro-list').replaceChildren(...visible.map(entry => {
       const row = node('li');
+      const unread = counts.unreadThreadIds.has(entry.id);
       const control = button('', () => {
         if (running) return;
         selectedIntroId = entry.id;
         void run(loadIntro);
-      });
+      }, unread ? 'is-unread' : '');
       control.setAttribute('aria-pressed', entry.id === selectedIntroId);
       const subtitle = entry.kind === ConversationKind.Direct
         ? 'Direct' + (entry.ignored ? ' · Ignored' : '') + ' · ' + entry.preview.slice(0, 140)
         : (entry.role === 'requester' ? 'Requester' : 'Responder')
           + (entry.ignored ? ' · Ignored' : '')
           + ' · With ' + moderatedAuthorLabel(introPeerAuthor(entry)) + ' · ' + entry.preview.slice(0, 140);
-      control.append(node('strong', entry.title), node('small', subtitle));
+      const titleRow = node('span', undefined, 'intro-title-row');
+      if (unread) {
+        const dot = node('span', undefined, 'unread-dot');
+        dot.setAttribute('aria-label', 'Unread');
+        titleRow.append(dot);
+      }
+      titleRow.append(node('strong', entry.title));
+      control.append(titleRow, node('small', subtitle));
       row.append(control);
       return row;
     }));
+  }
+
+  function toggleNewDm(force) {
+    const panel = byId('new-dm-panel');
+    const toggle = byId('toggle-new-dm');
+    if (!panel || !toggle) return;
+    const open = force === undefined ? panel.hidden : force;
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) {
+      dmSearchQuery = '';
+      selectedDmPeerHash = undefined;
+      renderNewDmPicker();
+      byId('dm-peer-search')?.focus();
+    } else {
+      byId('new-dm-body')?.replaceChildren();
+    }
+  }
+
+  function renderNewDmCompose(host, peer) {
+    const active = client;
+    if (!active || !peer) {
+      host.replaceChildren();
+      return;
+    }
+    const form = node('form', undefined, 'stack new-dm-form');
+    form.id = 'new-dm-form';
+    const textField = formText('Direct message to @' + peer.handle, 'text', 2);
+    const area = textField.querySelector('textarea');
+    area.maxLength = 1200;
+    area.placeholder = 'Write an encrypted direct message…';
+    const submit = node('button', 'Send encrypted DM');
+    submit.type = 'submit';
+    form.append(textField, submit);
+    onSubmit(form, async ({ text }) => {
+      await active.sendDirectMessage(peer, text.trim());
+      if (client !== active) return;
+      rememberDmPeer(peer.persona_pk_hash);
+      selectedIntroId = directConversationId(peer.persona_pk_hash);
+      toggleNewDm(false);
+      await loadIntroductions();
+    }, 'Sending encrypted direct message…', 'Direct message sent.');
+    host.replaceChildren(form);
+    area.focus();
+  }
+
+  function renderDmPeerRows(listHost, composeHost) {
+    const savedHashes = new Set(vault.contacts.map(item => item.persona_pk_hash));
+    const existingThreads = new Set(directThreads.map(thread => thread.id));
+    const peers = filterDirectMessagePeers([...personasByHash.values()], dmSearchQuery, savedHashes);
+    if (!peers.length) {
+      const text = dmSearchQuery.trim()
+        ? 'No active handles match "' + dmSearchQuery.trim() + '".'
+        : 'No other active handles in this epoch yet.';
+      listHost.replaceChildren(node('p', text, 'hint'));
+      if (!peers.some(item => item.persona_pk_hash === selectedDmPeerHash)) {
+        selectedDmPeerHash = undefined;
+        composeHost.replaceChildren();
+      }
+      return;
+    }
+    listHost.replaceChildren(...peers.map(peer => {
+      const directId = directConversationId(peer.persona_pk_hash);
+      const hasThread = existingThreads.has(directId);
+      const row = button('', () => {
+        if (hasThread) {
+          selectedIntroId = directId;
+          toggleNewDm(false);
+          void run(async () => {
+            await loadIntro();
+            byId('chat-form')?.querySelector('textarea')?.focus();
+          });
+          return;
+        }
+        selectedDmPeerHash = peer.persona_pk_hash;
+        renderDmPeerRows(listHost, composeHost);
+        renderNewDmCompose(composeHost, peer);
+      }, 'dm-peer-row');
+      row.setAttribute('aria-pressed', String(peer.persona_pk_hash === selectedDmPeerHash));
+      row.append(node('span', '@' + peer.handle));
+      const tags = node('span', undefined, 'dm-peer-tags');
+      if (moderatorHashes.has(peer.persona_pk_hash)) tags.append(node('span', 'Mod', 'mod-tag'));
+      if (savedHashes.has(peer.persona_pk_hash)) tags.append(node('span', 'Saved', 'dm-peer-tag'));
+      if (hasThread) tags.append(node('span', 'Open thread', 'dm-peer-tag'));
+      row.append(tags);
+      return row;
+    }));
+  }
+
+  function renderNewDmPicker() {
+    const body = byId('new-dm-body');
+    if (!body) return;
+    if (!client || !(persona?.status === 'active' && persona.active_in_epoch)) {
+      body.replaceChildren(
+        node('p', 'Claim or activate a handle in Membership first to send direct messages.', 'hint'),
+        button('Manage handle', () => {
+          toggleNewDm(false);
+          select('membership', true);
+        }),
+      );
+      return;
+    }
+    const label = node('label', 'Recipient handle');
+    label.htmlFor = 'dm-peer-search';
+    const search = node('input');
+    search.id = 'dm-peer-search';
+    search.type = 'search';
+    search.placeholder = 'Search active @handles in this epoch…';
+    search.autocomplete = 'off';
+    search.spellcheck = false;
+    search.value = dmSearchQuery;
+    label.append(search);
+    const listHost = node('div', undefined, 'dm-picker-list');
+    listHost.id = 'dm-peer-list';
+    listHost.setAttribute('aria-label', 'Active epoch handles');
+    const composeHost = node('div');
+    composeHost.id = 'new-dm-compose';
+    search.addEventListener('input', () => {
+      dmSearchQuery = search.value;
+      renderDmPeerRows(listHost, composeHost);
+    });
+    body.replaceChildren(label, listHost, composeHost);
+    renderDmPeerRows(listHost, composeHost);
+    if (selectedDmPeerHash) {
+      const selectedPeer = personasByHash.get(selectedDmPeerHash);
+      if (selectedPeer && selectedPeer.status === 'active' && selectedPeer.active_in_epoch) {
+        renderNewDmCompose(composeHost, selectedPeer);
+      }
+    }
   }
 
   async function loadIntroductions() {
@@ -954,6 +1179,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
       state = statusResult;
       chatMessages = introMsgs;
     }
+    if (client !== service || selectedIntroId !== current.id || visibleEpoch !== epoch) return;
+    introActivity.set(current.id, { messages: chatMessages, state });
+    await markConversationSeen(service, current, chatMessages, state);
     if (client !== service || selectedIntroId !== current.id || visibleEpoch !== epoch) return;
 
     const header = node('div', undefined, 'chat-header');
@@ -1108,6 +1336,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
       active ? 'No polls yet.' : 'Sealed membership and the epoch key unlock polls.', 'hint')]));
   }
 
+  byId('toggle-new-dm')?.addEventListener('click', () => toggleNewDm());
+  byId('close-new-dm')?.addEventListener('click', () => toggleNewDm(false));
   byId('toggle-ignored').addEventListener('click', () => {
     showIgnored = !showIgnored;
     updateIntroductions();
@@ -1211,9 +1441,16 @@ export function communityUi(config, changeBusy, refreshMembership) {
       if (isTypingTarget(event.target)) {
         const composerHost = event.target.closest('.inline-composer');
         const insideBoardCompose = Boolean(event.target.closest('#compose-panel'));
+        const insideNewDm = Boolean(event.target.closest('#new-dm-panel'));
         event.target.blur();
         if (composerHost) composerHost.replaceChildren();
         if (insideBoardCompose) toggleCompose(false);
+        if (insideNewDm) toggleNewDm(false);
+        return;
+      }
+      const newDm = byId('new-dm-panel');
+      if (newDm && !newDm.hidden) {
+        toggleNewDm(false);
         return;
       }
       const compose = byId('compose-panel');
@@ -1367,7 +1604,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
       responded = [];
       dmPeers = [];
       directThreads = [];
-      vault = { contacts: [], ignored: [] };
+      vault = emptyContactsVault();
+      introActivity.clear();
+      selectedDmPeerHash = undefined;
+      dmSearchQuery = '';
       showIgnored = false;
       storageNotice = '';
       posts = [];
@@ -1379,6 +1619,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       pendingCursorAction = undefined;
       clearPendingG();
       toggleCompose(false);
+      toggleNewDm(false);
       toggleShortcuts(false);
       replies = [];
       pollVersion = '';
@@ -1393,6 +1634,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       rerollAttempt = 0;
       renderPersona();
       renderContacts();
+      renderActivityCounters();
       byId('toggle-ignored').hidden = true;
       for (const id of ['board-posts', 'board-responses', 'intro-list', 'intro-detail', 'poll-list']) byId(id).replaceChildren();
       select('membership');
@@ -1414,7 +1656,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
       responded = [];
       dmPeers = [];
       directThreads = [];
-      vault = { contacts: [], ignored: [] };
+      vault = emptyContactsVault();
+      introActivity.clear();
+      selectedDmPeerHash = undefined;
+      dmSearchQuery = '';
       showIgnored = false;
       storageNotice = '';
       responseStorageKey = undefined;
@@ -1422,7 +1667,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
       byId('intro-list').replaceChildren();
       introDetail.replaceChildren();
       byId('toggle-ignored').hidden = true;
+      toggleNewDm(false);
       renderContacts();
+      renderActivityCounters();
       if (client) {
         responseStorageKey = respondedStorageKey(config.deploymentId, epoch, authPubkey);
         dmPeersKey = dmPeersStorageKey(config.deploymentId, epoch, authPubkey);
@@ -1450,7 +1697,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       else if (unlocked) {
         if (running) reloadSelected = true;
         else void run(async () => {
-          await loadPersonas();
+          await loadBoard();
           if (selected !== 'membership') reloadSelected = true;
         });
       }

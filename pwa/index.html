@@ -25,8 +25,8 @@
 
       <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
         <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true"><span class="nav-num">1</span> Membership</button>
-        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Board</button>
-        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Messages</button>
+        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Board <span id="badge-board" class="nav-count" aria-label="Unread board responses" hidden></span></button>
+        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Messages <span id="badge-messages" class="nav-count" aria-label="Unread messages" hidden></span></button>
         <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Polls</button>
         <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Admin</button>
       </nav>
@@ -217,10 +217,21 @@
           <h2>Messages</h2>
         </div>
         <div class="view-actions">
+          <button id="toggle-new-dm" type="button" aria-expanded="false" aria-controls="new-dm-panel">+ New message</button>
           <button id="toggle-ignored" type="button" class="ghost compact" hidden>Show ignored</button>
           <button id="refresh-intro" type="button" class="ghost compact">Refresh</button>
         </div>
       </div>
+
+      <section id="new-dm-panel" class="compose-panel new-dm-panel" hidden>
+        <div class="panel-head">
+          <h3>New direct message</h3>
+          <button id="close-new-dm" type="button" class="ghost compact">Close</button>
+        </div>
+        <div class="panel-body">
+          <div id="new-dm-body" class="stack"></div>
+        </div>
+      </section>
 
       <div class="messages-shell">
         <aside class="msg-rail">

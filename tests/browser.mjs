@@ -333,12 +333,16 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await newcomer.getByRole('button', { name: 'Claim handle', exact: true }).click();
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor({ timeout: 60_000 });
     await peerClient.respond({ ...owned, own: false }, 'Attributed private response from kestrel');
+    await page.locator('#tab-introductions').click();
+    await page.locator('#badge-board').waitFor({ state: 'visible' });
     await page.locator('#tab-board').click();
-    await page.locator('#refresh-board:enabled').click();
-    await page.locator('#refresh-board:enabled').waitFor();
+    await page.locator('#lock:enabled').waitFor();
     const kestrelReplyCard = page.locator('#board-responses article').filter({ hasText: 'Attributed private response from kestrel' });
     await kestrelReplyCard.waitFor();
     await kestrelReplyCard.getByText('From @patient-kestrel', { exact: true }).waitFor();
+    await kestrelReplyCard.getByText('New', { exact: true }).waitFor();
+    assert.equal(await page.locator('#badge-board').isVisible(), false);
+    assert.equal(await page.locator('#badge-messages').isVisible(), true);
     await kestrelReplyCard.getByRole('button', { name: 'Open introduction', exact: true }).click();
     await page.locator('#intro-detail').getByText(/Requester · With @patient-kestrel · Epoch 2/u).waitFor();
     await page.locator('#intro-list button').filter({ hasText: 'With @patient-kestrel' }).waitFor();
@@ -346,18 +350,34 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#chat-form textarea').fill('Does Thursday evening work for a quick chat?');
     await page.locator('#chat-form button[type=submit]').click();
     await page.locator('#chat-messages').getByText('Does Thursday evening work for a quick chat?', { exact: true }).waitFor({ timeout: 60_000 });
-    // Direct @handle DM + double-opt-in reveal + local encrypted Contacts vault + Ignore/Restore.
+    // Start a brand-new direct @handle DM from Messages using the searchable @handle picker.
     const kestrelPersona = (await peerClient.personas()).find(item => item.handle === 'patient-kestrel');
     const quietPersona = (await aliceClient.personas()).find(item => item.handle === 'quiet-foundry');
     assert(kestrelPersona && quietPersona);
-    await aliceClient.sendDirectMessage(kestrelPersona, 'Direct ping from quiet-foundry');
+    await page.locator('#toggle-new-dm').click();
+    await page.locator('#dm-peer-search').fill('kestrel');
+    assert.equal(await page.locator('#dm-peer-list button').filter({ hasText: '@quiet-foundry' }).count(), 0);
+    const kestrelOption = page.locator('#dm-peer-list button').filter({ hasText: '@patient-kestrel' });
+    await kestrelOption.waitFor();
+    await kestrelOption.click();
+    await page.screenshot({ path: join(outputDir, 'messages-new-dm.png'), fullPage: true });
+    await page.locator('#new-dm-form textarea').fill('Direct ping from quiet-foundry');
+    await page.locator('#new-dm-form button[type=submit]').click();
+    await page.locator('#chat-messages').getByText('Direct ping from quiet-foundry', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await page.locator('#new-dm-panel').isVisible(), false);
+    // Peer replies while Alice is on Board -> local unread counter lights up on Messages tab, then clears when read.
+    await page.locator('#tab-board').click();
+    await page.locator('#lock:enabled').waitFor();
     await peerClient.sendDirectMessage(quietPersona, 'Reply from patient-kestrel');
+    await page.locator('#refresh-board:enabled').click();
+    await page.locator('#badge-messages').waitFor({ state: 'visible' });
     await page.locator('#tab-introductions').click();
     const dmBtn = page.locator('#intro-list button').filter({ hasText: '@patient-kestrel' }).filter({ hasText: 'Direct' });
     await dmBtn.waitFor();
     await dmBtn.click();
     await page.locator('#chat-messages').getByText('Direct ping from quiet-foundry', { exact: true }).waitFor();
     await page.locator('#chat-messages').getByText('Reply from patient-kestrel', { exact: true }).waitFor();
+    assert.equal(await dmBtn.locator('.unread-dot').count(), 0);
     const [dmThreadPeer] = await peerClient.directMessages();
     const [dmThreadAlice] = await aliceClient.directMessages();
     assert(dmThreadPeer.intro && dmThreadAlice.intro);
