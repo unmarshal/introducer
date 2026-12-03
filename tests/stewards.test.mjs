@@ -210,11 +210,11 @@ import { startStewards } from '../stewards/server.mjs';
   assert.equal(verifyDirectMessage('sample', 2, attackerKey.persona_pk_hash, msgRow, validDm, inactiveAuthors).state,
     MessageVerificationState.Invalid);
   assert.deepEqual(parseContactsVault({
-    contacts: [{ id: '1', handle: 'cedar-harbor', contact: '  alice@example.com  ', note: 'mentor', epoch: 2, savedAt: 10 },
-      { id: '1', contact: 'duplicate' }, { id: '2', contact: '   ' }],
+    contacts: [{ persona_pk_hash: key.persona_pk_hash, handle: '  Cedar-Harbor ', contact: 'should-be-stripped' },
+      { persona_pk_hash: key.persona_pk_hash, handle: 'duplicate' }, { persona_pk_hash: 'bad', handle: 'nope' }],
     ignored: ['direct:aa', 'direct:aa', 123, ''],
   }), {
-    contacts: [{ id: '1', handle: 'cedar-harbor', contact: 'alice@example.com', note: 'mentor', sourceTitle: '', epoch: 2, savedAt: 10 }],
+    contacts: [{ persona_pk_hash: key.persona_pk_hash, handle: 'cedar-harbor' }],
     ignored: ['direct:aa'],
   });
 }

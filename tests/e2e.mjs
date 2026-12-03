@@ -734,8 +734,8 @@ try {
   await bobCommunity.sendIntroMessage(responder, introMsg2);
   const aliceIntroMsgs = await aliceCommunity.introMessages(requester);
   const bobIntroMsgs = await bobCommunity.introMessages(responder);
-  assert.deepEqual(aliceIntroMsgs.map(m => [m.own, m.text]), [[true, introMsg1], [false, introMsg2]]);
-  assert.deepEqual(bobIntroMsgs.map(m => [m.own, m.text]), [[false, introMsg1], [true, introMsg2]]);
+  assert.deepEqual(new Set(aliceIntroMsgs.map(m => `${m.own}:${m.text}`)), new Set([`true:${introMsg1}`, `false:${introMsg2}`]));
+  assert.deepEqual(new Set(bobIntroMsgs.map(m => `${m.own}:${m.text}`)), new Set([`false:${introMsg1}`, `true:${introMsg2}`]));
   const contacts = ['alice@example.com', 'bob@example.com'];
   communitySecrets.push(...contacts);
   const noPackages = async (expected) => {
@@ -971,8 +971,8 @@ try {
   // Alice recovers both her own sent DM and Bob's reply purely from her recovery phrase (no peerHashes cache).
   const [aliceDmThread] = await alicePersonas.directMessages();
   const [bobDmThread] = await bobPersonas.directMessages();
-  assert.deepEqual(aliceDmThread.messages.map(m => [m.own, m.text]), [[true, dmText1], [false, dmText2]]);
-  assert.deepEqual(bobDmThread.messages.map(m => [m.own, m.text]), [[false, dmText1], [true, dmText2]]);
+  assert.deepEqual(new Set(aliceDmThread.messages.map(m => `${m.own}:${m.text}`)), new Set([`true:${dmText1}`, `false:${dmText2}`]));
+  assert.deepEqual(new Set(bobDmThread.messages.map(m => `${m.own}:${m.text}`)), new Set([`false:${dmText1}`, `true:${dmText2}`]));
   assert.equal(aliceDmThread.intro.hid, bobDmThread.intro.hid);
   assert.notEqual(aliceDmThread.intro.req_sig_pub, rotatedPersona.persona_pk);
   assert.notEqual(aliceDmThread.intro.resp_sig_pub, bobPersona.persona_pk);

@@ -362,10 +362,14 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#intro-detail').getByRole('button', { name: 'Reveal contact', exact: true }).waitFor();
     await page.locator('#intro-detail').getByRole('button', { name: 'Reveal contact', exact: true }).click();
     await page.locator('#intro-detail .contact-value').getByText('kestrel@signal.example', { exact: true }).waitFor();
-    await page.locator('#intro-detail').getByRole('button', { name: 'Save to Contacts', exact: true }).click();
-    await page.locator('#contacts-list').getByText('kestrel@signal.example', { exact: true }).waitFor();
+    assert.equal(await page.locator('#intro-detail').getByRole('button', { name: 'Copy contact', exact: true }).isVisible(), true);
+    // Save only the @handle (never real-world contact details) into local encrypted Contacts.
+    await page.locator('#intro-detail').getByRole('button', { name: 'Save @patient-kestrel', exact: true }).click();
+    await page.locator('#contacts-list').getByText('@patient-kestrel', { exact: true }).waitFor();
+    assert.equal((await page.locator('#contacts-list').textContent()).includes('kestrel@signal.example'), false);
+    assert.equal(await page.locator('#contacts-list').getByRole('button', { name: 'Message', exact: true }).isEnabled(), true);
     await page.locator('#contacts-count').getByText('1 contact', { exact: true }).waitFor();
-    // Verify saved contact is encrypted in localStorage (no plaintext email or handle).
+    // Verify saved handles are encrypted in localStorage and contain zero real-world contact details.
     const vaultRaw = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('proxeny-vault:')));
     assert.equal(vaultRaw.length, 1);
     assert(!vaultRaw[0][1].includes('kestrel@signal.example'));

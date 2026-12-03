@@ -727,19 +727,22 @@ export function communityUi(config, changeBusy, refreshMembership) {
     await loadIntro();
   }
 
-  async function saveContactToVault(record) {
+  async function saveHandleContact(peerAuthor) {
     const active = client;
-    if (!active) return;
-    const filtered = vault.contacts.filter(item => item.id !== record.id);
-    vault = { ...vault, contacts: [record, ...filtered] };
+    if (!active || !peerAuthor?.persona_pk_hash || !peerAuthor.handle) return;
+    const filtered = vault.contacts.filter(item => item.persona_pk_hash !== peerAuthor.persona_pk_hash);
+    vault = {
+      ...vault,
+      contacts: [{ persona_pk_hash: peerAuthor.persona_pk_hash, handle: peerAuthor.handle }, ...filtered],
+    };
     await active.saveLocalVault(vault);
     renderContacts();
   }
 
-  async function removeContactFromVault(contactId) {
+  async function removeContactFromVault(personaPkHash) {
     const active = client;
     if (!active) return;
-    vault = { ...vault, contacts: vault.contacts.filter(item => item.id !== contactId) };
+    vault = { ...vault, contacts: vault.contacts.filter(item => item.persona_pk_hash !== personaPkHash) };
     await active.saveLocalVault(vault);
     renderContacts();
   }
@@ -749,39 +752,44 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const count = vault.contacts.length;
     byId('contacts-count').textContent = count + (count === 1 ? ' contact' : ' contacts');
     if (!count) {
-      list.replaceChildren(node('p', 'No saved contacts yet. Reveal a double-opt-in introduction to save a peer’s contact details locally.', 'hint'));
+      list.replaceChildren(node('p', 'No saved handles yet. Save a @handle from any conversation to message them quickly later.', 'hint'));
       return;
     }
     list.replaceChildren(...vault.contacts.map(item => {
+      const live = personasByHash.get(item.persona_pk_hash);
       const card = node('article', undefined, 'contact-card');
       const head = node('div', undefined, 'contact-card-head');
-      const title = node('div');
-      const contextParts = [
-        item.sourceTitle && item.sourceTitle !== '@' + item.handle ? item.sourceTitle : '',
-        item.epoch ? 'Epoch ' + item.epoch : '',
-      ].filter(Boolean);
-      title.append(
-        node('strong', item.handle ? '@' + item.handle : 'Anonymous'),
-        node('span', contextParts.length ? ' · ' + contextParts.join(' · ') : '', 'muted'),
-      );
+      const title = node('div', undefined, 'admin-row-meta');
+      const handleLabel = live ? moderatedAuthorLabel(live) : '@' + item.handle;
+      title.append(node('strong', handleLabel));
+      if (!live || !live.active_in_epoch) {
+        title.append(node('span', 'Not active this epoch', 'muted'));
+      }
       const actions = node('div', undefined, 'actions');
-      const confirmHost = node('div', undefined, 'actions inline-confirmation');
+      const host = node('div', undefined, 'inline-composer');
+      const canMessage = Boolean(live && live.status === 'active' && live.active_in_epoch && !live.own);
+      const messageBtn = button('Message', () => {
+        const directId = directConversationId(item.persona_pk_hash);
+        if (directThreads.some(thread => thread.id === directId)) {
+          selectedIntroId = directId;
+          void run(loadIntro);
+          return;
+        }
+        directMessageForm(live, host);
+      });
+      messageBtn.disabled = !canMessage;
       actions.append(
-        button('Copy', () => void run(async () => {
-          await navigator.clipboard.writeText(item.contact);
-        }, '', 'Contact copied.')),
+        messageBtn,
         button('Remove', () => {
-          confirmHost.replaceChildren(
-            node('span', 'Remove this saved contact?'),
-            button('Confirm remove', () => void run(() => removeContactFromVault(item.id), 'Removing contact…', 'Contact removed.'), 'danger compact'),
-            button('Cancel', () => confirmHost.replaceChildren()),
+          host.replaceChildren(
+            node('span', 'Remove @' + item.handle + ' from saved contacts?'),
+            button('Confirm remove', () => void run(() => removeContactFromVault(item.persona_pk_hash), 'Removing contact…', 'Contact removed.'), 'danger compact'),
+            button('Cancel', () => host.replaceChildren()),
           );
         }, 'danger compact'),
       );
       head.append(title, actions);
-      card.append(head, node('p', item.contact, 'contact-value'));
-      if (item.note) card.append(node('small', item.note, 'muted'));
-      card.append(confirmHost);
+      card.append(head, host);
       return card;
     }));
   }
@@ -861,19 +869,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const value = node('p', undefined, 'contact-value');
       value.hidden = true;
       let revealedContact = '';
-      const saveContact = button('Save to Contacts', () => void run(async () => {
-        await saveContactToVault({
-          id: data.hid,
-          handle: peerAuthor?.handle ?? '',
-          contact: revealedContact,
-          sourceTitle: title,
-          epoch,
-          savedAt: Math.floor(Date.now() / 1000),
-        });
-        saveContact.textContent = 'Saved ✓';
-        saveContact.disabled = true;
-      }, 'Saving contact locally…', 'Saved to local encrypted Contacts.'));
-      saveContact.hidden = true;
+      const copyContact = button('Copy contact', () => void run(async () => {
+        await navigator.clipboard.writeText(revealedContact);
+      }, '', 'Contact copied. Save it in Signal or your contacts app, then click Acknowledge and delete.'));
+      copyContact.hidden = true;
       const acknowledge = button('Acknowledge and delete', () => void run(async () => {
         await service.ack(data);
         await loadIntro();
@@ -884,12 +883,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
         value.textContent = revealedContact;
         value.hidden = false;
         reveal.hidden = true;
-        saveContact.hidden = false;
-        saveContact.disabled = false;
+        copyContact.hidden = false;
         acknowledge.disabled = false;
       }));
-      actions.append(reveal, saveContact, acknowledge);
-      host.append(node('p', 'Both members accepted.', 'hint'), actions, value);
+      actions.append(reveal, copyContact, acknowledge);
+      host.append(node('p', 'Both members accepted. Copy their contact details to Signal or your address book, then acknowledge to wipe the package.', 'hint'), actions, value);
     }
   }
 
@@ -931,14 +929,25 @@ export function communityUi(config, changeBusy, refreshMembership) {
       ? 'Direct message · With ' + peerLabel + ' · Epoch ' + epoch
       : (current.role === 'requester' ? 'Requester' : 'Responder') + ' · With ' + peerLabel + ' · Epoch ' + epoch;
     heading.append(node('h3', current.title), node('p', subtitle, 'muted'));
-    header.append(
-      heading,
+    const headerActions = node('div', undefined, 'actions');
+    if (peerAuthor?.persona_pk_hash && !peerAuthor.own) {
+      const alreadySaved = vault.contacts.some(item => item.persona_pk_hash === peerAuthor.persona_pk_hash);
+      const saveBtn = button(alreadySaved ? 'Handle saved ✓' : 'Save @' + peerAuthor.handle, () => void run(async () => {
+        await saveHandleContact(peerAuthor);
+        saveBtn.textContent = 'Handle saved ✓';
+        saveBtn.disabled = true;
+      }, 'Saving handle…', '@' + peerAuthor.handle + ' saved to contacts.'));
+      saveBtn.disabled = alreadySaved;
+      headerActions.append(saveBtn);
+    }
+    headerActions.append(
       button(current.ignored ? 'Restore' : 'Ignore', () => void run(
         () => toggleIgnoreConversation(current.id),
         'Updating conversation…',
         current.ignored ? 'Conversation restored.' : 'Conversation ignored.',
       )),
     );
+    header.append(heading, headerActions);
     introDetail.append(header);
 
     const thread = node('div', undefined, 'chat-thread');

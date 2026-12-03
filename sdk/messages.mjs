@@ -183,21 +183,16 @@ export function parseContactsVault(raw) {
     return { contacts: [], ignored: [] };
   }
   const contacts = [];
-  const seenIds = new Set();
+  const seenHashes = new Set();
   if (Array.isArray(raw.contacts)) {
     for (const item of raw.contacts) {
       if (!item || typeof item !== 'object') continue;
-      if (typeof item.id !== 'string' || !item.id || seenIds.has(item.id)) continue;
-      if (!isNonEmptyText(item.contact)) continue;
-      seenIds.add(item.id);
+      if (!isHex(item.persona_pk_hash, 32) || seenHashes.has(item.persona_pk_hash)) continue;
+      if (!isNonEmptyText(item.handle)) continue;
+      seenHashes.add(item.persona_pk_hash);
       contacts.push({
-        id: item.id,
-        handle: typeof item.handle === 'string' ? item.handle : '',
-        contact: item.contact.trim(),
-        note: typeof item.note === 'string' ? item.note.trim().slice(0, 240) : '',
-        sourceTitle: typeof item.sourceTitle === 'string' ? item.sourceTitle.slice(0, 160) : '',
-        epoch: Number.isSafeInteger(item.epoch) && item.epoch > 0 ? item.epoch : null,
-        savedAt: Number.isSafeInteger(item.savedAt) && item.savedAt > 0 ? item.savedAt : 0,
+        persona_pk_hash: item.persona_pk_hash,
+        handle: item.handle.trim().toLowerCase().slice(0, 24),
       });
     }
   }
