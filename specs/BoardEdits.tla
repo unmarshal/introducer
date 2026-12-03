@@ -50,6 +50,12 @@ MutePersona ==
     /\ personaStatus' = "muted"
     /\ UNCHANGED <<activeEpoch, revision, hidden>>
 
+\* Steward unmutes a muted persona (burned personas remain permanently terminal).
+UnmutePersona ==
+    /\ personaStatus = "muted"
+    /\ personaStatus' = "active"
+    /\ UNCHANGED <<activeEpoch, revision, hidden>>
+
 \* Owner permanently burns their persona (from active or muted).
 BurnPersona ==
     /\ personaStatus \in {"active", "muted"}
@@ -67,6 +73,7 @@ Next ==
     \/ AuthorDelete
     \/ StewardHide
     \/ MutePersona
+    \/ UnmutePersona
     \/ BurnPersona
     \/ AdvanceEpoch
 

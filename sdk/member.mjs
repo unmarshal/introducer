@@ -198,6 +198,7 @@ export function adminClient(config, entropy, fetcher) {
       return call('hide', { epoch: activeEpoch, object_type: objectType, object_id: objectId });
     },
     adminMutePersona: persona_pk_hash => call('mute-persona', { persona_pk_hash }),
+    adminUnmutePersona: persona_pk_hash => call('unmute-persona', { persona_pk_hash }),
     adminMintGrant: options => call('grants/mint', options),
     adminRevokeAdmin: pseudonym_id => call('admins/revoke', { pseudonym_id }),
   };

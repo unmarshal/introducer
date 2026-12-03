@@ -91,6 +91,8 @@ export const modHideSigValue = (D, epoch, objectType, objectId, timestamp, nonce
   ['proxeny-mod-hide-v1', D, String(epoch), objectType, objectId, String(timestamp), nonce];
 export const modMuteSigValue = (D, epoch, targetPersonaPkHash, timestamp, nonce) =>
   ['proxeny-mod-mute-v1', D, String(epoch), targetPersonaPkHash, String(timestamp), nonce];
+export const modUnmuteSigValue = (D, epoch, targetPersonaPkHash, timestamp, nonce) =>
+  ['proxeny-mod-unmute-v1', D, String(epoch), targetPersonaPkHash, String(timestamp), nonce];
 
 export const ResponseAttributionState = Object.freeze({
   Anonymous: 'anonymous',

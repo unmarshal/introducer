@@ -31,6 +31,11 @@ MuteActor ==
     /\ actorStatus' = "muted"
     /\ UNCHANGED <<activeEpoch, actorRole, actorInEpoch, targetRole, targetStatus, modActions, modMutes>>
 
+UnmuteActor ==
+    /\ actorStatus = "muted"
+    /\ actorStatus' = "active"
+    /\ UNCHANGED <<activeEpoch, actorRole, actorInEpoch, targetRole, targetStatus, modActions, modMutes>>
+
 BurnActor ==
     /\ actorStatus \in {"active", "muted"}
     /\ actorStatus' = "burned"
@@ -65,8 +70,17 @@ ModMuteTarget ==
     /\ targetStatus' = "muted"
     /\ UNCHANGED <<activeEpoch, actorRole, actorStatus, actorInEpoch, targetRole, modActions>>
 
-Next == GrantMod \/ RevokeMod \/ MuteActor \/ BurnActor \/ AdvanceEpoch
-        \/ ActivateActorInEpoch \/ ModHide \/ ModMuteTarget
+ModUnmuteTarget ==
+    /\ CanModerate
+    /\ targetRole = "member"
+    /\ targetStatus = "muted"
+    /\ modActions < 2
+    /\ modActions' = modActions + 1
+    /\ targetStatus' = "active"
+    /\ UNCHANGED <<activeEpoch, actorRole, actorStatus, actorInEpoch, targetRole, modMutes>>
+
+Next == GrantMod \/ RevokeMod \/ MuteActor \/ UnmuteActor \/ BurnActor \/ AdvanceEpoch
+        \/ ActivateActorInEpoch \/ ModHide \/ ModMuteTarget \/ ModUnmuteTarget
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==

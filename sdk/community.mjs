@@ -5,7 +5,7 @@ import {
 import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
-  personaBurnSigValue, parsePersonaRecord, modHideSigValue, modMuteSigValue,
+  personaBurnSigValue, parsePersonaRecord, modHideSigValue, modMuteSigValue, modUnmuteSigValue,
   ResponseAttributionState, responsePersonaSigValue, verifyResponsePersona,
 } from './persona.mjs';
 import {
@@ -408,6 +408,19 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       const nonce = hex(randomBytes(16));
       const signature = signValue(key.seed, modMuteSigValue(D, epoch, targetPersonaPkHash, timestamp, nonce));
       return await api(config.directoryUrl, '/api/mod/mute-persona', {
+        epoch, persona_pk_hash: targetPersonaPkHash, persona_pk: key.persona_pk, timestamp, nonce, signature,
+      }, fetcher);
+    } finally { key.seed.fill(0); }
+  }
+
+  async function modUnmutePersona(persona, targetPersonaPkHash) {
+    requireValue(config.directoryUrl, 'Community server is not configured');
+    const key = ownPersonaKey(persona);
+    try {
+      const timestamp = Math.floor(Date.now() / 1000);
+      const nonce = hex(randomBytes(16));
+      const signature = signValue(key.seed, modUnmuteSigValue(D, epoch, targetPersonaPkHash, timestamp, nonce));
+      return await api(config.directoryUrl, '/api/mod/unmute-persona', {
         epoch, persona_pk_hash: targetPersonaPkHash, persona_pk: key.persona_pk, timestamp, nonce, signature,
       }, fetcher);
     } finally { key.seed.fill(0); }
@@ -1211,6 +1224,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     moderators,
     modHide,
     modMutePersona,
+    modUnmutePersona,
     myPersona,
     claimPersona,
     activatePersona,

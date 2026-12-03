@@ -7,8 +7,9 @@ use proxeny_core::{
     Rejection,
     protocol::persona::{
         EpochPresence, MutePersonaRequest, PersonaActivation, PersonaBurn, PersonaBurnDecision,
-        PersonaClaim, PersonaMuteDecision, PersonaStatus, decide_persona_activation,
-        decide_persona_burn, decide_persona_mute, decide_persona_post,
+        PersonaClaim, PersonaMuteDecision, PersonaStatus, PersonaUnmuteDecision,
+        decide_persona_activation, decide_persona_burn, decide_persona_mute, decide_persona_post,
+        decide_persona_unmute,
     },
     protocol::{
         self, Deposit, Envelope, Intro, IntroAction, IntroParty, ReadTokenHeader, Role,
@@ -270,6 +271,23 @@ impl Community<'_> {
         }
         tx.commit()?;
         Ok(json!({"persona_pk_hash": hash, "status": "muted"}))
+    }
+
+    pub fn unmute_persona(&mut self, body: &Value) -> Result<Value> {
+        let request = MutePersonaRequest::parse(body)?;
+        let hash = request.persona_pk_hash.as_str();
+        let tx = immediate(self.db)?;
+        match decide_persona_unmute(persona_status(&tx, hash)?)? {
+            PersonaUnmuteDecision::TransitionToActive => {
+                tx.execute(
+                    "UPDATE personas SET status = 'active' WHERE persona_pk_hash = ?",
+                    [hash],
+                )?;
+            }
+            PersonaUnmuteDecision::AlreadyActive => {}
+        }
+        tx.commit()?;
+        Ok(json!({"persona_pk_hash": hash, "status": "active"}))
     }
 
     pub fn poll_vote(

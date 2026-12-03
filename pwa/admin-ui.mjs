@@ -284,6 +284,22 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership }) {
         return row;
       });
     byId('admin-moderators').replaceChildren(...(modRows.length ? modRows : [node('p', 'No moderators.', 'hint')]));
+    const mutedRows = personas
+      .filter(item => item.status === 'muted')
+      .map(item => {
+        const row = node('div', undefined, 'feed-item moderation-item');
+        row.append(
+          node('p', '@' + item.handle),
+          button('Unmute', () => confirm(
+            byId('admin-mod-confirm'),
+            'Unmute @' + item.handle + '?',
+            () => admin.adminUnmutePersona(item.persona_pk_hash),
+            'Handle unmuted.',
+          )),
+        );
+        return row;
+      });
+    byId('admin-muted')?.replaceChildren(...(mutedRows.length ? mutedRows : [node('p', 'No muted handles.', 'hint')]));
     byId('admin-mod-note').textContent = community ? '' : 'Handles become available after enrollment and sealing.';
   }
 
@@ -388,9 +404,9 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership }) {
       selectedShares = new Set();
       openedEscrow = [];
       for (const id of [
-        'admin-qr-cards', 'admin-members', 'admin-moderators', 'admin-batches', 'admin-directory',
+        'admin-qr-cards', 'admin-members', 'admin-moderators', 'admin-muted', 'admin-batches', 'admin-directory',
         'admin-revealed', 'admin-epoch-confirm', 'admin-invite-confirm', 'admin-member-confirm', 'admin-mod-confirm',
-      ]) byId(id).replaceChildren();
+      ]) byId(id)?.replaceChildren();
       byId('admin-shares').replaceChildren(node('legend', 'Demo steward shares', 'sr-only'));
       delete byId('admin-shares').dataset.deployment;
       byId('admin-promotion-link').value = '';

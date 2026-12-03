@@ -302,21 +302,35 @@ export function communityUi(config, changeBusy, refreshMembership) {
       () => memberRole === 'admin'
         ? admin.adminHide({ epoch: objectEpoch, objectType, objectId })
         : active.modHide(actor, { objectType, objectId })), 'secondary compact mod-control'));
-    if (author?.status !== 'active') return;
+    if (!author || (author.status !== 'active' && author.status !== 'muted')) return;
+    const isSelf = Boolean(author.own || (actor && author.persona_pk_hash === actor.persona_pk_hash));
     if (memberRole === 'admin') {
-      const isMod = moderatorHashes.has(author.persona_pk_hash);
-      const label = isMod ? 'Revoke mod' : 'Make mod';
-      footer.append(button(label, () => confirm(label.toLowerCase(), () => isMod
-        ? admin.adminRevokeModerator(author.persona_pk_hash)
-        : admin.adminGrantModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
-      footer.append(button('Mute @' + author.handle, () => confirm('mute',
-        () => admin.adminMutePersona(author.persona_pk_hash)), 'secondary compact mod-control'));
+      if (author.status === 'active') {
+        const isMod = moderatorHashes.has(author.persona_pk_hash);
+        const label = isMod ? 'Revoke mod' : 'Make mod';
+        footer.append(button(label, () => confirm(label.toLowerCase(), () => isMod
+          ? admin.adminRevokeModerator(author.persona_pk_hash)
+          : admin.adminGrantModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
+      }
+      if (isSelf) return;
+      if (author.status === 'active') {
+        footer.append(button('Mute @' + author.handle, () => confirm('mute',
+          () => admin.adminMutePersona(author.persona_pk_hash)), 'secondary compact mod-control'));
+      } else {
+        footer.append(button('Unmute @' + author.handle, () => confirm('unmute',
+          () => admin.adminUnmutePersona(author.persona_pk_hash)), 'secondary compact mod-control'));
+      }
       return;
     }
-    if (author.persona_pk_hash === actor.persona_pk_hash) return;
+    if (isSelf) return;
     if (moderatorHashes.has(author.persona_pk_hash)) return;
-    footer.append(button('Mute @' + author.handle, () => confirm('mute',
-      () => active.modMutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
+    if (author.status === 'active') {
+      footer.append(button('Mute @' + author.handle, () => confirm('mute',
+        () => active.modMutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
+    } else {
+      footer.append(button('Unmute @' + author.handle, () => confirm('unmute',
+        () => active.modUnmutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
+    }
   }
 
   function deleteConfirmation(host, action, label) {

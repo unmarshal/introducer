@@ -335,10 +335,10 @@ fn assert_transition(prev: &ModelState, curr: &ModelState) {
         if prev_status == "burned" {
             assert_eq!(next_status, "burned", "BurnIsTerminal");
         }
-        if prev_status == "muted" {
+        if prev_status != "active" && next_status == "active" {
             assert!(
-                matches!(next_status, "muted" | "burned"),
-                "MuteNeverUnmutes"
+                matches!(prev_status, "unclaimed" | "muted"),
+                "UnmuteRequiresMuted"
             );
         }
     }
@@ -774,8 +774,18 @@ fn real_sqlite_trace_passes_tlc_trace_validation() -> Result<()> {
         .commit()?;
     record(&harness, &mut trace)?;
 
-    // 8. Stewards mute Alice's H2; Alice burns muted H2 permanently.
+    // 8. Stewards mute Alice's H2, unmute it back to active, mute it again, then Alice burns muted H2 permanently.
     let hash_a1 = harness.fixture["pkHashes"]["Alice:1"].clone();
+    harness
+        .community()
+        .mute_persona(&json!({"persona_pk_hash": hash_a1}))?;
+    record(&harness, &mut trace)?;
+
+    harness
+        .community()
+        .unmute_persona(&json!({"persona_pk_hash": hash_a1}))?;
+    record(&harness, &mut trace)?;
+
     harness
         .community()
         .mute_persona(&json!({"persona_pk_hash": hash_a1}))?;
@@ -783,6 +793,15 @@ fn real_sqlite_trace_passes_tlc_trace_validation() -> Result<()> {
 
     let burn_a1 = harness.fixture["burns"]["Alice:1"].clone();
     harness.community().burn_persona(&burn_a1)?;
+    record(&harness, &mut trace)?;
+
+    // Unmuting a permanently burned persona must fail.
+    assert!(
+        harness
+            .community()
+            .unmute_persona(&json!({"persona_pk_hash": hash_a1}))
+            .is_err()
+    );
     record(&harness, &mut trace)?;
 
     if Command::new("tlc").arg("-h").output().is_err() {

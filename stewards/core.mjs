@@ -277,6 +277,20 @@ export function decideModMuteTarget(target) {
   }
 }
 
+export function decideModUnmuteTarget(target) {
+  demand(target, 'Persona not found', 404);
+  switch (target.status) {
+    case PersonaLifecycle.Muted:
+      return { action: 'unmute' };
+    case PersonaLifecycle.Active:
+      throw new HttpError(409, 'Persona is already active');
+    case PersonaLifecycle.Burned:
+      throw new HttpError(409, 'Persona is burned');
+    default:
+      throw new HttpError(502, 'Invalid persona status');
+  }
+}
+
 export const DirectoryRole = Object.freeze({ Member: 'member', Admin: 'admin' });
 export const AdminGrantStatus = Object.freeze({ Open: 'open', Claimed: 'claimed' });
 export const AdminGrantAction = Object.freeze({ Noop: 'noop', Grant: 'grant' });

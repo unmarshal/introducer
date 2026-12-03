@@ -164,6 +164,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/admin/seal", route(Seal))
         .route("/v1/admin/hide", route(Hide))
         .route("/v1/admin/mute-persona", route(MutePersona))
+        .route("/v1/admin/unmute-persona", route(UnmutePersona))
         .route("/v1/personas/claim", route(ClaimPersona))
         .route("/v1/personas/activate", route(ActivatePersona))
         .route("/v1/personas/burn", route(BurnPersona))
@@ -194,6 +195,7 @@ enum Route {
     Seal,
     Hide,
     MutePersona,
+    UnmutePersona,
     ClaimPersona,
     ActivatePersona,
     BurnPersona,
@@ -218,9 +220,11 @@ impl Route {
             | Self::IntroDeposit
             | Self::IntroductionAction(_)
             | Self::PollVote => Access::ClientWrite,
-            Self::RegisterEpoch | Self::Seal | Self::Hide | Self::MutePersona => {
-                Access::StewardWrite
-            }
+            Self::RegisterEpoch
+            | Self::Seal
+            | Self::Hide
+            | Self::MutePersona
+            | Self::UnmutePersona => Access::StewardWrite,
         }
     }
 }
@@ -348,6 +352,7 @@ fn handle_route(app: &App, route: Route, access: Access, request: &RequestData) 
         Route::Seal => community.seal(&request.json()?),
         Route::Hide => community.hide(&request.json()?),
         Route::MutePersona => community.mute_persona(&request.json()?),
+        Route::UnmutePersona => community.unmute_persona(&request.json()?),
         Route::ClaimPersona => community
             .claim_persona(&request.json()?, now, |_| Ok(()))?
             .commit(),

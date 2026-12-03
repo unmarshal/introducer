@@ -14,8 +14,8 @@ import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mj
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
   decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest, parseMutePersonaRequest, summarizeEpochSeal } from './core.mjs';
 import { ModRole, PersonaLifecycle, parseModActor, parseModHideRequest, parseModMuteRequest,
-  parseModeratorGrant, decideModHide, decideModMute, decideModMuteTarget, requireModTimestamp } from './core.mjs';
-import { modHideSigValue, modMuteSigValue } from '../sdk/persona.mjs';
+  parseModeratorGrant, decideModHide, decideModMute, decideModMuteTarget, decideModUnmuteTarget, requireModTimestamp } from './core.mjs';
+import { modHideSigValue, modMuteSigValue, modUnmuteSigValue } from '../sdk/persona.mjs';
 import { DirectoryRole, AdminGrantAction, parseCommunityAdminEnvelope, parseMintAdminGrantPayload,
   parseClaimAdminRequest, parseRevokeAdminPayload, decideCommunityAdminAction, decideRevokeAdmin, decideClaimAdminGrant, decideRevokeMemberStanding } from './core.mjs';
 import { loadAdminKey } from './admin-key.mjs';
@@ -93,6 +93,7 @@ const PUBLIC_DIRECTORY_ROUTES = new Map([
   ['/api/directory/moderators', 'GET'],
   ['/api/mod/hide', 'POST'],
   ['/api/mod/mute-persona', 'POST'],
+  ['/api/mod/unmute-persona', 'POST'],
 ]);
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -294,6 +295,16 @@ export async function startStewards({
     return callCoordinator('/admin/mute-persona', { persona_pk_hash });
   }
 
+  async function handleModUnmute(body) {
+    const request = parseModMuteRequest(body);
+    const { epoch, persona_pk_hash, timestamp, nonce } = request;
+    consumeModCredentials(request, modUnmuteSigValue(D, epoch, persona_pk_hash, timestamp, nonce));
+    const { actor, personas } = await modContext(request);
+    decideModMute({ ...actor, targetPkHash: persona_pk_hash, targetRole: moderatorRole(persona_pk_hash) });
+    decideModUnmuteTarget(personas.find(row => row.persona_pk_hash === persona_pk_hash));
+    return callCoordinator('/admin/unmute-persona', { persona_pk_hash });
+  }
+
   const isAdmin = key => Boolean(db.prepare('SELECT 1 FROM admins WHERE auth_pubkey = ?').get(key));
   const activeAdminCount = () => countActiveAdmins(db);
 
@@ -435,6 +446,7 @@ export async function startStewards({
       case '/api/admin/moderators/revoke': return handleRevokeModerator(payload);
       case '/api/admin/hide': return callCoordinator('/admin/hide', parseHideRequest(payload));
       case '/api/admin/mute-persona': return callCoordinator('/admin/mute-persona', parseMutePersonaRequest(payload));
+      case '/api/admin/unmute-persona': return callCoordinator('/admin/unmute-persona', parseMutePersonaRequest(payload));
       case '/api/admin/grants/mint': return handleMintAdminGrant(payload);
       case '/api/admin/admins/revoke': return revokeAdmin(db, parseRevokeAdminPayload(payload).pseudonym_id);
       default: throw new HttpError(404, 'Unknown admin route');
@@ -724,6 +736,7 @@ export async function startStewards({
         const body = await readJson(req);
         if (path === '/api/mod/hide') return send(res, await handleModHide(body));
         if (path === '/api/mod/mute-persona') return send(res, await handleModMute(body));
+        if (path === '/api/mod/unmute-persona') return send(res, await handleModUnmute(body));
         if (path === '/api/directory/claim-admin') return send(res, handleClaimAdmin(body));
         if (path === '/api/directory/claim') return send(res, handleClaim(body));
         if (path === '/api/directory/challenge') return send(res, handleChallenge(body));

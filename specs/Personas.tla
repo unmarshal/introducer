@@ -77,6 +77,13 @@ Mute(k) ==
     /\ UNCHANGED <<activeEpoch, personaHandle, claimedHandles,
                    usedSlots, epochPersonas, posts>>
 
+\* Stewards unmute a muted persona (burned personas remain permanently terminal).
+Unmute(k) ==
+    /\ personaStatus[k] = "muted"
+    /\ personaStatus' = [personaStatus EXCEPT ![k] = "active"]
+    /\ UNCHANGED <<activeEpoch, personaHandle, claimedHandles,
+                   usedSlots, epochPersonas, posts>>
+
 \* Member posts under their active, epoch-activated persona.
 Post(m, g) ==
     LET k == [member |-> m, gen |-> g]
@@ -102,6 +109,7 @@ Next ==
     \/ \E m \in Members, g \in Gens, s \in Slots : Activate(m, g, s)
     \/ \E m \in Members, g \in Gens : Burn(m, g)
     \/ \E k \in PersonaKeys : Mute(k)
+    \/ \E k \in PersonaKeys : Unmute(k)
     \/ \E m \in Members, g \in Gens : Post(m, g)
     \/ AdvanceEpoch
 
@@ -146,8 +154,10 @@ HandlesNeverChangeOnceAssigned ==
 BurnIsTerminal ==
     [][\A k \in PersonaKeys : personaStatus[k] = "burned" => personaStatus'[k] = "burned"]_vars
 
-MuteNeverUnmutes ==
-    [][\A k \in PersonaKeys : personaStatus[k] = "muted" => personaStatus'[k] \in {"muted", "burned"}]_vars
+UnmuteRequiresMuted ==
+    [][\A k \in PersonaKeys :
+        (personaStatus[k] # "active" /\ personaStatus'[k] = "active")
+            => personaStatus[k] \in {"unclaimed", "muted"}]_vars
 
 NewPostRequiresActiveStatus ==
     [][\A p \in posts' \ posts : personaStatus[p.key] = "active"]_vars

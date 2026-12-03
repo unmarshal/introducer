@@ -353,6 +353,23 @@ pub const fn decide_persona_mute(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersonaUnmuteDecision {
+    TransitionToActive,
+    AlreadyActive,
+}
+
+pub const fn decide_persona_unmute(
+    status: Option<PersonaStatus>,
+) -> Result<PersonaUnmuteDecision, Rejection> {
+    match status {
+        None => Err(Rejection::new(404, "Persona not found")),
+        Some(PersonaStatus::Muted) => Ok(PersonaUnmuteDecision::TransitionToActive),
+        Some(PersonaStatus::Active) => Ok(PersonaUnmuteDecision::AlreadyActive),
+        Some(PersonaStatus::Burned) => Err(Rejection::new(409, "Persona is burned")),
+    }
+}
+
 pub fn decide_persona_post(
     status: Option<PersonaStatus>,
     presence: EpochPresence,
@@ -528,6 +545,22 @@ mod tests {
         );
         assert_eq!(
             decide_persona_mute(Some(Burned)),
+            Err(Rejection::new(409, "Persona is burned"))
+        );
+        assert_eq!(
+            decide_persona_unmute(None),
+            Err(Rejection::new(404, "Persona not found"))
+        );
+        assert_eq!(
+            decide_persona_unmute(Some(Muted)),
+            Ok(PersonaUnmuteDecision::TransitionToActive)
+        );
+        assert_eq!(
+            decide_persona_unmute(Some(Active)),
+            Ok(PersonaUnmuteDecision::AlreadyActive)
+        );
+        assert_eq!(
+            decide_persona_unmute(Some(Burned)),
             Err(Rejection::new(409, "Persona is burned"))
         );
         for status in [Active, Burned, Muted] {

@@ -313,6 +313,15 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await targetCard.locator('.post-meta').filter({ hasText: '@willow-anchor (muted)' }).waitFor();
     assert.equal((await peerClient.personas()).find(row => row.persona_pk_hash === target.persona_pk_hash).status, 'muted');
     assert.equal(await targetCard.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).count(), 0);
+    // Moderator can also unmute a muted non-moderator inline and re-mute them.
+    await targetCard.getByRole('button', { name: 'Unmute @willow-anchor', exact: true }).click();
+    await targetCard.getByRole('button', { name: 'Confirm unmute', exact: true }).click();
+    await targetCard.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).waitFor();
+    assert.equal((await peerClient.personas()).find(row => row.persona_pk_hash === target.persona_pk_hash).status, 'active');
+    await targetCard.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).click();
+    await targetCard.getByRole('button', { name: 'Confirm mute', exact: true }).click();
+    await targetCard.locator('.post-meta').filter({ hasText: '@willow-anchor (muted)' }).waitFor();
+    assert.equal((await peerClient.personas()).find(row => row.persona_pk_hash === target.persona_pk_hash).status, 'muted');
     await targetCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Hide', exact: true }).click();
     await targetCard.locator(':scope > .inline-composer').getByRole('button', { name: 'Confirm hide', exact: true }).click();
     await targetCard.waitFor({ state: 'detached' });
@@ -639,9 +648,16 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await bobPage.locator('#renew').click();
     await bobPage.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
 
+    // Admin cannot mute themselves on their own attributed posts.
+    const adminOwnPost = await aliceClient.postBoard({ category: config.categories[0], title: 'Admin own self-check',
+      body: 'Verify admins never see a self-mute button.', attribution: 'persona' });
     const adminPost = await peerClient.postBoard({ category: config.categories[0], title: 'Admin inline actions',
       body: 'An attributed post for role management.', attribution: 'persona' });
     await page.locator('#tab-board').click();
+    const adminOwnCard = page.locator('#board-posts article').filter({ hasText: 'Admin own self-check' });
+    await adminOwnCard.locator('.post-toggle').click();
+    assert.equal(await adminOwnCard.getByRole('button', { name: 'Mute @quiet-foundry', exact: true }).count(), 0);
+    await aliceClient.deleteBoard((await aliceClient.board()).find(row => row.post_id === adminOwnPost.post_id));
     const adminCard = page.locator('#board-posts article').filter({ hasText: 'Admin inline actions' });
     await adminCard.locator('.post-toggle').click();
     await adminCard.getByRole('button', { name: 'Make mod', exact: true }).click();
@@ -650,7 +666,15 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.match(await adminCard.textContent(), /@patient-kestrel/u);
     assert.equal(await adminCard.getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).isVisible(), true);
     assert.equal(await page.locator('#persona-bar .mod-tag').count(), 0);
+    // Admin mutes @patient-kestrel inline, then unmutes from Admin -> Muted handles.
+    await adminCard.getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).click();
+    await adminCard.getByRole('button', { name: 'Confirm mute', exact: true }).click();
+    await adminCard.locator('.post-meta').filter({ hasText: '@patient-kestrel (muted)' }).waitFor();
     await page.locator('#tab-admin').click();
+    await page.locator('#admin-muted').getByText('@patient-kestrel', { exact: true }).waitFor();
+    await page.locator('#admin-muted').getByRole('button', { name: 'Unmute', exact: true }).click();
+    await page.locator('#admin-mod-confirm').getByRole('button', { name: 'Confirm', exact: true }).click();
+    await page.getByText('Handle unmuted.', { exact: true }).waitFor();
     await page.locator('#admin-moderators').getByText('@patient-kestrel', { exact: true }).waitFor();
     await page.locator('#admin-mint-grant input[name=label]').fill('Second admin');
     await page.locator('#admin-mint-grant button').click();

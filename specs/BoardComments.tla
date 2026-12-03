@@ -40,6 +40,11 @@ MutePersona ==
     /\ personaStatus' = "muted"
     /\ UNCHANGED <<activeEpoch, revision, visibility, threadTag, visibleCount>>
 
+UnmutePersona ==
+    /\ personaStatus = "muted"
+    /\ personaStatus' = "active"
+    /\ UNCHANGED <<activeEpoch, revision, visibility, threadTag, visibleCount>>
+
 BurnPersona ==
     /\ personaStatus \in {"active", "muted"}
     /\ personaStatus' = "burned"
@@ -50,7 +55,7 @@ AdvanceEpoch ==
     /\ activeEpoch' = 2
     /\ UNCHANGED <<revision, visibility, personaStatus, threadTag, visibleCount>>
 
-Next == Edit \/ AuthorDelete \/ StewardHide \/ MutePersona \/ BurnPersona \/ AdvanceEpoch
+Next == Edit \/ AuthorDelete \/ StewardHide \/ MutePersona \/ UnmutePersona \/ BurnPersona \/ AdvanceEpoch
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
