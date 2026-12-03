@@ -8,7 +8,7 @@ import {
 import { createStewards, parseQuorumPolicy, parseStewardQuorum, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
 import {
   announce, CLIENT_ORIGIN, COORDINATOR_ORIGIN, cors, demand, DEPLOYMENT, fields, HttpError,
-  listen, openDb, readJson, send, transaction, validated,
+  listen, openDb, readJson, send, sendConditional, transaction, validated,
 } from '../sdk/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
@@ -734,11 +734,15 @@ export async function startStewards({
       }
 
       if (PUBLIC_DIRECTORY_ROUTES.has(path)) {
-        if (cors(req, res, { origins: [clientOrigin], methods: [PUBLIC_DIRECTORY_ROUTES.get(path)] })) {
+        const method = PUBLIC_DIRECTORY_ROUTES.get(path);
+        const corsOptions = method === 'GET'
+          ? { origins: [clientOrigin], methods: [method], headers: ['Content-Type', 'If-None-Match'], exposeHeaders: ['ETag'] }
+          : { origins: [clientOrigin], methods: [method] };
+        if (cors(req, res, corsOptions)) {
           return;
         }
-        if (path === '/api/directory/status') return send(res, { active_epoch: getActiveEpoch() });
-        if (path === '/api/directory/moderators') return send(res, { moderators: listModerators() });
+        if (path === '/api/directory/status') return sendConditional(req, res, { active_epoch: getActiveEpoch() });
+        if (path === '/api/directory/moderators') return sendConditional(req, res, { moderators: listModerators() });
         const body = await readJson(req);
         if (path === '/api/mod/hide') return send(res, await handleModHide(body));
         if (path === '/api/mod/mute-persona') return send(res, await handleModMute(body));

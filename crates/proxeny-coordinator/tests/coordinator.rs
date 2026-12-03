@@ -374,6 +374,46 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
         assert_eq!(posts.as_array().unwrap().len(), 1);
         assert_eq!(posts[0]["post_id"], id);
 
+        // Conditional GET (ETag / If-None-Match) returns 304 on unchanged reads without bypassing auth.
+        let first_board = service
+            .call(
+                request(Method::GET, "/v1/epochs/1/board", CLIENT)
+                    .header("X-Proxeny-Read-Token", "ab".repeat(32))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(first_board.status(), StatusCode::OK);
+        assert_eq!(
+            first_board.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "ETag"
+        );
+        let board_etag = first_board.headers()[header::ETAG].to_str()?.to_owned();
+
+        let cached_board = service
+            .call(
+                request(Method::GET, "/v1/epochs/1/board", CLIENT)
+                    .header("X-Proxeny-Read-Token", "ab".repeat(32))
+                    .header(header::IF_NONE_MATCH, &board_etag)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(cached_board.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached_board.headers()[header::ETAG], board_etag);
+        assert!(
+            to_bytes(cached_board.into_body(), 64 * 1024)
+                .await?
+                .is_empty()
+        );
+
+        let unauth_cached = service
+            .call(
+                request(Method::GET, "/v1/epochs/1/board", CLIENT)
+                    .header(header::IF_NONE_MATCH, &board_etag)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(unauth_cached.status(), StatusCode::UNAUTHORIZED);
+
         admin(
             &service,
             &steward,
@@ -385,14 +425,18 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
             StatusCode::OK,
         )
         .await?;
-        assert_eq!(
-            community_read(
-                &service,
-                "/v1/epochs/1/board",
-                &"ab".repeat(32),
-                StatusCode::OK
+        let invalidated = service
+            .call(
+                request(Method::GET, "/v1/epochs/1/board", CLIENT)
+                    .header("X-Proxeny-Read-Token", "ab".repeat(32))
+                    .header(header::IF_NONE_MATCH, &board_etag)
+                    .body(Body::empty())?,
             )
-            .await?,
+            .await?;
+        assert_eq!(invalidated.status(), StatusCode::OK);
+        assert_ne!(invalidated.headers()[header::ETAG], board_etag);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(invalidated.into_body(), 64 * 1024).await?)?,
             json!([])
         );
         Ok(())
@@ -597,7 +641,7 @@ fn gates_community_reads_and_keeps_public_audits_open() -> Result<()> {
             assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
             assert_eq!(
                 preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
-                "Content-Type"
+                proxeny_coordinator::transport::ALLOWED_PUBLIC_READ_HEADERS
             );
         }
         Ok(())

@@ -148,3 +148,5 @@ CREATE INDEX IF NOT EXISTS polls_by_epoch ON polls (epoch, created_at, poll_id);
 
 CREATE INDEX IF NOT EXISTS board_comments_by_epoch ON board_comments (epoch, created_at, comment_id);
 CREATE INDEX IF NOT EXISTS board_comments_by_tag ON board_comments (epoch, thread_tag, created_at, comment_id);
+CREATE INDEX IF NOT EXISTS persona_epochs_by_persona ON persona_epochs (persona_pk_hash, epoch);
+CREATE INDEX IF NOT EXISTS votes_by_poll_option ON votes (epoch, poll_id, option_index);

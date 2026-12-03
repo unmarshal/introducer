@@ -24,9 +24,13 @@ export const messageHash = (D, epoch, kind, payloadDigest) =>
 export const voteMessage = (D, epoch, pollId, optionIndex) =>
   signal(['intro-vote-v1', D, String(epoch), pollId, String(optionIndex)]);
 
+function isNodeRuntime() {
+  return import.meta.url.startsWith('file:') && Boolean(globalThis.process?.getBuiltinModule);
+}
+
 function artifactPath(extension) {
   const file = 'artifacts/semaphore-16.' + extension;
-  if (import.meta.url.startsWith('file:') && globalThis.process?.getBuiltinModule) {
+  if (isNodeRuntime()) {
     const directory = globalThis.process.env.PROXENY_ZK_ARTIFACTS;
     if (directory !== undefined) {
       return globalThis.process.getBuiltinModule('node:path').resolve(directory, 'semaphore-16.' + extension);
@@ -36,13 +40,55 @@ function artifactPath(extension) {
   return './' + file;
 }
 
+let browserArtifactsPromise;
+
+async function fetchArtifactBytes(url) {
+  const response = await fetch(url, { credentials: 'omit', redirect: 'error' });
+  requireValue(response.ok, 'Unable to load proof artifact');
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function resolveArtifacts() {
+  if (isNodeRuntime()) {
+    return { wasm: artifactPath('wasm'), zkey: artifactPath('zkey') };
+  }
+  if (!browserArtifactsPromise) {
+    browserArtifactsPromise = Promise.all([
+      fetchArtifactBytes(artifactPath('wasm')),
+      fetchArtifactBytes(artifactPath('zkey')),
+    ]).then(([wasm, zkey]) => ({ wasm, zkey })).catch(error => {
+      browserArtifactsPromise = undefined;
+      throw error;
+    });
+  }
+  return browserArtifactsPromise;
+}
+
+export function prewarmZkArtifacts() {
+  if (isNodeRuntime()) return;
+  void resolveArtifacts().catch(() => {
+    // Background warm-up is best-effort; proveMembership retries on demand.
+  });
+}
+
+const groupCache = new Map();
+
+function cachedGroup(D, epoch, members) {
+  const key = [D, epoch, members.length, members[0] ?? '', members.at(-1) ?? ''].join(':');
+  let group = groupCache.get(key);
+  if (group) return group;
+  group = new Group(members);
+  if (groupCache.size >= 4) groupCache.delete(groupCache.keys().next().value);
+  groupCache.set(key, group);
+  return group;
+}
+
 export async function proveMembership(entropy, D, epoch, members, message, scope) {
   const identity = membershipIdentity(entropy, D, epoch);
-  const group = new Group(members);
+  const group = cachedGroup(D, epoch, members);
   requireValue(group.indexOf(identity.commitment) >= 0, 'Membership is absent from the sealed epoch');
-  return generateProof(identity, group, message, scope, ZK_DEPTH, {
-    wasm: artifactPath('wasm'), zkey: artifactPath('zkey'),
-  });
+  const artifacts = await resolveArtifacts();
+  return generateProof(identity, group, message, scope, ZK_DEPTH, artifacts);
 }
 
 export { verifyProof };

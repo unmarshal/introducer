@@ -170,12 +170,14 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await card.locator('.post-toggle').getAttribute('aria-expanded'), 'false');
     await card.locator('.post-toggle').click();
     await page.getByText('No replies yet.', { exact: true }).waitFor();
-    // Private response is triggered by clicking the author handle/label instead of a separate long action button.
+    // Private response lives inside the author's @handle / Anonymous person menu, never on the post footer;
+    // Open introduction lives strictly in Messages.
     assert.equal(await card.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
     await card.locator('.handle-trigger').click();
     await card.locator('textarea').fill('A private outgoing response');
     await card.getByRole('button', { name: 'Send encrypted response' }).click();
-    await card.getByRole('button', { name: 'Open introduction' }).waitFor({ timeout: 60_000 });
+    await page.getByText(/Response sent/u).waitFor({ timeout: 60_000 });
+    assert.equal(await card.locator(':scope > .outline-footer').getByRole('button', { name: 'Open introduction' }).count(), 0);
     assert.match(await page.locator('#community-status').textContent(), /Response sent/u);
     // Collapsible thread controls, anonymous nested replies, edits and deleted-parent stubs.
     await card.getByRole('button', { name: 'Reply', exact: true }).click();
@@ -220,8 +222,11 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await card.locator('.thread-rail').count(), 0);
     await card.locator('.post-toggle').click();
     await card.getByText('[deleted]', { exact: true }).waitFor();
-    await card.getByRole('button', { name: 'Open introduction' }).click();
+    // Open introduction never appears on the board; outgoing responses open in the Messages tab.
+    assert.equal(await card.getByRole('button', { name: 'Open introduction' }).count(), 0);
+    await page.locator('#tab-introductions').click();
     await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 4);
+    await page.locator('#intro-list button').filter({ hasText: peerPost.title }).click();
     await page.locator('#intro-detail h3').getByText(peerPost.title, { exact: true }).waitFor();
     const saved = await page.evaluate(() => Object.entries(sessionStorage).filter(([key]) => key.startsWith('proxeny-responses:')));
     assert.equal(saved.length, 1);
@@ -294,13 +299,18 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('.post-meta').filter({ hasText: '@cedar-harbor · Mod' }).first().waitFor();
     const targetReply = targetCard.locator('[data-comment-id="' + targetComment.comment_id + '"]');
     await targetReply.locator('.comment-toggle').click();
-    await targetReply.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).waitFor();
+    // Person actions live inside the @handle menu, never cluttering the post/comment footer.
+    assert.equal(await targetReply.locator(':scope > .outline-footer').getByRole('button', { name: 'Mute @willow-anchor', exact: true }).count(), 0);
+    assert.equal(await targetCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Mute @willow-anchor', exact: true }).count(), 0);
+    await targetReply.locator(':scope > .outline-footer .handle-trigger').click();
+    await targetReply.locator('.person-menu').getByRole('button', { name: 'Mute @willow-anchor', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Mute @cedar-harbor', exact: true }).count(), 0);
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
     await page.screenshot({ path: join(outputDir, 'moderator-controls-mobile.png'), fullPage: true });
     await page.setViewportSize({ width: 1100, height: 850 });
     await page.screenshot({ path: join(outputDir, 'moderator-controls.png'), fullPage: true });
+    await targetReply.locator('.person-menu').getByRole('button', { name: 'Close', exact: true }).click();
     await targetReply.getByRole('button', { name: 'Hide', exact: true }).click();
     await targetReply.getByRole('button', { name: 'Cancel', exact: true }).click();
     assert.equal((await aliceClient.comments(targetRow)).length, 2);
@@ -308,18 +318,22 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await targetReply.getByRole('button', { name: 'Confirm hide', exact: true }).click();
     await targetReply.waitFor({ state: 'detached' });
     assert(!(await aliceClient.comments(targetRow)).some(row => row.comment_id === targetComment.comment_id));
-    await targetCard.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).click();
-    await targetCard.getByRole('button', { name: 'Confirm mute', exact: true }).click();
+    await targetCard.locator(':scope > .outline-footer .handle-trigger').click();
+    await targetCard.locator(':scope > .inline-composer .person-menu').getByRole('button', { name: 'Mute @willow-anchor', exact: true }).click();
+    await targetCard.locator(':scope > .inline-composer .person-menu').getByRole('button', { name: 'Confirm mute', exact: true }).click();
     await targetCard.locator('.post-meta').filter({ hasText: '@willow-anchor (muted)' }).waitFor();
     assert.equal((await peerClient.personas()).find(row => row.persona_pk_hash === target.persona_pk_hash).status, 'muted');
     assert.equal(await targetCard.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).count(), 0);
-    // Moderator can also unmute a muted non-moderator inline and re-mute them.
-    await targetCard.getByRole('button', { name: 'Unmute @willow-anchor', exact: true }).click();
-    await targetCard.getByRole('button', { name: 'Confirm unmute', exact: true }).click();
-    await targetCard.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).waitFor();
+    // Moderator can also unmute a muted non-moderator via their @handle menu and re-mute them.
+    await targetCard.locator(':scope > .outline-footer .handle-trigger').click();
+    await targetCard.locator(':scope > .inline-composer .person-menu').getByRole('button', { name: 'Unmute @willow-anchor', exact: true }).click();
+    await targetCard.locator(':scope > .inline-composer .person-menu').getByRole('button', { name: 'Confirm unmute', exact: true }).click();
+    await targetCard.locator('.post-meta').filter({ hasText: '@willow-anchor (muted)' }).waitFor({ state: 'detached' });
+    await targetCard.locator('.post-meta').filter({ hasText: 'Hiring · @willow-anchor' }).waitFor();
     assert.equal((await peerClient.personas()).find(row => row.persona_pk_hash === target.persona_pk_hash).status, 'active');
-    await targetCard.getByRole('button', { name: 'Mute @willow-anchor', exact: true }).click();
-    await targetCard.getByRole('button', { name: 'Confirm mute', exact: true }).click();
+    await targetCard.locator(':scope > .outline-footer .handle-trigger').click();
+    await targetCard.locator(':scope > .inline-composer .person-menu').getByRole('button', { name: 'Mute @willow-anchor', exact: true }).click();
+    await targetCard.locator(':scope > .inline-composer .person-menu').getByRole('button', { name: 'Confirm mute', exact: true }).click();
     await targetCard.locator('.post-meta').filter({ hasText: '@willow-anchor (muted)' }).waitFor();
     assert.equal((await peerClient.personas()).find(row => row.persona_pk_hash === target.persona_pk_hash).status, 'muted');
     await targetCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Hide', exact: true }).click();
@@ -500,7 +514,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await attributedCardOnAlice.getByRole('button', { name: 'Message @patient-kestrel', exact: true }).count(), 0);
     await attributedCardOnAlice.locator('.handle-trigger').filter({ hasText: '@patient-kestrel' }).click();
     await attributedCardOnAlice.locator('.private-contact-form select[name=channel]').waitFor();
-    await attributedCardOnAlice.locator('.private-contact-form').getByRole('button', { name: 'Cancel', exact: true }).click();
+    await attributedCardOnAlice.locator('.person-menu').getByRole('button', { name: 'Close', exact: true }).click();
+    assert.equal(await attributedCardOnAlice.locator('.person-menu').count(), 0);
     await editedCard.getByRole('button', { name: 'Delete', exact: true }).click();
     await editedCard.getByRole('button', { name: 'Confirm delete', exact: true }).click();
     await newcomer.getByText('Deleted.', { exact: true }).waitFor();
@@ -655,27 +670,34 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await bobPage.locator('#renew').click();
     await bobPage.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
 
-    // Admin cannot mute themselves on their own attributed posts.
+    // Admin cannot mute or revoke mod on themselves (even if also a mod), and all person actions live inside @handle menu.
     const adminOwnPost = await aliceClient.postBoard({ category: config.categories[0], title: 'Admin own self-check',
-      body: 'Verify admins never see a self-mute button.', attribution: 'persona' });
+      body: 'Verify admins never see self-mute or self-revoke-mod.', attribution: 'persona' });
     const adminPost = await peerClient.postBoard({ category: config.categories[0], title: 'Admin inline actions',
       body: 'An attributed post for role management.', attribution: 'persona' });
     await page.locator('#tab-board').click();
     const adminOwnCard = page.locator('#board-posts article').filter({ hasText: 'Admin own self-check' });
     await adminOwnCard.locator('.post-toggle').click();
+    assert.equal(await adminOwnCard.locator('.handle-trigger').count(), 0);
     assert.equal(await adminOwnCard.getByRole('button', { name: 'Mute @quiet-foundry', exact: true }).count(), 0);
+    assert.equal(await adminOwnCard.getByRole('button', { name: 'Make mod', exact: true }).count(), 0);
+    assert.equal(await adminOwnCard.getByRole('button', { name: 'Revoke mod', exact: true }).count(), 0);
     await aliceClient.deleteBoard((await aliceClient.board()).find(row => row.post_id === adminOwnPost.post_id));
     const adminCard = page.locator('#board-posts article').filter({ hasText: 'Admin inline actions' });
     await adminCard.locator('.post-toggle').click();
-    await adminCard.getByRole('button', { name: 'Make mod', exact: true }).click();
-    await adminCard.getByRole('button', { name: 'Confirm make mod', exact: true }).click();
-    await adminCard.getByRole('button', { name: 'Revoke mod', exact: true }).waitFor();
-    assert.match(await adminCard.textContent(), /@patient-kestrel/u);
-    assert.equal(await adminCard.getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).isVisible(), true);
+    assert.equal(await adminCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Make mod', exact: true }).count(), 0);
+    assert.equal(await adminCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).count(), 0);
+    await adminCard.locator(':scope > .outline-footer .handle-trigger').click();
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Make mod', exact: true }).click();
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Confirm make mod', exact: true }).click();
+    await adminCard.locator('.post-meta').filter({ hasText: '@patient-kestrel · Mod' }).waitFor();
+    await adminCard.locator(':scope > .outline-footer .handle-trigger').click();
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Revoke mod', exact: true }).waitFor();
+    assert.equal(await adminCard.locator('.person-menu').getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).isVisible(), true);
     assert.equal(await page.locator('#persona-bar .mod-tag').count(), 0);
-    // Admin mutes @patient-kestrel inline, then unmutes from Admin -> Muted handles.
-    await adminCard.getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).click();
-    await adminCard.getByRole('button', { name: 'Confirm mute', exact: true }).click();
+    // Admin mutes @patient-kestrel from their @handle menu, then unmutes from Admin -> Muted handles.
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).click();
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Confirm mute', exact: true }).click();
     await adminCard.locator('.post-meta').filter({ hasText: '@patient-kestrel (muted)' }).waitFor();
     await page.locator('#tab-admin').click();
     await page.locator('#admin-muted').getByText('@patient-kestrel', { exact: true }).waitFor();

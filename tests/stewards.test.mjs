@@ -493,6 +493,56 @@ import { startStewards } from '../stewards/server.mjs';
   for (const bad of ['', '   ', sampleCode, '#invite=short', '#admin=zzzz', 'https://community.example/#other=' + sampleCode]) {
     assert.equal(parseRedemptionCode(bad), null);
   }
+
+  const { availablePersonActions, isSelfAuthor, PersonActionKind } = await import('../pwa/author-actions.mjs');
+  const selfHash = '11'.repeat(32);
+  const peerHash = '22'.repeat(32);
+  const modHash = '33'.repeat(32);
+  const selfActor = { persona_pk_hash: selfHash, handle: 'unmarshal', status: 'active', active_in_epoch: true };
+  const selfAuthor = { persona_pk_hash: selfHash, handle: 'unmarshal', status: 'active', own: true };
+  const peerActive = { persona_pk_hash: peerHash, handle: 'ash-ridge', status: 'active', own: false };
+  const peerMuted = { persona_pk_hash: peerHash, handle: 'ash-ridge', status: 'muted', own: false };
+  const otherMod = { persona_pk_hash: modHash, handle: 'other-mod', status: 'active', own: false };
+  const modSet = new Set([selfHash, modHash]);
+
+  // Self-targeted moderation (including admin who is also a mod) is always empty.
+  assert.equal(isSelfAuthor({ author: selfAuthor, actor: selfActor }), true);
+  assert.deepEqual(availablePersonActions({
+    author: selfAuthor, actor: selfActor, memberRole: 'admin', moderatorHashes: modSet, hasPost: true, postOwn: true, peerKnown: true,
+  }), []);
+  assert.deepEqual(availablePersonActions({
+    author: { ...selfAuthor, own: false }, actor: selfActor, memberRole: 'admin', moderatorHashes: modSet, hasPost: false, peerKnown: true,
+  }), []);
+
+  // Admin viewing another active non-mod post (Open introduction never appears on Boards).
+  assert.deepEqual(availablePersonActions({
+    author: peerActive, actor: selfActor, memberRole: 'admin', moderatorHashes: modSet, hasPost: true, peerKnown: true,
+  }), [
+    PersonActionKind.PrivateResponse,
+    PersonActionKind.DirectMessage,
+    PersonActionKind.GrantModerator,
+    PersonActionKind.MutePersona,
+  ]);
+
+  // Admin viewing another mod vs muted member.
+  assert.deepEqual(availablePersonActions({
+    author: otherMod, actor: selfActor, memberRole: 'admin', moderatorHashes: modSet, hasPost: false, peerKnown: true,
+  }), [
+    PersonActionKind.DirectMessage,
+    PersonActionKind.RevokeModerator,
+    PersonActionKind.MutePersona,
+  ]);
+  assert.deepEqual(availablePersonActions({
+    author: peerMuted, actor: selfActor, memberRole: 'admin', moderatorHashes: modSet, hasPost: false, peerKnown: true,
+  }), [PersonActionKind.UnmutePersona]);
+
+  // Active moderator viewing non-mod vs another mod.
+  assert.deepEqual(availablePersonActions({
+    author: peerActive, actor: selfActor, memberRole: 'member', moderatorHashes: modSet, hasPost: false, peerKnown: true,
+  }), [PersonActionKind.DirectMessage, PersonActionKind.MutePersona]);
+  assert.deepEqual(availablePersonActions({
+    author: otherMod, actor: selfActor, memberRole: 'member', moderatorHashes: modSet, hasPost: false, peerKnown: true,
+  }), [PersonActionKind.DirectMessage]);
 }
 {
   const {
@@ -1321,7 +1371,18 @@ console.log('Existing directory invite-schema migration passed');
     assert.equal(service.db.prepare('SELECT COUNT(*) AS n FROM moderators').get().n, 1);
     await role('grant', peer.persona_pk_hash);
     const hashes = [actor.persona_pk_hash, peer.persona_pk_hash].sort();
-    assert.deepEqual((await call('/api/directory/moderators')).moderators, hashes);
+    const modResp1 = await fetch(service.url + '/api/directory/moderators', { headers: { Origin: clientOrigin } });
+    assert.equal(modResp1.status, 200);
+    const modEtag = modResp1.headers.get('etag');
+    assert(modEtag && modEtag.startsWith('"') && modEtag.endsWith('"'));
+    assert.equal(modResp1.headers.get('access-control-expose-headers'), 'ETag');
+    assert.deepEqual((await modResp1.json()).moderators, hashes);
+    const modResp304 = await fetch(service.url + '/api/directory/moderators', {
+      headers: { Origin: clientOrigin, 'If-None-Match': modEtag },
+    });
+    assert.equal(modResp304.status, 304);
+    assert.equal(modResp304.headers.get('etag'), modEtag);
+    assert.equal(await modResp304.text(), '');
     assert.deepEqual((await modAdmin.adminContent()).moderators, hashes);
     await assert.rejects(role('grant', 'ff'.repeat(32)), { status: 403 });
     await assert.rejects(role('grant', 'bad'), { status: 400 });

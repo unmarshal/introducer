@@ -27,8 +27,8 @@ use crate::{
     storage::{self, Clock, Community, Identity, ReadKind},
     transport::{
         self, Access, CorsOriginPolicy, OriginCheck, RequestData, RoutePath, allowed_origin,
-        blocking_response, check_method, error_response, health, mailbox_tag, path_epoch,
-        preflight, route_not_found, value_response, with_cors,
+        blocking_response, check_method, conditional_value_response, error_response, health,
+        mailbox_tag, path_epoch, preflight, route_not_found, value_response, with_cors,
     },
 };
 
@@ -283,9 +283,16 @@ async fn serve_route(app: Arc<App>, route: Route, request: Request) -> Response 
     }
     let method = access.method();
     let request = RequestData::read(request, &method).await;
-    let response =
-        blocking_response(move || value_response(handle_route(&app, route, access, &request)))
-            .await;
+    let response = blocking_response(move || {
+        let result = handle_route(&app, route, access, &request);
+        match access {
+            Access::PublicRead(_) | Access::CommunityRead => {
+                conditional_value_response(&request.headers, result)
+            }
+            Access::ClientWrite | Access::StewardWrite => value_response(result),
+        }
+    })
+    .await;
     with_cors(response, origin)
 }
 

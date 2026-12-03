@@ -604,6 +604,26 @@ code, .mono {
   gap: 12px;
 }
 
+.person-menu {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2, var(--surface));
+  padding: 12px;
+}
+
+.person-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.person-mod-actions {
+  margin-top: 0;
+}
+
 .view-head {
   display: flex;
   flex-wrap: wrap;

@@ -3,7 +3,8 @@ import {
 } from '../sdk/crypto.mjs';
 import {
   api, ApiError, adminClient, claimAdminGrant, extractAdminGrantCode, claimInvite, extractInviteCode,
-  parseRedemptionCode, RedemptionCodeKind, checkMembership, enrollMember, getManifest, issueMember, lookupMember,
+  parseRedemptionCode, RedemptionCodeKind, checkMembershipConditional, enrollMember,
+  getManifestConditional, issueMember, lookupMember,
 } from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
 import { trustManifest } from '../sdk/history.mjs';
@@ -35,6 +36,9 @@ let passkeyStorageKey;
 let sessionKey;
 let community;
 let communityEpoch;
+let manifestCache;
+const snapshotCache = new Map();
+let zkPrewarmed = false;
 const LandingState = Object.freeze({
   Pending: 'pending',
   Settled: 'settled',
@@ -192,6 +196,8 @@ function lock() {
   boardKeys.clear();
   handleSalt = undefined;
   communityEpoch = undefined;
+  manifestCache = undefined;
+  snapshotCache.clear();
   memberRole = 'member';
   community.lock();
   redeemedEpoch = null;
@@ -277,15 +283,34 @@ async function pinRoster(manifest) {
     if (saved !== 'retry') return saved === 'saved';
   }
 }
-async function checkAndPin(manifest, epoch, material = entropy) {
+async function checkAndPin(manifest, epoch, material = entropy, { closed = false } = {}) {
+  const epochMeta = manifest.epochs.find(entry => entry.epoch === epoch);
+  const cached = snapshotCache.get(epoch);
+  // Closed epochs cannot accept new admissions; once verified and pinned, skip re-fetch and replay.
+  if (closed && cached && epochMeta && cached.fingerprint === epochMeta.fingerprint && cached.persisted) {
+    return { epoch, ...cached.verified, persisted: true };
+  }
   const key = manifest.D + ':epoch:' + epoch;
   for (;;) {
     const previous = await readPin(pins, key);
     const pin = previous === null ? null : JSON.parse(previous);
     if (previous !== null && !pin) throw new Error('Invalid saved checkpoint.');
-    const result = await checkMembership(config, manifest, material, epoch, pin);
-    const saved = await savePin(pins, key, previous, JSON.stringify(result.checkpoint));
-    if (saved !== 'retry') return { epoch, ...result, persisted: saved === 'saved' };
+    const result = await checkMembershipConditional(config, manifest, material, epoch, pin, cached);
+    const nextCheckpoint = JSON.stringify(result.checkpoint);
+    const unchangedPin = previous === nextCheckpoint && cached?.persisted;
+    const saved = unchangedPin ? 'saved' : await savePin(pins, key, previous, nextCheckpoint);
+    if (saved !== 'retry') {
+      const persisted = saved === 'saved';
+      const verified = { ...result };
+      delete verified.etag;
+      snapshotCache.set(epoch, {
+        fingerprint: epochMeta?.fingerprint,
+        etag: result.etag,
+        verified,
+        persisted,
+      });
+      return { epoch, ...verified, persisted };
+    }
   }
 }
 function renderHistory(results, active) {
@@ -334,22 +359,33 @@ async function refresh(refreshMode) {
   }
   refreshDelay = 10_000;
   try {
-    const manifest = await awaitCurrent(getManifest(config));
+    // Run directory lookup in parallel with manifest + snapshot verification to eliminate 2 sequential RTTs.
+    const lookupPromise = lookupMember(config, material);
+    // Attach a noop catch so an early rejection while manifest is still awaiting never triggers unhandledrejection.
+    lookupPromise.catch(() => {});
+    const manifestResult = await awaitCurrent(getManifestConditional(config, manifestCache));
+    const manifest = manifestResult.manifest;
     community.setPostingPolicy(manifest.posting_policy ?? 'handle_required');
-    const rosterPinned = await awaitCurrent(pinRoster(manifest));
+    const rosterPinned = manifestResult.notModified && manifestCache?.rosterPinned
+      ? true
+      : await awaitCurrent(pinRoster(manifest));
+    manifestCache = { etag: manifestResult.etag, manifest, rosterPinned };
     const active = manifest.active_epoch;
     if (communityEpoch !== active) {
       communityEpoch = undefined;
       community.update(undefined, active);
     }
-    const results = await awaitCurrent(Promise.all(manifest.epochs.filter(({ epoch }) => epoch <= active)
-      .map(({ epoch }) => checkAndPin(manifest, epoch, material))));
+    const [results, initialMember] = await awaitCurrent(Promise.all([
+      Promise.all(manifest.epochs.filter(({ epoch }) => epoch <= active)
+        .map(({ epoch }) => checkAndPin(manifest, epoch, material, { closed: epoch < active }))),
+      lookupPromise,
+    ]));
     renderHistory(results, active);
     const persisted = rosterPinned && results.every(result => result.persisted);
     byId('pin-note').textContent = persisted ? 'Verified checkpoints are pinned on this device.' :
       'Local pin storage is unavailable. Verification applies to the history just fetched.';
     byId('pin-note').hidden = false;
-    let member = await awaitCurrent(lookupMember(config, material));
+    let member = initialMember;
     if (pendingInvite) {
       try {
         member = await awaitCurrent(claimInvite(config, material, pendingInvite));
@@ -438,6 +474,10 @@ async function refresh(refreshMode) {
         const client = communityClient(config, manifest, entropy, boardKeys.get(active), undefined,
           { handleSalt, archiveKeys: boardKeys, membership: () => checkAndPin(manifest, active) });
         community.update(client, active);
+      }
+      if (!zkPrewarmed) {
+        zkPrewarmed = true;
+        void import('../sdk/zk.mjs').then(zk => zk.prewarmZkArtifacts()).catch(() => { zkPrewarmed = false; });
       }
     } else if (member.standing === 'unregistered') {
       badge('Awaiting onboarding');

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -48,6 +49,30 @@ export function send(res, value, status = 200) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(value));
 }
+export function etagForJson(body) {
+  const hash = createHash('sha256').update(body).digest('hex').slice(0, 32);
+  return '"' + hash + '"';
+}
+export function ifNoneMatchMatches(header, etag) {
+  if (typeof header !== 'string' || !header.trim()) return false;
+  return header.split(',').some(part => {
+    const token = part.trim();
+    if (!token) return false;
+    if (token === '*') return true;
+    return (token.startsWith('W/') ? token.slice(2) : token) === etag;
+  });
+}
+export function sendConditional(req, res, value, status = 200) {
+  const body = JSON.stringify(value);
+  const etag = etagForJson(body);
+  if (status === 200 && ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, { ETag: etag });
+    res.end();
+    return;
+  }
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', ETag: etag });
+  res.end(body);
+}
 export function sendFile(res, file, type) {
   const data = readFileSync(file);
   res.writeHead(200, { 'Content-Type': type, 'Content-Length': data.length });
@@ -76,12 +101,13 @@ export async function listen(port, handler) {
   });
   return { server, url: 'http://' + LOCAL + ':' + server.address().port };
 }
-export function cors(req, res, { origins, methods, headers = ['Content-Type'] }) {
+export function cors(req, res, { origins, methods, headers = ['Content-Type'], exposeHeaders = [] }) {
   res.setHeader('Vary', 'Origin');
   const { origin } = req.headers;
   if (origin !== undefined) {
     demand(origins.includes(origin), 'Origin is not allowed', 403);
     res.setHeader('Access-Control-Allow-Origin', origin);
+    if (exposeHeaders.length) res.setHeader('Access-Control-Expose-Headers', exposeHeaders.join(', '));
   }
   if (req.method !== 'OPTIONS') {
     demand(methods.includes(req.method), 'Method is not allowed', 405);

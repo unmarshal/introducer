@@ -69,8 +69,45 @@ export async function api(base, path, body, fetcher = fetch, headers = {}) {
   if (!response.ok) throw new ApiError(result.error ?? 'Request failed', response.status);
   return result;
 }
+
+export async function apiConditional(base, path, fetcher = fetch, headers = {}, etag = undefined) {
+  const requestHeaders = etag ? { ...headers, 'If-None-Match': etag } : headers;
+  const response = await fetcher(base + path, {
+    headers: requestHeaders,
+    cache: 'no-store', credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000),
+  });
+  const responseEtag = response.headers?.get?.('etag') ?? etag ?? null;
+  if (response.status === 304) {
+    return { notModified: true, etag: responseEtag, data: undefined };
+  }
+  const text = await response.text();
+  let result;
+  try {
+    result = JSON.parse(text);
+  } catch {
+    if (!response.ok) throw new ApiError('Request failed (' + response.status + ')', response.status);
+    throw new ApiError('Unexpected non-JSON response', response.status);
+  }
+  if (!response.ok) throw new ApiError(result.error ?? 'Request failed', response.status);
+  return { notModified: false, etag: responseEtag, data: result };
+}
+
 export const getManifest = async (config, fetcher) =>
   trustManifest(config, await api(coordinatorEndpoint(config.coordinatorUrl, '/manifest'), '', undefined, fetcher));
+
+export async function getManifestConditional(config, cached, fetcher = fetch) {
+  const result = await apiConditional(
+    coordinatorEndpoint(config.coordinatorUrl, '/manifest'),
+    '',
+    fetcher,
+    {},
+    cached?.etag,
+  );
+  if (result.notModified && cached?.manifest) {
+    return { manifest: cached.manifest, etag: result.etag, notModified: true };
+  }
+  return { manifest: trustManifest(config, result.data), etag: result.etag, notModified: false };
+}
 
 export async function lookupMember(config, entropy, fetcher) {
   const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
@@ -129,6 +166,24 @@ export async function checkMembership(config, manifest, entropy, epoch, pin, fet
   const snapshot = await api(coordinatorEndpoint(config.coordinatorUrl, '/epochs/' + epoch + '/snapshot'), '', undefined, fetcher);
   return { ...verifySnapshot(manifest, epoch, snapshot, membershipCommitment(entropy, manifest.D, epoch), pin),
     members: snapshot.members };
+}
+
+export async function checkMembershipConditional(config, manifest, entropy, epoch, pin, cached, fetcher = fetch) {
+  const result = await apiConditional(
+    coordinatorEndpoint(config.coordinatorUrl, '/epochs/' + epoch + '/snapshot'),
+    '',
+    fetcher,
+    {},
+    cached?.etag,
+  );
+  if (result.notModified && cached?.verified) {
+    return { ...cached.verified, etag: result.etag };
+  }
+  const verified = {
+    ...verifySnapshot(manifest, epoch, result.data, membershipCommitment(entropy, manifest.D, epoch), pin),
+    members: result.data.members,
+  };
+  return { ...verified, etag: result.etag };
 }
 
 export const RedemptionCodeKind = Object.freeze({

@@ -15,7 +15,7 @@ import {
   deriveDmEphemeral, verifyIntroMessage, verifyDirectMessage,
   contactsVaultStorageKey, emptyContactsVault, parseContactsVault,
 } from './messages.mjs';
-import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
+import { api, apiConditional, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
   deriveThreadTag, commentEditKeyPair, commentPayload, parseCommentPayload, commentPayloadDigest,
   commentPersonaSigValue, commentEditSigValue, commentDeleteSigValue,
@@ -54,8 +54,12 @@ export async function encryptPadded(secret, value, size, aad) {
   return { iv_hex: hex(iv), ciphertext_hex: hex(new Uint8Array(ciphertext)) };
 }
 
-export async function decryptPadded(secret, envelope, size, aad) {
-  const key = await crypto.subtle.importKey('raw', secret, 'AES-GCM', false, ['decrypt']);
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+export async function decryptPadded(secretOrKey, envelope, size, aad) {
+  const key = secretOrKey instanceof Uint8Array
+    ? await crypto.subtle.importKey('raw', secretOrKey, 'AES-GCM', false, ['decrypt'])
+    : secretOrKey;
   const padded = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: unhex(envelope.iv_hex, 12), additionalData: canonical(aad) },
     key,
@@ -64,7 +68,7 @@ export async function decryptPadded(secret, envelope, size, aad) {
 
   const length = new DataView(padded).getUint32(0);
   requireValue(length <= size - 4, 'Invalid encrypted package length');
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(padded, 4, length)));
+  return JSON.parse(utf8Decoder.decode(new Uint8Array(padded, 4, length)));
 }
 
 function deriveBoxKey(secret, peerPublicHex, aad) {
@@ -158,19 +162,34 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   const readEpochs = [...epochKeyMap.keys()].sort((a, b) => b - a);
   const epochPrefix = '/epochs/' + epoch + '/';
   const callCoordinator = (route, body) => api(coordinatorEndpoint(config.coordinatorUrl, route), '', body, fetcher);
+  const readTokenCache = new Map();
   const readHeadersFor = targetEpoch => {
-    const key = epochKeyMap.get(targetEpoch);
-    requireValue(isHex(key, 32), 'The epoch board key is unavailable');
-    return { 'X-Proxeny-Read-Token': deriveReadToken(D, targetEpoch, key) };
+    let token = readTokenCache.get(targetEpoch);
+    if (!token) {
+      const key = epochKeyMap.get(targetEpoch);
+      requireValue(isHex(key, 32), 'The epoch board key is unavailable');
+      token = deriveReadToken(D, targetEpoch, key);
+      readTokenCache.set(targetEpoch, token);
+    }
+    return { 'X-Proxeny-Read-Token': token };
   };
-  const readEpochCoordinator = (targetEpoch, suffix) => api(
+  const httpCache = new Map();
+  async function readConditionalUrl(url, headers) {
+    const cached = httpCache.get(url);
+    const result = await apiConditional(url, '', fetcher, headers, cached?.etag ?? undefined);
+    if (result.notModified && cached) return cached.data;
+    if (result.etag) httpCache.set(url, { etag: result.etag, data: result.data });
+    else httpCache.delete(url);
+    return result.data;
+  }
+  const readEpochCoordinator = (targetEpoch, suffix) => readConditionalUrl(
     coordinatorEndpoint(config.coordinatorUrl, '/epochs/' + targetEpoch + '/' + suffix),
-    '',
-    undefined,
-    fetcher,
     readHeadersFor(targetEpoch),
   );
-  const readCoordinator = route => api(coordinatorEndpoint(config.coordinatorUrl, route), '', undefined, fetcher, readHeadersFor(epoch));
+  const readCoordinator = route => readConditionalUrl(
+    coordinatorEndpoint(config.coordinatorUrl, route),
+    readHeadersFor(epoch),
+  );
   const domainTagFor = (targetEpoch, tag, ...values) => [tag, D, String(targetEpoch), ...values];
   const domainTag = (tag, ...values) => domainTagFor(epoch, tag, ...values);
 
@@ -180,6 +199,36 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   const introKeys = (postId, role) => introKeysForEpoch(epoch, postId, role);
   const introContextFor = (targetEpoch, hid, role) => domainTagFor(targetEpoch, 'proxeny-contact-v1', hid, role);
   const usedSlots = new Map();
+
+  // Instance-scoped decrypt key & verified-ciphertext caches (wiped automatically on lock).
+  const epochDecryptKeys = new Map();
+  let personaDecryptKeyPromise;
+  const personaRecordCache = new Map();
+  const ownedPersonaGenerations = new Map();
+  const postRecordCache = new Map();
+  const commentRecordCache = new Map();
+  const responseTrialCache = new Map();
+  const dmDecryptCache = new Map();
+  const pollRecordCache = new Map();
+
+  function epochDecryptKey(targetEpoch) {
+    let promise = epochDecryptKeys.get(targetEpoch);
+    if (promise) return promise;
+    const hexKey = epochKeyMap.get(targetEpoch);
+    requireValue(hexKey, 'The epoch board key is unavailable');
+    const keyBytes = unhex(hexKey, 32);
+    promise = crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']).finally(() => keyBytes.fill(0));
+    epochDecryptKeys.set(targetEpoch, promise);
+    return promise;
+  }
+
+  function personaDecryptKey() {
+    if (personaDecryptKeyPromise) return personaDecryptKeyPromise;
+    const keyBytes = derivePersonaLogKey(D, handleSalt);
+    personaDecryptKeyPromise = crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt'])
+      .finally(() => keyBytes.fill(0));
+    return personaDecryptKeyPromise;
+  }
 
   async function withEpochBoardKey(targetEpoch, action) {
     const hexKey = epochKeyMap.get(targetEpoch);
@@ -244,34 +293,60 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   async function personas(targetEpoch = epoch) {
     if (handleSalt === undefined) return [];
-    const key = derivePersonaLogKey(D, handleSalt);
-    try {
-      const rows = await readEpochCoordinator(targetEpoch, 'personas');
-      const owned = new Map();
-      const claimed = new Set(rows.map(row => row.persona_pk_hash));
-      // Every generation requires a permanent claim row, so the log length bounds discovery.
-      for (let generation = 0; generation <= rows.length; generation++) {
+    const [key, rows] = await Promise.all([
+      personaDecryptKey(),
+      readEpochCoordinator(targetEpoch, 'personas'),
+    ]);
+    const claimed = new Set(rows.map(row => row.persona_pk_hash));
+    // Every generation requires a permanent claim row, so the log length bounds discovery.
+    // Cache owned generation -> hash mappings because they depend only on (entropy, D).
+    for (let generation = 0; generation <= rows.length; generation++) {
+      let hash = ownedPersonaGenerations.get(generation);
+      if (hash === undefined) {
         const derived = derivePersonaKey(entropy, D, generation);
-        owned.set(derived.persona_pk_hash, generation);
+        hash = derived.persona_pk_hash;
         derived.seed.fill(0);
-        if (!claimed.has(derived.persona_pk_hash)) break;
+        ownedPersonaGenerations.set(generation, hash);
       }
-      const result = [];
-      for (const row of rows) {
+      if (!claimed.has(hash)) break;
+    }
+    const owned = new Map();
+    for (const [generation, hash] of ownedPersonaGenerations.entries()) owned.set(hash, generation);
+
+    const result = [];
+    for (const row of rows) {
+      const cacheKey = `${row.persona_pk_hash}:${row.handle_hash}:${row.iv_hex}:${row.ciphertext_hex}`;
+      let base = personaRecordCache.get(cacheKey);
+      if (base === undefined) {
         try {
           const payload = await decryptPadded(key, row, paddedSizes.persona,
             personaClaimAad(D, row.persona_pk_hash, row.handle_hash));
-          const persona = parsePersonaRecord(D, handleSalt, row, payload);
-          const generation = owned.get(persona.persona_pk_hash);
-          result.push({ ...persona, own: generation !== undefined, generation });
+          const parsed = parsePersonaRecord(D, handleSalt, row, payload);
+          base = {
+            persona_pk_hash: parsed.persona_pk_hash,
+            handle_hash: parsed.handle_hash,
+            persona_pk: parsed.persona_pk,
+            handle: parsed.handle,
+          };
+          personaRecordCache.set(cacheKey, base);
         } catch {
-          // An invalid encrypted record cannot supply an author identity.
+          personaRecordCache.set(cacheKey, null);
+          base = null;
         }
       }
-      return result;
-    } finally {
-      key.fill(0);
+      if (!base) continue;
+      if (!['active', 'muted', 'burned'].includes(row.status)) continue;
+      const generation = owned.get(base.persona_pk_hash);
+      result.push({
+        ...base,
+        status: row.status,
+        active_in_epoch: Boolean(row.active_in_epoch),
+        created_at: row.created_at,
+        own: generation !== undefined,
+        generation,
+      });
     }
+    return result;
   }
 
   function nextPersona(list) {
@@ -377,7 +452,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   async function moderators() {
     if (!config.directoryUrl) return [];
     try {
-      const result = await api(config.directoryUrl, '/api/directory/moderators', undefined, fetcher);
+      const url = config.directoryUrl.replace(/\/+$/u, '') + '/api/directory/moderators';
+      const result = await readConditionalUrl(url, {});
       requireValue(Array.isArray(result.moderators), 'Invalid moderators');
       requireValue(result.moderators.every(hash => isHex(hash, 32)), 'Invalid moderator hash');
       return result.moderators;
@@ -479,14 +555,26 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function board(knownPersonas) {
-    const authors = new Map((knownPersonas ?? await personas()).map(persona => [persona.persona_pk_hash, persona]));
-    const perEpoch = await Promise.all(readEpochs.map(async targetEpoch => {
-      const rows = await readEpochCoordinator(targetEpoch, 'board');
-      return withEpochBoardKey(targetEpoch, async key => {
-        const posts = [];
-        for (const row of rows) {
-          try {
-            const { post_id, created_at } = row;
+    const [personaList, epochBatches] = await Promise.all([
+      knownPersonas === undefined ? personas() : Promise.resolve(knownPersonas),
+      Promise.all(readEpochs.map(async targetEpoch => {
+        const [rows, key] = await Promise.all([
+          readEpochCoordinator(targetEpoch, 'board'),
+          epochDecryptKey(targetEpoch),
+        ]);
+        return { targetEpoch, rows, key };
+      })),
+    ]);
+    const authors = new Map(personaList.map(persona => [persona.persona_pk_hash, persona]));
+    const perEpoch = await Promise.all(epochBatches.map(async ({ targetEpoch, rows, key }) => {
+      const posts = [];
+      for (const row of rows) {
+        try {
+          const { post_id, created_at } = row;
+          const revision = row.revision ?? 0;
+          const cacheKey = `${targetEpoch}:${post_id}:${revision}:${row.iv_hex}:${row.ciphertext_hex}`;
+          let cached = postRecordCache.get(cacheKey);
+          if (cached === undefined) {
             const post = await decryptPadded(key, row, paddedSizes.board, domainTagFor(targetEpoch, 'proxeny-board-v1', post_id));
             const validPost = isNonEmptyText(post.category)
               && isNonEmptyText(post.title)
@@ -495,38 +583,44 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
               && isValidKemPub(post.req_intro_kem_pub)
               && validPublicKey(post.request_sig_pub)
               && validPublicKey(post.req_intro_sig_pub);
-            if (!validPost) continue;
-
-            const reqKeys = requestKeysFor(targetEpoch, post_id);
-            const intro = introKeysForEpoch(targetEpoch, post_id, 'requester');
-            const own = reqKeys.kemPub === post.request_kem_pub
-              && reqKeys.sigPub === post.request_sig_pub
-              && intro.kemPub === post.req_intro_kem_pub
-              && intro.sigPub === post.req_intro_sig_pub;
-            zeroizeKeys(reqKeys);
-            zeroizeKeys(intro);
-
-            let author = null;
-            if (row.persona_pk_hash != null) {
-              if (!validPublicKey(post.persona_pk)) continue;
-              if (digest(unhex(post.persona_pk, 32)) !== row.persona_pk_hash) continue;
-              const persona = authors.get(row.persona_pk_hash);
-              if (!persona) continue;
-              author = { handle: persona.handle, status: persona.status,
-                persona_pk_hash: persona.persona_pk_hash, own: persona.own };
+            if (!validPost) {
+              postRecordCache.set(cacheKey, null);
+              continue;
             }
-            const revision = row.revision ?? 0;
-            const active = targetEpoch === epoch;
-            posts.push({ ...post, post_id, epoch: targetEpoch, archived: !active, created_at, own, author,
-              revision, updated_at: row.updated_at ?? null,
-              editable: active && own && row.edit_pubkey === reqKeys.sigPub && revision < MAX_POST_REVISIONS && (!author || author.status === 'active'),
-              deletable: active && own && row.edit_pubkey === reqKeys.sigPub });
-          } catch {
-            // Ignore undecryptable rows.
+            const reqKeys = requestKeysFor(targetEpoch, post_id);
+            const reqSigPub = reqKeys.sigPub;
+            let own = reqKeys.kemPub === post.request_kem_pub && reqKeys.sigPub === post.request_sig_pub;
+            zeroizeKeys(reqKeys);
+            if (own) {
+              const intro = introKeysForEpoch(targetEpoch, post_id, 'requester');
+              own = intro.kemPub === post.req_intro_kem_pub && intro.sigPub === post.req_intro_sig_pub;
+              zeroizeKeys(intro);
+            }
+            cached = { post, own, reqSigPub };
+            postRecordCache.set(cacheKey, cached);
           }
+          if (!cached) continue;
+          const { post, own, reqSigPub } = cached;
+
+          let author = null;
+          if (row.persona_pk_hash != null) {
+            if (!validPublicKey(post.persona_pk)) continue;
+            if (digest(unhex(post.persona_pk, 32)) !== row.persona_pk_hash) continue;
+            const persona = authors.get(row.persona_pk_hash);
+            if (!persona) continue;
+            author = { handle: persona.handle, status: persona.status,
+              persona_pk_hash: persona.persona_pk_hash, own: persona.own };
+          }
+          const active = targetEpoch === epoch;
+          posts.push({ ...post, post_id, epoch: targetEpoch, archived: !active, created_at, own, author,
+            revision, updated_at: row.updated_at ?? null,
+            editable: active && own && row.edit_pubkey === reqSigPub && revision < MAX_POST_REVISIONS && (!author || author.status === 'active'),
+            deletable: active && own && row.edit_pubkey === reqSigPub });
+        } catch {
+          // Ignore undecryptable rows.
         }
-        return posts;
-      });
+      }
+      return posts;
     }));
     return perEpoch.flat();
   }
@@ -569,7 +663,16 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   // --- Threaded board comments ---
 
-  const threadTagFor = (targetEpoch, postId) => deriveThreadTag(epochKeyMap.get(targetEpoch), D, targetEpoch, postId);
+  const threadTagCache = new Map();
+  const threadTagFor = (targetEpoch, postId) => {
+    const key = `${targetEpoch}:${postId}`;
+    let tag = threadTagCache.get(key);
+    if (!tag) {
+      tag = deriveThreadTag(epochKeyMap.get(targetEpoch), D, targetEpoch, postId);
+      threadTagCache.set(key, tag);
+    }
+    return tag;
+  };
   const threadTag = postId => threadTagFor(epoch, postId);
   async function commentCounts() {
     const maps = await Promise.all(readEpochs.map(targetEpoch => readEpochCoordinator(targetEpoch, 'comment-counts')));
@@ -594,46 +697,55 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       knownPersonas === undefined ? personas() : Promise.resolve(knownPersonas),
       Promise.all(relevantEpochs.map(async targetEpoch => {
         const tag = threadTagFor(targetEpoch, post.post_id);
-        const rows = await readEpochCoordinator(targetEpoch, 'comments?tag=' + tag);
-        return { targetEpoch, tag, rows };
+        const [rows, key] = await Promise.all([
+          readEpochCoordinator(targetEpoch, 'comments?tag=' + tag),
+          epochDecryptKey(targetEpoch),
+        ]);
+        return { targetEpoch, tag, rows, key };
       })),
     ]);
     const authors = new Map(personaList.map(persona => [persona.persona_pk_hash, persona]));
     const result = [];
-    for (const { targetEpoch, tag, rows } of epochBatches) {
-      await withEpochBoardKey(targetEpoch, async key => {
-        for (const row of rows) {
-          try {
-            requireValue(row.thread_tag === tag, 'Comment belongs to another thread');
+    for (const { targetEpoch, tag, rows, key } of epochBatches) {
+      for (const row of rows) {
+        try {
+          requireValue(row.thread_tag === tag, 'Comment belongs to another thread');
+          const revision = row.revision ?? 0;
+          const cacheKey = `${targetEpoch}:${row.comment_id}:${revision}:${row.iv_hex}:${row.ciphertext_hex}`;
+          let cached = commentRecordCache.get(cacheKey);
+          if (cached === undefined) {
             const payload = parseCommentPayload(await decryptPadded(key, row, paddedSizes.comment,
               commentAadFor(targetEpoch, row.comment_id, tag)), post.post_id);
-            let author = null;
-            if (row.persona_pk_hash != null) {
-              requireValue(validPublicKey(payload.author?.persona_pk), 'Invalid comment author');
-              requireValue(digest(unhex(payload.author.persona_pk, 32)) === row.persona_pk_hash, 'Invalid comment attribution');
-              const persona = authors.get(row.persona_pk_hash);
-              requireValue(persona, 'Unknown comment author');
-              author = { ...payload.author, handle: persona.handle, status: persona.status,
-                persona_pk_hash: persona.persona_pk_hash, own: persona.own };
-            } else {
-              requireValue(payload.author === undefined, 'Unbound comment author');
-            }
             const editKey = commentEditKeyPair(entropy, D, targetEpoch, row.comment_id);
-            const own = row.edit_pubkey === editKey.publicKey;
+            const editPub = editKey.publicKey;
             editKey.seed.fill(0);
-            const revision = row.revision ?? 0;
-            const personaBlocked = author !== null && author.status !== 'active';
-            const active = targetEpoch === epoch;
-            result.push({ ...payload, comment_id: row.comment_id, epoch: targetEpoch, archived: !active,
-              thread_tag: tag, author, own,
-              revision, created_at: row.created_at, updated_at: row.updated_at ?? null,
-              editable: active && own && revision < MAX_POST_REVISIONS && !personaBlocked,
-              deletable: active && own });
-          } catch {
-            // Authentication, attribution and post binding must all succeed before rendering.
+            cached = { payload, editPub };
+            commentRecordCache.set(cacheKey, cached);
           }
+          const { payload, editPub } = cached;
+          let author = null;
+          if (row.persona_pk_hash != null) {
+            requireValue(validPublicKey(payload.author?.persona_pk), 'Invalid comment author');
+            requireValue(digest(unhex(payload.author.persona_pk, 32)) === row.persona_pk_hash, 'Invalid comment attribution');
+            const persona = authors.get(row.persona_pk_hash);
+            requireValue(persona, 'Unknown comment author');
+            author = { ...payload.author, handle: persona.handle, status: persona.status,
+              persona_pk_hash: persona.persona_pk_hash, own: persona.own };
+          } else {
+            requireValue(payload.author === undefined, 'Unbound comment author');
+          }
+          const own = row.edit_pubkey === editPub;
+          const personaBlocked = author !== null && author.status !== 'active';
+          const active = targetEpoch === epoch;
+          result.push({ ...payload, comment_id: row.comment_id, epoch: targetEpoch, archived: !active,
+            thread_tag: tag, author, own,
+            revision, created_at: row.created_at, updated_at: row.updated_at ?? null,
+            editable: active && own && revision < MAX_POST_REVISIONS && !personaBlocked,
+            deletable: active && own });
+        } catch {
+          // Authentication, attribution and post binding must all succeed before rendering.
         }
-      });
+      }
     }
     return result;
   }
@@ -720,48 +832,74 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     return submitRateLimited('/responses', { response_id, ...box }, 'respond', ciphertextDigest(box, paddedSizes.response));
   }
 
-  async function responses(posts, knownPersonas) {
-    const ownPosts = posts.filter(post => post.own).map(post => ({
-      post,
-      postEpoch: post.epoch ?? epoch,
-      keys: requestKeysFor(post.epoch ?? epoch, post.post_id),
-    }));
+  async function responses(postsOrPromise, knownPersonas) {
+    // Always start fetching /responses immediately (in parallel with board/personas)
+    // so the coordinator cannot distinguish post authors from non-authors by read-traffic
+    // shape, and so callers avoid an extra sequential RTT before trial decryption.
+    const [resolvedPosts, rawEpochRows] = await Promise.all([
+      Promise.resolve(postsOrPromise),
+      Promise.all(readEpochs.map(async targetEpoch => ({
+        targetEpoch,
+        rows: await readEpochCoordinator(targetEpoch, 'responses'),
+      }))),
+    ]);
+    const ownPostRows = resolvedPosts.filter(post => post.own);
+    if (!ownPostRows.length) return [];
+    const ownPostsSig = ownPostRows.map(post => `${post.epoch ?? epoch}:${post.post_id}`).sort().join(',');
+    let ownPosts;
+    const ensureOwnPostKeys = () => {
+      ownPosts ??= ownPostRows.map(post => ({
+        post,
+        postEpoch: post.epoch ?? epoch,
+        keys: requestKeysFor(post.epoch ?? epoch, post.post_id),
+      }));
+      return ownPosts;
+    };
     const results = [];
     try {
-      const epochData = await Promise.all(readEpochs.map(async targetEpoch => {
-        const [rows, personaList] = await Promise.all([
-          readEpochCoordinator(targetEpoch, 'responses'),
-          targetEpoch === epoch && knownPersonas !== undefined ? Promise.resolve(knownPersonas) : personas(targetEpoch),
-        ]);
+      const epochData = await Promise.all(rawEpochRows.map(async ({ targetEpoch, rows }) => {
+        const personaList = targetEpoch === epoch && knownPersonas !== undefined
+          ? await Promise.resolve(knownPersonas)
+          : await personas(targetEpoch);
         return { targetEpoch, rows, authors: new Map(personaList.map(persona => [persona.persona_pk_hash, persona])) };
       }));
       for (const { targetEpoch, rows, authors } of epochData) {
         for (const row of rows) {
-          for (const { post, postEpoch, keys } of ownPosts) {
-            if (postEpoch > targetEpoch) continue;
-            try {
-              const value = await openBox(keys.kem, row, paddedSizes.response, domainTagFor(targetEpoch, 'proxeny-response-v1', row.response_id));
-              const validReply = value.post_id === post.post_id
-                && value.response_id === row.response_id
-                && isNonEmptyText(value.text)
-                && isValidKemPub(value.responder_intro_kem_pub)
-                && validPublicKey(value.responder_intro_sig_pub);
-              if (!validReply) continue;
-
-              const verified = verifyResponsePersona(D, targetEpoch, value, authors);
-              if (verified.state === ResponseAttributionState.Invalid) continue;
-
-              results.push({ ...value, epoch: targetEpoch, archived: targetEpoch < epoch, author: verified.author, created_at: row.created_at });
-              break;
-            } catch {
-              // Trial-decrypt against next own post.
+          const cacheKey = `${targetEpoch}:${row.response_id}:${row.ephem_pub}:${row.iv_hex}:${row.ciphertext_hex}:${ownPostsSig}`;
+          let value = responseTrialCache.get(cacheKey);
+          if (value === undefined) {
+            value = null;
+            for (const { post, postEpoch, keys } of ensureOwnPostKeys()) {
+              if (postEpoch > targetEpoch) continue;
+              try {
+                const candidate = await openBox(keys.kem, row, paddedSizes.response, domainTagFor(targetEpoch, 'proxeny-response-v1', row.response_id));
+                const validReply = candidate.post_id === post.post_id
+                  && candidate.response_id === row.response_id
+                  && isNonEmptyText(candidate.text)
+                  && isValidKemPub(candidate.responder_intro_kem_pub)
+                  && validPublicKey(candidate.responder_intro_sig_pub);
+                if (!validReply) continue;
+                value = candidate;
+                break;
+              } catch {
+                // Trial-decrypt against next own post.
+              }
             }
+            responseTrialCache.set(cacheKey, value);
           }
+          if (!value) continue;
+
+          const verified = verifyResponsePersona(D, targetEpoch, value, authors);
+          if (verified.state === ResponseAttributionState.Invalid) continue;
+
+          results.push({ ...value, epoch: targetEpoch, archived: targetEpoch < epoch, author: verified.author, created_at: row.created_at });
         }
       }
     } finally {
-      for (const { keys } of ownPosts) {
-        zeroizeKeys(keys);
+      if (ownPosts) {
+        for (const { keys } of ownPosts) {
+          zeroizeKeys(keys);
+        }
       }
     }
     return results;
@@ -1024,67 +1162,89 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       const meKemPriv = personaKemSecretKey(meKey.seed);
       try {
         const discoveredPeers = new Set(peerHashes.filter(hash => isHex(hash, 32) && hash !== me.persona_pk_hash));
-        for (const targetEpoch of orderedEpochs) {
-          const epochAuthors = authorsByEpoch.get(targetEpoch);
+        const incomingBatches = await Promise.all(orderedEpochs.map(async targetEpoch => {
           const incomingTag = dmInboxTag(D, targetEpoch, me.persona_pk_hash);
           const incomingRows = await mailboxFor(targetEpoch, incomingTag);
+          return { targetEpoch, incomingTag, incomingRows };
+        }));
+        for (const { targetEpoch, incomingTag, incomingRows } of incomingBatches) {
+          const epochAuthors = authorsByEpoch.get(targetEpoch);
           for (const row of incomingRows) {
             if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
-            const aad = mailboxAad(D, targetEpoch, row.msg_id, incomingTag, row.ephem_pub);
-            let msgKey;
-            try {
-              msgKey = deriveBoxKey(meKemPriv, row.ephem_pub, aad);
-              const payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
-              const verified = verifyDirectMessage(D, targetEpoch, me.persona_pk_hash, row, payload, epochAuthors);
-              if (verified.state !== MessageVerificationState.Verified) continue;
-              const peer = activeAuthors.get(verified.message.sender.persona_pk_hash) ?? epochAuthors.get(verified.message.sender.persona_pk_hash);
-              if (!peer) continue;
-              discoveredPeers.add(peer.persona_pk_hash);
-              const thread = ensureThread(me, peer);
-              thread.messages.push({ ...verified.message, epoch: targetEpoch, own: false });
-              if (!thread.peerIntro || targetEpoch >= thread.peerIntro.epoch) {
-                thread.peerIntro = {
-                  epoch: targetEpoch,
-                  intro_kem_pub: verified.message.intro_kem_pub,
-                  intro_sig_pub: verified.message.intro_sig_pub,
-                };
+            const cacheKey = `in:${targetEpoch}:${me.persona_pk_hash}:${row.msg_id}:${row.ephem_pub}:${row.iv_hex}:${row.ciphertext_hex}`;
+            let payload = dmDecryptCache.get(cacheKey);
+            if (payload === undefined) {
+              const aad = mailboxAad(D, targetEpoch, row.msg_id, incomingTag, row.ephem_pub);
+              let msgKey;
+              try {
+                msgKey = deriveBoxKey(meKemPriv, row.ephem_pub, aad);
+                payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+              } catch {
+                payload = null;
+              } finally {
+                msgKey?.fill(0);
               }
-            } catch {
-              // Drop undecryptable or forged incoming DMs fail-closed.
-            } finally {
-              msgKey?.fill(0);
+              dmDecryptCache.set(cacheKey, payload);
+            }
+            if (!payload) continue;
+            const verified = verifyDirectMessage(D, targetEpoch, me.persona_pk_hash, row, payload, epochAuthors);
+            if (verified.state !== MessageVerificationState.Verified) continue;
+            const peer = activeAuthors.get(verified.message.sender.persona_pk_hash) ?? epochAuthors.get(verified.message.sender.persona_pk_hash);
+            if (!peer) continue;
+            discoveredPeers.add(peer.persona_pk_hash);
+            const thread = ensureThread(me, peer);
+            thread.messages.push({ ...verified.message, epoch: targetEpoch, own: false });
+            if (!thread.peerIntro || targetEpoch >= thread.peerIntro.epoch) {
+              thread.peerIntro = {
+                epoch: targetEpoch,
+                intro_kem_pub: verified.message.intro_kem_pub,
+                intro_sig_pub: verified.message.intro_sig_pub,
+              };
             }
           }
         }
 
-        for (const peerHash of discoveredPeers) {
-          const peer = activeAuthors.get(peerHash);
-          if (!peer || peer.own) continue;
+        const peerList = [...discoveredPeers]
+          .map(peerHash => ({ peerHash, peer: activeAuthors.get(peerHash) }))
+          .filter(({ peer }) => Boolean(peer && !peer.own));
+        const outgoingBatches = await Promise.all(peerList.flatMap(({ peerHash, peer }) => {
           const peerKemPub = personaKemPublicKey(peer.persona_pk);
-          for (const targetEpoch of orderedEpochs) {
-            const epochAuthors = authorsByEpoch.get(targetEpoch);
+          return orderedEpochs.map(async targetEpoch => {
             const peerTag = dmInboxTag(D, targetEpoch, peerHash);
             const peerRows = await mailboxFor(targetEpoch, peerTag);
-            for (const row of peerRows) {
-              if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
+            return { peerHash, peer, peerKemPub, targetEpoch, peerTag, peerRows };
+          });
+        }));
+        for (const { peerHash, peer, peerKemPub, targetEpoch, peerTag, peerRows } of outgoingBatches) {
+          const epochAuthors = authorsByEpoch.get(targetEpoch);
+          for (const row of peerRows) {
+            if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
+            const cacheKey = `out:${targetEpoch}:${me.persona_pk_hash}:${peerHash}:${row.msg_id}:${row.ephem_pub}:${row.iv_hex}:${row.ciphertext_hex}`;
+            let payload = dmDecryptCache.get(cacheKey);
+            if (payload === undefined) {
               const ephem = deriveDmEphemeral(meKey.seed, D, targetEpoch, peerHash, row.msg_id);
               let msgKey;
               try {
-                if (hex(x25519.getPublicKey(ephem)) !== row.ephem_pub) continue;
-                const aad = mailboxAad(D, targetEpoch, row.msg_id, peerTag, row.ephem_pub);
-                msgKey = deriveBoxKey(ephem, peerKemPub, aad);
-                const payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
-                const verified = verifyDirectMessage(D, targetEpoch, peerHash, row, payload, epochAuthors);
-                if (verified.state !== MessageVerificationState.Verified) continue;
-                const thread = ensureThread(me, peer);
-                thread.messages.push({ ...verified.message, epoch: targetEpoch, own: true });
+                if (hex(x25519.getPublicKey(ephem)) !== row.ephem_pub) {
+                  payload = null;
+                } else {
+                  const aad = mailboxAad(D, targetEpoch, row.msg_id, peerTag, row.ephem_pub);
+                  msgKey = deriveBoxKey(ephem, peerKemPub, aad);
+                  payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+                }
               } catch {
-                // Ignore malformed rows.
+                payload = null;
               } finally {
                 ephem.fill(0);
                 msgKey?.fill(0);
               }
+              dmDecryptCache.set(cacheKey, payload);
             }
+            if (!payload) continue;
+            const verified = verifyDirectMessage(D, targetEpoch, peerHash, row, payload, epochAuthors);
+            if (verified.state !== MessageVerificationState.Verified) continue;
+            const thread = ensureThread(me, peer);
+            thread.messages.push({ ...verified.message, epoch: targetEpoch, own: true });
           }
         }
       } finally {
@@ -1190,21 +1350,32 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   async function polls() {
     const perEpoch = await Promise.all(readEpochs.map(async targetEpoch => {
-      const rows = await readEpochCoordinator(targetEpoch, 'polls');
-      return withEpochBoardKey(targetEpoch, async key => {
-        const results = [];
-        for (const { poll_id, option_count, tallies, total_votes, ...row } of rows) {
+      const [rows, key] = await Promise.all([
+        readEpochCoordinator(targetEpoch, 'polls'),
+        epochDecryptKey(targetEpoch),
+      ]);
+      const results = [];
+      for (const { poll_id, option_count, tallies, total_votes, ...row } of rows) {
+        const cacheKey = `${targetEpoch}:${poll_id}:${row.iv_hex}:${row.ciphertext_hex}`;
+        let value = pollRecordCache.get(cacheKey);
+        if (value === undefined) {
           try {
-            const value = await decryptPadded(key, row, paddedSizes.poll, domainTagFor(targetEpoch, 'proxeny-poll-v1', poll_id));
-            if (value.poll_id === poll_id && isValidPollDefinition(value.question, value.options) && value.options.length === option_count) {
-              results.push({ ...value, epoch: targetEpoch, archived: targetEpoch < epoch, tallies, total_votes });
-            }
+            const decrypted = await decryptPadded(key, row, paddedSizes.poll, domainTagFor(targetEpoch, 'proxeny-poll-v1', poll_id));
+            value = decrypted.poll_id === poll_id
+              && isValidPollDefinition(decrypted.question, decrypted.options)
+              && decrypted.options.length === option_count
+              ? decrypted
+              : null;
           } catch {
-            // Ignore undecryptable rows.
+            value = null;
           }
+          pollRecordCache.set(cacheKey, value);
         }
-        return results;
-      });
+        if (value) {
+          results.push({ ...value, epoch: targetEpoch, archived: targetEpoch < epoch, tallies, total_votes });
+        }
+      }
+      return results;
     }));
     return perEpoch.flat();
   }

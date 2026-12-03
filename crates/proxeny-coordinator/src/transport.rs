@@ -16,7 +16,7 @@ use hyper_util::{
 };
 use proxeny_core::{
     Rejection,
-    crypto::{canonical_decimal, is_hex},
+    crypto::{canonical_decimal, digest, is_hex},
     protocol::{AdminRequest, EpochNumber, ReadTokenHeader, community::TAG_BYTES},
 };
 use serde_json::{Value, json};
@@ -26,7 +26,8 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 pub const BODY_LIMIT: usize = 24 * 1024;
-pub const ALLOWED_READ_HEADERS: &str = "Content-Type, X-Proxeny-Read-Token";
+pub const ALLOWED_PUBLIC_READ_HEADERS: &str = "Content-Type, If-None-Match";
+pub const ALLOWED_READ_HEADERS: &str = "Content-Type, X-Proxeny-Read-Token, If-None-Match";
 pub const ALLOWED_ADMIN_HEADERS: &str =
     "Content-Type, X-Admin-Sig, X-Admin-Timestamp, X-Admin-Nonce";
 
@@ -79,7 +80,8 @@ impl Access {
 
     const fn preflight_headers(self) -> &'static str {
         match self {
-            Self::PublicRead(_) | Self::ClientWrite => "Content-Type",
+            Self::PublicRead(_) => ALLOWED_PUBLIC_READ_HEADERS,
+            Self::ClientWrite => "Content-Type",
             Self::CommunityRead => ALLOWED_READ_HEADERS,
             Self::StewardWrite => ALLOWED_ADMIN_HEADERS,
         }
@@ -332,8 +334,54 @@ pub fn with_cors(mut response: Response, origin: OriginCheck) -> Response {
     headers.insert(header::VARY, header::HeaderValue::from_static("Origin"));
     if let OriginCheck::Allowed(origin) = origin {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            header::HeaderValue::from_static("ETag"),
+        );
     }
     response
+}
+
+pub fn etag_for_bytes(body: &[u8]) -> String {
+    let hash = digest(body);
+    format!("\"{}\"", &hash[..32])
+}
+
+pub fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|candidate| {
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
+        })
+}
+
+pub fn conditional_value_response(headers: &HeaderMap, value: Result<Value>) -> Response {
+    match value {
+        Err(error) => error_response(&error),
+        Ok(value) => {
+            let body = value.to_string();
+            let etag = etag_for_bytes(body.as_bytes());
+            if if_none_match_matches(headers, &etag) {
+                let response = Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, etag)
+                    .body(Body::empty())
+                    .expect("static 304 headers");
+                return with_security_headers(response);
+            }
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::ETAG, etag)
+                .body(Body::from(body))
+                .expect("static JSON response headers");
+            with_security_headers(response)
+        }
+    }
 }
 
 pub fn value_response(value: Result<Value>) -> Response {
@@ -383,4 +431,39 @@ pub fn error_response(error: &anyhow::Error) -> Response {
         StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
         &json!({"error": "Internal service error"}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_etag_matches_exact_weak_list_and_wildcard() {
+        let etag = etag_for_bytes(br#"{"ok":true}"#);
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+        assert_eq!(etag.len(), 34);
+
+        let mut headers = HeaderMap::new();
+        assert!(!if_none_match_matches(&headers, &etag));
+
+        headers.insert(header::IF_NONE_MATCH, "\"other\"".parse().unwrap());
+        assert!(!if_none_match_matches(&headers, &etag));
+
+        headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        assert!(if_none_match_matches(&headers, &etag));
+
+        headers.insert(
+            header::IF_NONE_MATCH,
+            format!("\"other\", W/{etag}").parse().unwrap(),
+        );
+        assert!(if_none_match_matches(&headers, &etag));
+
+        headers.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+        assert!(if_none_match_matches(&headers, &etag));
+
+        let not_modified = conditional_value_response(&headers, Ok(json!({"ok": true})));
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_modified.headers()[header::ETAG], etag);
+        assert_eq!(not_modified.headers()[header::CACHE_CONTROL], "no-store");
+    }
 }

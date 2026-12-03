@@ -43,7 +43,7 @@ pub fn random_seed() -> Result<[u8; 32]> {
 pub fn connect(path: &Path) -> Result<Connection> {
     let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;")?;
     Ok(db)
 }
 

@@ -16,3 +16,8 @@ Follow these engineering standards in all code written or reviewed in this repos
    - Use one clear guard per check instead of golfed multi-condition one-liners or nested ternaries.
    - Keep route handlers and helper functions small, clearly named, and separated by blank lines.
    - Write concise comments explaining *why* on cryptographic, concurrency, and transactional invariants.
+
+4. **Object vs. Person UX Separation:**
+   - Keep content-targeted actions (`Reply`, `Edit`, `Delete`, `Hide`) on the content object (post, comment, or poll footer).
+   - Keep person-targeted actions on the Board (`Direct message`, `Private response`, `Make mod` / `Revoke mod`, `Mute` / `Unmute`) inside the person's `@handle` / author menu; keep contact-reveal introductions inside the `Messages` tab.
+   - Never expose self-targeted moderation actions (`Mute`, `Unmute`, `Make mod`, `Revoke mod`) on the viewer's own handle.

@@ -1,4 +1,5 @@
 import { adminUi } from './admin-ui.mjs';
+import { availablePersonActions, PersonActionKind } from './author-actions.mjs';
 import { PostingPolicy } from '../sdk/history.mjs';
 import { ConversationKind, emptyContactsVault } from '../sdk/messages.mjs';
 import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
@@ -116,6 +117,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
   const autoActivatedHandles = new Set();
   let rerollAttempt = 0;
   let replies = [];
+  let boardVersion = '';
+  let introDetailVersion = '';
   let pollVersion = '';
   let pollRefreshInFlight = false;
   let messagesRefreshInFlight = false;
@@ -333,7 +336,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return authorLabel(author) + (moderatorHashes.has(author?.persona_pk_hash) ? ' · Mod' : '');
   }
 
-  function moderationControls(footer, host, { objectType, objectId, author, objectEpoch = visibleEpoch }) {
+  function contentModerationControls(footer, host, { objectType, objectId, objectEpoch = visibleEpoch }) {
     if (!canModerate()) return;
     const active = client;
     const actor = persona;
@@ -351,35 +354,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
       () => memberRole === 'admin'
         ? admin.adminHide({ epoch: objectEpoch, objectType, objectId })
         : active.modHide(actor, { objectType, objectId, objectEpoch })), 'secondary compact mod-control'));
-    if (!author || (author.status !== 'active' && author.status !== 'muted')) return;
-    const isSelf = Boolean(author.own || (actor && author.persona_pk_hash === actor.persona_pk_hash));
-    if (memberRole === 'admin') {
-      if (author.status === 'active') {
-        const isMod = moderatorHashes.has(author.persona_pk_hash);
-        const label = isMod ? 'Revoke mod' : 'Make mod';
-        footer.append(button(label, () => confirm(label.toLowerCase(), () => isMod
-          ? admin.adminRevokeModerator(author.persona_pk_hash)
-          : admin.adminGrantModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
-      }
-      if (isSelf) return;
-      if (author.status === 'active') {
-        footer.append(button('Mute @' + author.handle, () => confirm('mute',
-          () => admin.adminMutePersona(author.persona_pk_hash)), 'secondary compact mod-control'));
-      } else {
-        footer.append(button('Unmute @' + author.handle, () => confirm('unmute',
-          () => admin.adminUnmutePersona(author.persona_pk_hash)), 'secondary compact mod-control'));
-      }
-      return;
-    }
-    if (isSelf) return;
-    if (moderatorHashes.has(author.persona_pk_hash)) return;
-    if (author.status === 'active') {
-      footer.append(button('Mute @' + author.handle, () => confirm('mute',
-        () => active.modMutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
-    } else {
-      footer.append(button('Unmute @' + author.handle, () => confirm('unmute',
-        () => active.modUnmutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
-    }
   }
 
   function deleteConfirmation(host, action, label) {
@@ -434,12 +408,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     composer(host, form);
   }
 
-  function privateResponseForm(post, host) {
-    if (host.querySelector('.private-response-form')) {
-      host.replaceChildren();
-      return;
-    }
-    const active = client;
+  function buildPrivateResponseForm(post, active) {
     const form = node('form', undefined, 'stack private-response-form');
     const attributionLabel = node('label', 'Attribution');
     attributionLabel.append(responseAttributionSelect());
@@ -451,65 +420,20 @@ export function communityUi(config, changeBusy, refreshMembership) {
     onSubmit(form, async ({ text, attribution }) => {
       await active.respond(post, text.trim(), { attribution });
       if (client !== active) return;
-      if (!post.own) {
-        await rememberRespondedPost(active, post.post_id);
-      }
+      if (!post.own) await rememberRespondedPost(active, post.post_id);
       await loadBoard();
     }, 'Generating response proof…', 'Response sent. You can now open Messages to chat or exchange contact details.');
-    composer(host, form);
+    return form;
   }
 
-  async function rememberRespondedPost(active, postId) {
-    responded = parseRespondedPosts([...responded, postId]);
-    if (visibleEpoch) respondedEpochs.set(postId, visibleEpoch);
-    if (responseStorageKey) {
-      try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
-      catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
-    }
-    if (visibleEpoch) {
-      const key = String(visibleEpoch);
-      const epochResponded = parseRespondedPosts([...(vault.responded[key] ?? []), postId]);
-      vault = {
-        ...vault,
-        responded: { ...vault.responded, [key]: epochResponded },
-      };
-      await persistVaultQuietly(active);
-    }
-  }
-
-  async function rememberDmPeer(peerHash, active = client) {
-    dmPeers = parseDmPeers([...dmPeers, peerHash]);
-    if (dmPeersKey) {
-      try { sessionStorage.setItem(dmPeersKey, JSON.stringify(dmPeers)); }
-      catch { /* Unavailable sessionStorage still keeps the thread for the current view. */ }
-    }
-    if (visibleEpoch) {
-      const key = String(visibleEpoch);
-      const epochPeers = parseDmPeers([...(vault.dmPeers[key] ?? []), peerHash]);
-      vault = {
-        ...vault,
-        dmPeers: { ...vault.dmPeers, [key]: epochPeers },
-      };
-      await persistVaultQuietly(active);
-    }
-  }
-
-  function directMessageForm(author, host) {
-    if (host.querySelector('.direct-message-form')) {
-      host.replaceChildren();
-      return;
-    }
-    const active = client;
-    const peerPersona = personasByHash.get(author?.persona_pk_hash);
-    if (!active || !peerPersona) return;
-    if (!(persona?.status === 'active' && persona.active_in_epoch)) {
+  function buildDirectMessageForm(author, peerPersona, active) {
+    if (!hasActivePersona()) {
       const box = node('div', undefined, 'stack direct-message-form');
       box.append(
         node('p', 'Claim or activate a handle in Membership first to send direct messages.', 'hint'),
         button('Manage handle', () => select('membership', true)),
       );
-      composer(host, box);
-      return;
+      return box;
     }
     const form = node('form', undefined, 'stack direct-message-form');
     const textField = formText('Direct message to @' + author.handle, 'text', 2);
@@ -524,27 +448,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
       selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
       select('introductions', true);
     }, 'Sending encrypted direct message…', 'Direct message sent.');
-    composer(host, form);
+    return form;
   }
 
-  function privateContactForm(post, host) {
-    const canDirect = Boolean(
-      post.author?.status === 'active'
-      && !post.author.own
-      && personasByHash.has(post.author.persona_pk_hash)
-      && persona?.status === 'active'
-      && persona.active_in_epoch,
-    );
-    if (!canDirect) {
-      privateResponseForm(post, host);
-      return;
-    }
-    if (host.querySelector('.private-contact-form')) {
-      host.replaceChildren();
-      return;
-    }
-    const active = client;
-    const peerPersona = personasByHash.get(post.author.persona_pk_hash);
+  function buildDualContactForm(post, peerPersona, active) {
     const form = node('form', undefined, 'stack private-contact-form');
     const modeLabel = node('label', 'Private message mode');
     const modeSelect = node('select');
@@ -586,7 +493,138 @@ export function communityUi(config, changeBusy, refreshMembership) {
       selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
       select('introductions', true);
     }, 'Sending encrypted message…', 'Message sent.');
-    composer(host, form);
+    return form;
+  }
+
+  function personActionsFor({ post = null, author }) {
+    return availablePersonActions({
+      author,
+      actor: persona,
+      memberRole,
+      moderatorHashes,
+      hasPost: Boolean(post),
+      postOwn: Boolean(post?.own),
+      peerKnown: Boolean(author?.persona_pk_hash && personasByHash.has(author.persona_pk_hash)),
+    });
+  }
+
+  function authorActionMenu({ post = null, author, host }) {
+    if (host.querySelector('.person-menu')) {
+      host.replaceChildren();
+      return;
+    }
+    const active = client;
+    const actor = persona;
+    if (!active) return;
+    const actions = personActionsFor({ post, author });
+    if (!actions.length) return;
+
+    const menu = node('div', undefined, 'stack person-menu');
+    const head = node('div', undefined, 'person-menu-head');
+    head.append(
+      node('strong', moderatedAuthorLabel(author)),
+      button('Close', () => host.replaceChildren(), 'ghost compact'),
+    );
+    menu.append(head);
+
+    const modKinds = actions.filter(kind => [
+      PersonActionKind.GrantModerator,
+      PersonActionKind.RevokeModerator,
+      PersonActionKind.MutePersona,
+      PersonActionKind.UnmutePersona,
+    ].includes(kind));
+    if (modKinds.length) {
+      const modBar = node('div', undefined, 'actions person-mod-actions');
+      const modConfirm = node('div', undefined, 'inline-confirmation mod-confirmation');
+      const confirmPersonMod = (label, action) => {
+        modConfirm.replaceChildren(
+          button('Confirm ' + label, () => void run(async () => {
+            try { await action(); }
+            finally {
+              host.replaceChildren();
+              await loadBoard();
+            }
+          }, 'Applying moderation…', 'Moderation applied.'), 'danger compact'),
+          button('Cancel', () => modConfirm.replaceChildren()),
+        );
+      };
+      for (const kind of modKinds) {
+        switch (kind) {
+          case PersonActionKind.GrantModerator:
+            modBar.append(button('Make mod', () => confirmPersonMod('make mod',
+              () => admin.adminGrantModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
+            break;
+          case PersonActionKind.RevokeModerator:
+            modBar.append(button('Revoke mod', () => confirmPersonMod('revoke mod',
+              () => admin.adminRevokeModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
+            break;
+          case PersonActionKind.MutePersona:
+            modBar.append(button('Mute @' + author.handle, () => confirmPersonMod('mute',
+              () => memberRole === 'admin'
+                ? admin.adminMutePersona(author.persona_pk_hash)
+                : active.modMutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
+            break;
+          case PersonActionKind.UnmutePersona:
+            modBar.append(button('Unmute @' + author.handle, () => confirmPersonMod('unmute',
+              () => memberRole === 'admin'
+                ? admin.adminUnmutePersona(author.persona_pk_hash)
+                : active.modUnmutePersona(actor, author.persona_pk_hash)), 'secondary compact mod-control'));
+            break;
+          default:
+            break;
+        }
+      }
+      menu.append(modBar, modConfirm);
+    }
+
+    const peerPersona = author?.persona_pk_hash ? personasByHash.get(author.persona_pk_hash) : undefined;
+    const hasResponse = actions.includes(PersonActionKind.PrivateResponse);
+    const hasDm = actions.includes(PersonActionKind.DirectMessage);
+
+    if (hasResponse && hasDm && post && peerPersona && hasActivePersona()) {
+      menu.append(buildDualContactForm(post, peerPersona, active));
+    } else {
+      if (hasDm && peerPersona) menu.append(buildDirectMessageForm(author, peerPersona, active));
+      if (hasResponse && post) menu.append(buildPrivateResponseForm(post, active));
+    }
+
+    host.replaceChildren(menu);
+    menu.querySelector('textarea, input')?.focus();
+  }
+
+  async function rememberRespondedPost(active, postId) {
+    responded = parseRespondedPosts([...responded, postId]);
+    if (visibleEpoch) respondedEpochs.set(postId, visibleEpoch);
+    if (responseStorageKey) {
+      try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
+      catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
+    }
+    if (visibleEpoch) {
+      const key = String(visibleEpoch);
+      const epochResponded = parseRespondedPosts([...(vault.responded[key] ?? []), postId]);
+      vault = {
+        ...vault,
+        responded: { ...vault.responded, [key]: epochResponded },
+      };
+      await persistVaultQuietly(active);
+    }
+  }
+
+  async function rememberDmPeer(peerHash, active = client) {
+    dmPeers = parseDmPeers([...dmPeers, peerHash]);
+    if (dmPeersKey) {
+      try { sessionStorage.setItem(dmPeersKey, JSON.stringify(dmPeers)); }
+      catch { /* Unavailable sessionStorage still keeps the thread for the current view. */ }
+    }
+    if (visibleEpoch) {
+      const key = String(visibleEpoch);
+      const epochPeers = parseDmPeers([...(vault.dmPeers[key] ?? []), peerHash]);
+      vault = {
+        ...vault,
+        dmPeers: { ...vault.dmPeers, [key]: epochPeers },
+      };
+      await persistVaultQuietly(active);
+    }
   }
 
   function renderThread(post) {
@@ -595,7 +633,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const comments = threads.get(post.post_id);
     if (!comments) {
       rail.append(node('p', 'Replies have not loaded.', 'hint'), button('Load replies', () => void run(async () => {
-        const rows = await active.comments(post);
+        const known = personasByHash.size ? [...personasByHash.values()] : undefined;
+        const rows = await active.comments(post, known);
         if (client !== active) return;
         threads.set(post.post_id, rows);
         renderBoard();
@@ -642,11 +681,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
         row.append(node('p', comment.body, 'outline-body'));
         const footer = node('div', undefined, 'outline-footer');
         const host = node('div', undefined, 'inline-composer');
-        if (comment.author?.status === 'active' && !comment.author.own) {
+        const commentPersonActions = personActionsFor({ author: comment.author });
+        if (commentPersonActions.length) {
           const meta = node('span', undefined, 'outline-meta');
-          const trigger = button(moderatedAuthorLabel(comment.author), () => directMessageForm(comment.author, host), 'handle-trigger');
-          trigger.title = 'Click to send a direct message to @' + comment.author.handle;
-          trigger.setAttribute('aria-label', 'Message @' + comment.author.handle);
+          const authorText = moderatedAuthorLabel(comment.author);
+          const trigger = button(authorText, () => authorActionMenu({ author: comment.author, host }), 'handle-trigger');
+          trigger.title = 'Click for actions on ' + authorText;
+          trigger.setAttribute('aria-label', 'Actions for ' + authorText);
           meta.append(trigger);
           footer.append(meta);
         }
@@ -656,8 +697,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
           await active.deleteComment(comment);
           await loadBoard();
         }, 'reply')));
-        moderationControls(footer, host, {
-          objectType: 'board_comment', objectId: comment.comment_id, author: comment.author,
+        contentModerationControls(footer, host, {
+          objectType: 'board_comment', objectId: comment.comment_id,
           objectEpoch: comment.epoch ?? visibleEpoch,
         });
         row.append(footer, host);
@@ -670,6 +711,28 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
   function renderBoard() {
     const active = client;
+    const counts = computeActivityCounts({ replies, introductions, vault, introActivity });
+    const version = JSON.stringify([
+      Boolean(active),
+      visibleEpoch ?? 0,
+      memberRole,
+      persona?.persona_pk_hash ?? null,
+      persona?.status ?? null,
+      Boolean(persona?.active_in_epoch),
+      postingPolicy,
+      storageNotice,
+      [...moderatorHashes].sort(),
+      [...filters].sort(),
+      [...expandedPosts].sort(),
+      [...expandedComments].sort(),
+      posts,
+      commentCounts,
+      [...threads.entries()].sort(([a], [b]) => a.localeCompare(b)),
+      replies,
+      [...counts.unreadResponseIds].sort(),
+    ]);
+    if (version === boardVersion) return;
+    boardVersion = version;
     const cards = posts.filter(post => filters.has(post.category)).map(post => {
       const expanded = expandedPosts.has(post.post_id);
       const itemKey = 'post:' + post.post_id;
@@ -687,7 +750,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
         expandedPosts.add(post.post_id);
         renderBoard();
         void run(async () => {
-          const rows = await active.comments(post);
+          const known = personasByHash.size ? [...personasByHash.values()] : undefined;
+          const rows = await active.comments(post, known);
           if (client !== active) return;
           threads.set(post.post_id, rows);
           renderBoard();
@@ -696,7 +760,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
             pendingCursorAction = undefined;
             clickCursorFooterButton(action);
           }
-        }, 'Loading replies…');
+        }, threads.has(post.post_id) ? '' : 'Loading replies…');
       }, 'post-toggle outline-toggle');
       toggle.dataset.cursorKey = itemKey;
       toggle.setAttribute('aria-expanded', String(expanded));
@@ -720,16 +784,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
           ...(post.revision > 0 ? ['Edited'] : []),
           ...(post.own ? ['Your post'] : []),
         ];
-        if (!post.own) {
+        const postPersonActions = personActionsFor({ post, author: post.author });
+        if (postPersonActions.length) {
           const meta = node('span', undefined, 'outline-meta');
           const authorText = moderatedAuthorLabel(post.author);
-          const trigger = button(authorText, () => privateContactForm(post, host), 'handle-trigger');
-          trigger.title = post.author?.status === 'active'
-            ? 'Click to message or send a private response to ' + authorText
-            : 'Click to send a private response to this post';
-          trigger.setAttribute('aria-label', post.author?.status === 'active'
-            ? 'Private message ' + authorText
-            : 'Private response to ' + post.title);
+          const trigger = button(authorText, () => authorActionMenu({ post, author: post.author, host }), 'handle-trigger');
+          trigger.title = 'Click for actions on ' + authorText;
+          trigger.setAttribute('aria-label', 'Actions for ' + authorText);
           meta.append(trigger, node('span', ' · ' + metaParts.join(' · ')));
           footer.append(meta);
         } else {
@@ -741,9 +802,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
           await active.deleteBoard(post);
           await loadBoard();
         }, 'post')));
-        if (!post.own && responded.includes(post.post_id)) footer.append(button('Open introduction', () => openIntro(post)));
-        moderationControls(footer, host, {
-          objectType: 'board_post', objectId: post.post_id, author: post.author,
+        contentModerationControls(footer, host, {
+          objectType: 'board_post', objectId: post.post_id,
           objectEpoch: post.epoch ?? visibleEpoch,
         });
         card.append(footer, host);
@@ -754,7 +814,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
     });
     byId('board-posts').replaceChildren(...(cards.length ? cards : [node('p',
       active ? 'No posts in the selected categories.' : 'Sealed membership and the epoch key unlock the board.', 'hint')]));
-    const counts = computeActivityCounts({ replies, introductions, vault, introActivity });
     const byPost = new Map(posts.map(post => [post.post_id, post]));
     const responses = replies.map(response => {
       const post = byPost.get(response.post_id);
@@ -943,7 +1002,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
   async function loadPersonas() {
     const active = client;
     if (!active) { renderPersona(); return []; }
-    let personas = await active.personas();
+    let [personas, moderators] = await Promise.all([
+      active.personas(),
+      active.moderators().catch(() => []),
+    ]);
     let nextPersona = await active.myPersona(personas);
     if (client !== active) return [];
     // Seamlessly carry an existing active @handle into a newly opened epoch with zero clicks.
@@ -961,7 +1023,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
         }
       }
     }
-    const moderators = await active.moderators().catch(() => []);
     if (client !== active) return [];
     moderatorHashes = new Set(moderators);
     takenHandles = new Set(personas.map(item => item.handle));
@@ -1053,13 +1114,31 @@ export function communityUi(config, changeBusy, refreshMembership) {
   async function loadBoard() {
     const active = client;
     if (!active) { renderPersona(); renderContacts(); renderActivityCounters(); return renderBoard(); }
-    const personas = await loadPersonas();
-    if (client !== active) return;
-    const [current, loadedVault] = await Promise.all([
-      active.board(personas),
+    // Wave 1: launch personas, moderators, vault, comment counts, board, responses,
+    // and any already-expanded post threads concurrently in a single RTT.
+    const personasPromise = loadPersonas();
+    const boardPromise = active.board(personasPromise);
+    const responsesPromise = active.responses(boardPromise, personasPromise);
+    const expandedBefore = posts.filter(post => expandedPosts.has(post.post_id));
+    const preloadedThreadsPromise = Promise.all(expandedBefore.map(async post =>
+      [post.post_id, await active.comments(post, personasPromise)]));
+    const [personas, loadedVault, counts, current, received, preloadedThreads] = await Promise.all([
+      personasPromise,
       active.loadLocalVault(),
+      active.commentCounts(),
+      boardPromise,
+      responsesPromise,
+      preloadedThreadsPromise,
     ]);
     if (client !== active) return;
+    const loadedByPostId = new Map(preloadedThreads);
+    const missingExpanded = current.filter(post => expandedPosts.has(post.post_id) && !loadedByPostId.has(post.post_id));
+    if (missingExpanded.length) {
+      const extra = await Promise.all(missingExpanded.map(async post =>
+        [post.post_id, await active.comments(post, personas)]));
+      if (client !== active) return;
+      for (const [id, comments] of extra) loadedByPostId.set(id, comments);
+    }
     vault = loadedVault;
     if (visibleEpoch) {
       const respondedEntries = Object.entries(vault.responded)
@@ -1083,23 +1162,29 @@ export function communityUi(config, changeBusy, refreshMembership) {
       ...dmPeers,
       ...vault.contacts.map(item => item.persona_pk_hash),
     ]);
-    const [received, counts, loadedThreads, dms] = await Promise.all([
-      active.responses(current, personas),
-      active.commentCounts(),
-      Promise.all(current.filter(post => expandedPosts.has(post.post_id)).map(async post =>
-        [post.post_id, await active.comments(post, personas)])),
-      active.directMessages(personas, discoveryPeers),
-    ]);
-    if (client !== active) return;
     posts = current;
     commentCounts = counts;
     threads.clear();
-    for (const [id, comments] of loadedThreads) threads.set(id, comments);
+    for (const [id, comments] of loadedByPostId) threads.set(id, comments);
     replies = received;
+    // Paint Boards immediately after 1 RTT before waiting on DM mailbox fan-out.
+    if (selected === 'board') {
+      renderBoard();
+    }
+    const dms = await active.directMessages(personas, discoveryPeers);
+    if (client !== active) return;
     directThreads = dms;
     introductions = buildIntroductionList(posts, replies, responded, directThreads, vault.ignored);
-    await refreshIntroStatuses(active, introductions);
-    if (client !== active) return;
+    if (selected === 'introductions') {
+      await refreshIntroStatuses(active, introductions);
+      if (client !== active) return;
+    } else {
+      // Refresh intro statuses quietly in the background to update unread badges.
+      void refreshIntroStatuses(active, introductions).then(() => {
+        if (client !== active) return;
+        renderActivityCounters();
+      });
+    }
     renderBoard();
     renderContacts();
     updateIntroductions();
@@ -1474,9 +1559,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const current = selectIntroduction(visible, selectedIntroId);
     selectedIntroId = current?.id;
     renderIntroductions();
-    introDetail.replaceChildren();
     if (!current) {
-      introDetail.append(node('p', 'Conversations appear when you send or receive a private response, or message a @handle directly from the board.', 'hint'));
+      if (introDetailVersion === 'empty') return;
+      introDetailVersion = 'empty';
+      introDetail.replaceChildren(node('p', 'Conversations appear when you send or receive a private response, or message a @handle directly from the board.', 'hint'));
       return;
     }
     const service = client;
@@ -1506,9 +1592,30 @@ export function communityUi(config, changeBusy, refreshMembership) {
     await markConversationSeen(service, current, chatMessages, state);
     if (client !== service || selectedIntroId !== current.id || visibleEpoch !== epoch) return;
 
+    const alreadySaved = Boolean(peerAuthor?.persona_pk_hash && !peerAuthor.own
+      && vault.contacts.some(item => item.persona_pk_hash === peerAuthor.persona_pk_hash));
+    const introEpoch = data?.epoch ?? current.response?.epoch ?? current.post?.epoch ?? epoch;
+    const nextVersion = JSON.stringify([
+      current.id,
+      current.kind,
+      current.title,
+      current.ignored,
+      epoch,
+      introEpoch,
+      peerLabel,
+      alreadySaved,
+      persona?.persona_pk_hash ?? null,
+      persona?.status ?? null,
+      Boolean(persona?.active_in_epoch),
+      Boolean(data),
+      state,
+      isDirect ? current.messages : chatMessages,
+    ]);
+    if (nextVersion === introDetailVersion) return;
+
+    const detailNodes = [];
     const header = node('div', undefined, 'chat-header');
     const heading = node('div');
-    const introEpoch = data?.epoch ?? current.response?.epoch ?? current.post?.epoch ?? epoch;
     const introArchived = !isDirect && introEpoch < visibleEpoch;
     const subtitle = isDirect
       ? 'Direct message · With ' + peerLabel + ' · Epoch ' + epoch
@@ -1517,7 +1624,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
     heading.append(node('h3', current.title), node('p', subtitle, 'muted'));
     const headerActions = node('div', undefined, 'actions');
     if (peerAuthor?.persona_pk_hash && !peerAuthor.own) {
-      const alreadySaved = vault.contacts.some(item => item.persona_pk_hash === peerAuthor.persona_pk_hash);
       const saveBtn = button(alreadySaved ? 'Handle saved ✓' : 'Save @' + peerAuthor.handle, () => void run(async () => {
         await saveHandleContact(peerAuthor);
         saveBtn.textContent = 'Handle saved ✓';
@@ -1534,7 +1640,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       )),
     );
     header.append(heading, headerActions);
-    introDetail.append(header);
+    detailNodes.push(header);
 
     const revealSection = node('details', undefined, 'reveal-section');
     revealSection.id = 'intro-reveal-section';
@@ -1567,7 +1673,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       revealBody.append(node('p', 'Once ' + peerLabel + ' replies, you can start a double-opt-in contact exchange here.', 'hint'));
     }
     revealSection.append(revealBody);
-    introDetail.append(revealSection);
+    detailNodes.push(revealSection);
 
     const thread = node('div', undefined, 'chat-thread');
     thread.id = 'chat-messages';
@@ -1586,7 +1692,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         thread.append(renderChatBubble(msg.own ? 'You' : peerLabel, msg.text, msg.own));
       }
     }
-    introDetail.append(thread);
+    detailNodes.push(thread);
 
     const canSendDirect = !isDirect || (persona?.status === 'active' && persona.active_in_epoch);
     const canSendInThread = isDirect ? canSendDirect : introEpoch === visibleEpoch;
@@ -1600,7 +1706,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const sendBtn = node('button', 'Send message');
       sendBtn.type = 'submit';
       chatForm.append(field, sendBtn);
-      introDetail.append(chatForm);
+      detailNodes.push(chatForm);
       onSubmit(chatForm, async ({ text }) => {
         if (isDirect) {
           await service.sendDirectMessage(current.peer, text.trim());
@@ -1612,16 +1718,17 @@ export function communityUi(config, changeBusy, refreshMembership) {
         }
       }, 'Sending encrypted message…', 'Message sent.');
     } else if (isDirect) {
-      introDetail.append(node('p', 'Claim or activate a handle in Membership to reply in direct messages.', 'hint'));
+      detailNodes.push(node('p', 'Claim or activate a handle in Membership to reply in direct messages.', 'hint'));
     } else if (introArchived) {
-      introDetail.append(node('p', 'This post conversation is from Epoch ' + introEpoch + ' and is read-only. Start a Direct Message to keep chatting.', 'hint'));
+      detailNodes.push(node('p', 'This post conversation is from Epoch ' + introEpoch + ' and is read-only. Start a Direct Message to keep chatting.', 'hint'));
     }
+    introDetailVersion = nextVersion;
+    introDetail.replaceChildren(...detailNodes);
   }
 
   async function loadPolls() {
     const active = client;
-    if (active) await loadPersonas();
-    const polls = active ? await active.polls() : [];
+    const [, polls] = active ? await Promise.all([loadPersonas(), active.polls()]) : [null, []];
     if (client !== active) return;
     const version = JSON.stringify([polls, canModerate(), persona?.persona_pk_hash]);
     if (version === pollVersion) return;
@@ -1636,7 +1743,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       card.append(heading, node('p', poll.total_votes + ' total votes', 'muted'));
       const footer = node('div', undefined, 'outline-footer');
       const host = node('div', undefined, 'inline-composer');
-      moderationControls(footer, host, {
+      contentModerationControls(footer, host, {
         objectType: 'poll', objectId: poll.poll_id, objectEpoch: poll.epoch ?? visibleEpoch,
       });
       card.append(footer, host);
@@ -1934,7 +2041,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
         if (pollRefreshInFlight) return;
         pollRefreshInFlight = true;
         void loadPolls().catch(() => {}).finally(() => { pollRefreshInFlight = false; });
-      } else if (selected === 'board' && !isTypingTarget(document.activeElement) && byId('compose-panel')?.hidden) {
+      } else if (selected === 'board'
+        && !isTypingTarget(document.activeElement)
+        && byId('compose-panel')?.hidden
+        && !byId('board-posts').querySelector('.inline-composer > *')) {
         void run(loadBoard);
       }
     },
@@ -2000,6 +2110,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
       toggleNewDm(false);
       toggleShortcuts(false);
       replies = [];
+      boardVersion = '';
+      introDetailVersion = '';
       pollVersion = '';
       voted.clear();
       for (const id of ['new-post', 'new-poll']) byId(id).reset();
@@ -2070,6 +2182,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
       toggleCompose(false);
       toggleShortcuts(false);
       replies = [];
+      boardVersion = '';
+      introDetailVersion = '';
       pollVersion = '';
       voted.clear();
       enable('new-post', canPostWithPolicy());
