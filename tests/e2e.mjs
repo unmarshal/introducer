@@ -12,7 +12,7 @@ import { startStewards } from '../stewards/server.mjs';
 import { startPwa } from '../pwa/serve.mjs';
 import { x25519 } from '@noble/curves/ed25519.js';
 import {
-  blindRenewal, derive, inviteCodeHash, decodePhrase, digest, directoryIdentity, generatePhrase, hex, importEpochKey,
+  blindRenewal, derive, inviteCodeHash, decodePhrase, digest, directoryIdentity, generatePhrase, hashValue, hex, importEpochKey,
   issueRequest, lookupRequest, membershipCommitment, publicKey, randomBytes, signAdminRequest, signValue, unblindRenewal, unhex, verifyValue,
 } from '../sdk/crypto.mjs';
 import { listen, send } from '../sdk/http.mjs';
@@ -746,7 +746,42 @@ try {
     for (const [field, value] of Object.entries(expected)) assert.equal(status[field], value);
     return status;
   };
+  // M1 regression checks: unauthenticated requester deposit and targeted hid poisoning are both rejected.
+  {
+    const attackerSig = randomBytes(32);
+    const attackerPub = publicKey(attackerSig);
+    const fakeEphem = randomBytes(32);
+    const fakeEphemPub = hex(x25519.getPublicKey(fakeEphem));
+    const fakeAad = ['proxeny-intro-v1', D, '1', requester.hid, 'requester', fakeEphemPub];
+    const fakeShared = x25519.getSharedSecret(fakeEphem, unhex(requester.peerKemPub, 32));
+    const fakeKey = derive(fakeShared, fakeAad, 32);
+    const fakeBox = { ephem_pub: fakeEphemPub, ...(await encryptPadded(fakeKey, { contact: 'spam' }, paddedSizes.contact, fakeAad)) };
+    const fakePkgHash = hashValue(['intro-pkg-v1', fakeBox.ephem_pub, fakeBox.iv_hex, fakeBox.ciphertext_hex]);
+    const fakeSig = signValue(attackerSig, ['intro-deposit-v1', D, '1', requester.hid, 'requester', attackerPub, fakePkgHash]);
+    // 1. Unauthenticated requester deposit without ZK proof must fail with 400 (no disk write).
+    await assert.rejects(coordinator('intros/deposit', {
+      epoch: 1, hid: requester.hid, intro_salt: requester.intro_salt, role: 'requester',
+      req_sig_pub: attackerPub, resp_sig_pub: requester.resp_sig_pub,
+      pkg_hash: fakePkgHash, signature: fakeSig, ...fakeBox,
+    }), expectHttp(400, /fields/u));
+    // 2. Targeted poisoning with a valid member's ZK proof but attacker keys targeting honest hid must fail with 400.
+    const period = utcPeriod();
+    const poisonProof = await proveMembership(carol.entropy, D, 1,
+      (await checkMembership(config, epoch1, carol.entropy, 1, null, communityFetch)).members,
+      messageHash(D, 1, 'enter', hashValue([requester.hid, fakePkgHash])),
+      scopeHash(D, 1, 'enter', period, 7));
+    await assert.rejects(coordinator('intros/deposit', {
+      epoch: 1, hid: requester.hid, intro_salt: requester.intro_salt, role: 'requester',
+      req_sig_pub: attackerPub, resp_sig_pub: requester.resp_sig_pub,
+      pkg_hash: fakePkgHash, signature: fakeSig, ...fakeBox,
+      period, slot: 7, proof: poisonProof,
+    }), expectHttp(400, /Introduction ID does not match keys/u));
+    assert.equal(coord.query('SELECT COUNT(*) AS n FROM intros').n, 0);
+  }
   assert.equal((await aliceCommunity.deposit(requester, contacts[0])).committed, 0);
+  const reqEnter = requests.get('/v1/intros/deposit');
+  assert(await verifyProof(reqEnter.proof));
+  assert(!Object.hasOwn(reqEnter, 'post_id'));
   const halfDeposit = await noPackages({ has_req_deposit: true, has_resp_deposit: false });
   await assert.rejects(aliceCommunity.accept(requester, halfDeposit), expectHttp(409, /must deposit/u));
   assert.equal((await bobCommunity.deposit(responder, contacts[1])).committed, 0);

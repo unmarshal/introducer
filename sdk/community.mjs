@@ -773,12 +773,14 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const respKemPub = response?.responder_intro_kem_pub ?? keys.kemPub;
     zeroizeKeys(keys);
 
-    const hid = hashValue(domainTagFor(introEpoch, 'intro-hid-v1', post_id, req_intro_kem_pub, req_sig_pub, respKemPub, resp_sig_pub));
+    const intro_salt = hashValue(domainTagFor(introEpoch, 'intro-context-v1', post_id, req_intro_kem_pub, respKemPub));
+    const hid = hashValue(domainTagFor(introEpoch, 'intro-hid-v2', intro_salt, req_sig_pub, resp_sig_pub));
     return {
       kind: ConversationKind.PostIntro,
       epoch: introEpoch,
       post_epoch: postEpoch,
       hid,
+      intro_salt,
       role,
       post_id,
       req_sig_pub,
@@ -800,11 +802,13 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const respKemPub = role === 'responder' ? ownKeys.kemPub : peerIntroKeys.intro_kem_pub;
     const resp_sig_pub = role === 'responder' ? ownKeys.sigPub : peerIntroKeys.intro_sig_pub;
     zeroizeKeys(ownKeys);
-    const hid = hashValue(domainTagFor(introEpoch, 'intro-hid-v1', pairId, reqKemPub, req_sig_pub, respKemPub, resp_sig_pub));
+    const intro_salt = hashValue(domainTagFor(introEpoch, 'intro-context-v1', pairId, reqKemPub, respKemPub));
+    const hid = hashValue(domainTagFor(introEpoch, 'intro-hid-v2', intro_salt, req_sig_pub, resp_sig_pub));
     return {
       kind: ConversationKind.Direct,
       epoch: introEpoch,
       hid,
+      intro_salt,
       role,
       pair_id: pairId,
       req_sig_pub,
@@ -816,7 +820,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   async function deposit(intro, contact) {
     requireValue(isNonEmptyText(contact), 'Enter the contact details you want to share');
     const introEpoch = intro.epoch ?? epoch;
-    const { hid, role, req_sig_pub, resp_sig_pub, peerKemPub } = intro;
+    const { hid, intro_salt, role, req_sig_pub, resp_sig_pub, peerKemPub } = intro;
     const box = await sealBox(peerKemPub, { contact }, paddedSizes.contact, introContextFor(introEpoch, hid, role));
     const pkg_hash = packageHash(box);
 
@@ -824,11 +828,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const signature = signValue(keys.sig, depositValue(D, introEpoch, hid, role, keys.sigPub, pkg_hash));
     zeroizeKeys(keys);
 
-    const body = { epoch: introEpoch, hid, role, req_sig_pub, resp_sig_pub, pkg_hash, signature, ...box };
-    if (role === 'responder') {
-      return submitRateLimited('/intros/deposit', body, 'enter', hashValue([hid, pkg_hash]));
-    }
-    return callCoordinator('/intros/deposit', body);
+    const body = { epoch: introEpoch, hid, intro_salt, role, req_sig_pub, resp_sig_pub, pkg_hash, signature, ...box };
+    return submitRateLimited('/intros/deposit', body, 'enter', hashValue([hid, pkg_hash]));
   }
 
   function signIntroAction(intro, action, payload) {

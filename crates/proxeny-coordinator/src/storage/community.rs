@@ -316,17 +316,8 @@ impl Community<'_> {
             enrollment::active(self.db)?,
             &period_at(now),
         )?;
-        if let Some(proof) = proof {
-            return self.proof_write(&proof, authorize, |tx, _, created| {
-                save_deposit(tx, &deposit, created)
-            });
-        }
-        let tx = immediate(self.db)?;
-        let response = save_deposit(&tx, &deposit, now)?;
-        Ok(PendingWrite {
-            transaction: tx,
-            response,
-            proof_at: None,
+        self.proof_write(&proof, authorize, |tx, _, created| {
+            save_deposit(tx, &deposit, created)
         })
     }
 

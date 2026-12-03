@@ -511,6 +511,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await newcomer.locator('#tab-board').getAttribute('aria-selected'), 'true');
     assert.equal(issues, 0);
     await newcomer.locator('#telemetry-handle').getByText('HANDLE @patient-kestrel', { exact: true }).waitFor();
+    await newcomer.locator('#lock:enabled').waitFor();
     await newcomer.evaluate(() => {
       for (const key of Object.keys(localStorage)) if (key.includes(':handle-salt:')) localStorage.removeItem(key);
     });
@@ -522,6 +523,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     assert.equal(issues, 1);
     await newcomer.locator('#telemetry-handle').getByText('HANDLE @patient-kestrel', { exact: true }).waitFor();
+    await newcomer.locator('#lock:enabled').waitFor();
 
     // Passkey (WebAuthn PRF) local wrap, 1-tap unlock, and removal with zero server footprint.
     await newcomer.addInitScript(() => {

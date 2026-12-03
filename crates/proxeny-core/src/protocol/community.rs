@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Rejection,
-    crypto::{Ed25519PubKey, digest, hash_value, is_hex, verify_value},
+    crypto::{Ed25519PubKey, digest, hash_value, is_hex, valid_public_key, verify_value},
     groth16,
     protocol::{
         self, Envelope, EnvelopeKind, EpochNumber, Intro, IntroAction, RateLimitKind, Role,
@@ -328,6 +328,23 @@ impl<'a> PollVote<'a> {
     }
 }
 
+pub fn intro_hid_v2(
+    deployment: &str,
+    epoch: EpochNumber,
+    intro_salt: &str,
+    req_sig_pub: &str,
+    resp_sig_pub: &str,
+) -> String {
+    hash_value(&json!([
+        "intro-hid-v2",
+        deployment,
+        epoch.get().to_string(),
+        intro_salt,
+        req_sig_pub,
+        resp_sig_pub
+    ]))
+}
+
 pub struct IntroDeposit<'a> {
     pub epoch: EpochNumber,
     pub hid: &'a str,
@@ -343,27 +360,35 @@ impl<'a> IntroDeposit<'a> {
         deployment: &str,
         active: Option<i64>,
         period: &str,
-    ) -> Result<(Self, Option<ProofWrite<'a>>), Rejection> {
-        let mut required = vec![
-            "epoch",
-            "hid",
-            "role",
-            "signature",
-            "req_sig_pub",
-            "resp_sig_pub",
-            "pkg_hash",
-            "ephem_pub",
-            "iv_hex",
-            "ciphertext_hex",
-        ];
-        if body["role"] == "responder" {
-            required.extend(["period", "slot", "proof"]);
-        }
-        protocol::fields(body, &required, &[])?;
+    ) -> Result<(Self, ProofWrite<'a>), Rejection> {
+        // Both requester and responder deposits require a rate-limited membership proof
+        // (closing unauthenticated storage exhaustion) and bind `hid` to both signing keys
+        // via `intro-hid-v2` (preventing targeted first-writer-wins poisoning).
+        protocol::fields(
+            body,
+            &[
+                "epoch",
+                "hid",
+                "intro_salt",
+                "role",
+                "signature",
+                "req_sig_pub",
+                "resp_sig_pub",
+                "pkg_hash",
+                "ephem_pub",
+                "iv_hex",
+                "ciphertext_hex",
+                "period",
+                "slot",
+                "proof",
+            ],
+            &[],
+        )?;
         let epoch = write_epoch(body)?;
         protocol::active_epoch(epoch.get(), active)?;
         let envelope = protocol::validate_envelope(body, CONTACT_SIZE, EnvelopeKind::Ephemeral)?;
         let hid = hex_field(&body["hid"], 32, "Invalid introduction")?;
+        let intro_salt = hex_field(&body["intro_salt"], 32, "Invalid introduction salt")?;
         let role = Role::parse(&body["role"])?;
         let hash = protocol::package_hash(&envelope);
         if body["pkg_hash"] != hash {
@@ -373,6 +398,12 @@ impl<'a> IntroDeposit<'a> {
             body["req_sig_pub"].as_str().unwrap_or_default(),
             body["resp_sig_pub"].as_str().unwrap_or_default(),
         ];
+        if !valid_public_key(keys[0]) || !valid_public_key(keys[1]) || keys[0] == keys[1] {
+            return Err(Rejection::bad("Invalid introduction keys"));
+        }
+        if hid != intro_hid_v2(deployment, epoch, intro_salt, keys[0], keys[1]) {
+            return Err(Rejection::bad("Introduction ID does not match keys"));
+        }
         let own = keys[role.index()];
         let payload = json!([
             "intro-deposit-v1",
@@ -398,19 +429,15 @@ impl<'a> IntroDeposit<'a> {
             hash,
             envelope,
         };
-        let proof = if role == Role::Responder {
-            let digest = hash_value(&json!([hid, deposit.hash]));
-            Some(ProofWrite::rate_limited(
-                body,
-                deployment,
-                RateLimitKind::Enter,
-                epoch,
-                &digest,
-                period,
-            )?)
-        } else {
-            None
-        };
+        let digest = hash_value(&json!([hid, deposit.hash]));
+        let proof = ProofWrite::rate_limited(
+            body,
+            deployment,
+            RateLimitKind::Enter,
+            epoch,
+            &digest,
+            period,
+        )?;
         Ok((deposit, proof))
     }
 }
@@ -1222,6 +1249,127 @@ mod comment_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod intro_deposit_tests {
+    use ed25519_dalek::SigningKey;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::crypto::{public_key, sign_value};
+
+    fn signed_deposit_body(
+        deployment: &str,
+        role: Role,
+        req_key: &SigningKey,
+        resp_key: &SigningKey,
+        intro_salt: &str,
+        hid_override: Option<String>,
+        include_proof: bool,
+    ) -> Value {
+        let req_pub = public_key(req_key);
+        let resp_pub = public_key(resp_key);
+        let epoch = EpochNumber::new(1).unwrap();
+        let hid = hid_override
+            .unwrap_or_else(|| intro_hid_v2(deployment, epoch, intro_salt, &req_pub, &resp_pub));
+        let ephem_pub = "11".repeat(32);
+        let iv_hex = "22".repeat(12);
+        let ciphertext_hex = "33".repeat(CONTACT_SIZE + 16);
+        let envelope = Envelope {
+            ephem_pub: Some(ephem_pub.clone()),
+            iv_hex: iv_hex.clone(),
+            ciphertext_hex: ciphertext_hex.clone(),
+        };
+        let pkg_hash = protocol::package_hash(&envelope);
+        let (own_key, own_pub) = match role {
+            Role::Requester => (req_key, req_pub.as_str()),
+            Role::Responder => (resp_key, resp_pub.as_str()),
+        };
+        let sig_payload = json!([
+            "intro-deposit-v1",
+            deployment,
+            "1",
+            hid,
+            role.label(),
+            own_pub,
+            pkg_hash
+        ]);
+        let signature = sign_value(own_key, &sig_payload);
+        let mut body = json!({
+            "epoch": 1,
+            "hid": hid,
+            "intro_salt": intro_salt,
+            "role": role.label(),
+            "signature": signature,
+            "req_sig_pub": req_pub,
+            "resp_sig_pub": resp_pub,
+            "pkg_hash": pkg_hash,
+            "ephem_pub": ephem_pub,
+            "iv_hex": iv_hex,
+            "ciphertext_hex": ciphertext_hex,
+        });
+        if include_proof {
+            let map = body.as_object_mut().unwrap();
+            map.insert("period".into(), json!("2026-01-01"));
+            map.insert("slot".into(), json!(0));
+            map.insert(
+                "proof".into(),
+                json!({
+                    "merkleTreeDepth": 16,
+                    "merkleTreeRoot": "1",
+                    "nullifier": "2",
+                    "message": "3",
+                    "scope": "4",
+                    "points": ["1", "2", "3", "4", "5", "6", "7", "8"]
+                }),
+            );
+        }
+        body
+    }
+
+    #[test]
+    fn requester_and_responder_deposits_both_require_proof_and_key_bound_hid() {
+        let req = SigningKey::from_bytes(&[1; 32]);
+        let resp = SigningKey::from_bytes(&[2; 32]);
+        let eve = SigningKey::from_bytes(&[3; 32]);
+        let salt = "aa".repeat(32);
+
+        // M1 impact 1: Unauthenticated requester deposit (no proof) must be rejected.
+        let unauth_req =
+            signed_deposit_body("test", Role::Requester, &req, &resp, &salt, None, false);
+        assert!(IntroDeposit::parse(&unauth_req, "test", Some(1), "2026-01-01").is_err());
+
+        // M1 impact 2: Targeted poisoning (attacker keys targeting honest pair's hid) must be rejected.
+        let honest_hid = intro_hid_v2(
+            "test",
+            EpochNumber::new(1).unwrap(),
+            &salt,
+            &public_key(&req),
+            &public_key(&resp),
+        );
+        let poisoned = signed_deposit_body(
+            "test",
+            Role::Requester,
+            &eve,
+            &resp,
+            &salt,
+            Some(honest_hid),
+            true,
+        );
+        let err = IntroDeposit::parse(&poisoned, "test", Some(1), "2026-01-01")
+            .err()
+            .expect("poisoned hid must be rejected");
+        assert_eq!(err.message, "Introduction ID does not match keys");
+
+        // Both requester and responder parse cleanly when proof and key-bound hid are present.
+        for role in [Role::Requester, Role::Responder] {
+            let valid = signed_deposit_body("test", role, &req, &resp, &salt, None, true);
+            let (deposit, _proof) = IntroDeposit::parse(&valid, "test", Some(1), "2026-01-01")
+                .expect("valid deposit with proof");
+            assert!(deposit.role == role);
         }
     }
 }
