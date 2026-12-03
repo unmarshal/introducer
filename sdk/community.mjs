@@ -10,6 +10,8 @@ import {
 } from './persona.mjs';
 import {
   ConversationKind, MessageVerificationState, mailboxPayloadDigest, mailboxAad,
+  responsePayloadDigest, responseDeleteSigValue, mailboxDeleteSigValue,
+  deriveResponseDeleteSeed, deriveIntroMessageDeleteSeed, deriveDmDeleteSeed,
   introChatTag, introMessageSigValue, deriveIntroMessageKey,
   dmInboxTag, dmPairId, dmMessageSigValue, personaKemPublicKey, personaKemSecretKey,
   deriveDmEphemeral, verifyIntroMessage, verifyDirectMessage,
@@ -865,8 +867,58 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       }
     }
 
-    const box = await sealBox(request_kem_pub, payload, paddedSizes.response, domainTag('proxeny-response-v1', response_id));
-    return submitRateLimited('/responses', { response_id, ...box }, 'respond', ciphertextDigest(box, paddedSizes.response));
+    let ephemeral;
+    let shared;
+    let boxKey;
+    let deleteSeed;
+    try {
+      ephemeral = randomBytes(32);
+      const ephem_pub = hex(x25519.getPublicKey(ephemeral));
+      const aad = [...domainTag('proxeny-response-v1', response_id), ephem_pub];
+      shared = x25519.getSharedSecret(ephemeral, unhex(request_kem_pub, 32));
+      boxKey = derive(shared, aad, 32);
+      deleteSeed = deriveResponseDeleteSeed(shared, D, epoch, response_id);
+      const delete_pubkey_hash = editPubkeyHash(publicKey(deleteSeed));
+      const encrypted = await encryptPadded(boxKey, payload, paddedSizes.response, aad);
+      const box = { ephem_pub, ...encrypted };
+      return await submitRateLimited(
+        '/responses',
+        { response_id, ...box, delete_pubkey_hash },
+        'respond',
+        responsePayloadDigest(response_id, ciphertextDigest(box, paddedSizes.response), delete_pubkey_hash),
+      );
+    } finally {
+      ephemeral?.fill(0);
+      shared?.fill(0);
+      boxKey?.fill(0);
+      deleteSeed?.fill(0);
+    }
+  }
+
+  async function deleteResponse(post, response) {
+    requireValue(post?.own, 'Only the post author can delete received responses');
+    requireValue(response && response.post_id === post.post_id, 'Response belongs to another post');
+    requireValue(isHex(response.response_id, 16) && isValidKemPub(response.ephem_pub), 'Invalid response reference');
+    const postEpoch = post.epoch ?? epoch;
+    const targetEpoch = response.epoch ?? epoch;
+    const reqKeys = requestKeysFor(postEpoch, post.post_id);
+    let shared;
+    let deleteSeed;
+    try {
+      shared = x25519.getSharedSecret(reqKeys.kem, unhex(response.ephem_pub, 32));
+      deleteSeed = deriveResponseDeleteSeed(shared, D, targetEpoch, response.response_id);
+      const delete_sig = signValue(deleteSeed, responseDeleteSigValue(D, targetEpoch, response.response_id));
+      return await callCoordinator('/responses/delete', {
+        epoch: targetEpoch,
+        response_id: response.response_id,
+        delete_pubkey: publicKey(deleteSeed),
+        delete_sig,
+      });
+    } finally {
+      zeroizeKeys(reqKeys);
+      shared?.fill(0);
+      deleteSeed?.fill(0);
+    }
   }
 
   async function responses(postsOrPromise, knownPersonas) {
@@ -929,7 +981,15 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
           const verified = verifyResponsePersona(D, targetEpoch, value, authors);
           if (verified.state === ResponseAttributionState.Invalid) continue;
 
-          results.push({ ...value, epoch: targetEpoch, archived: targetEpoch < epoch, author: verified.author, created_at: row.created_at });
+          results.push({
+            ...value,
+            epoch: targetEpoch,
+            archived: targetEpoch < epoch,
+            author: verified.author,
+            created_at: row.created_at,
+            ephem_pub: row.ephem_pub,
+            deletable: isHex(row.delete_pubkey_hash, 32),
+          });
         }
       }
     } finally {
@@ -1071,21 +1131,30 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const keys = introKeysFor(intro);
     let shared;
     let msgKey;
+    let deleteSeed;
     try {
       const ephem_pub = hex(x25519.getPublicKey(ephem));
       shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
       msgKey = deriveIntroMessageKey(shared, D, introEpoch, tag_hex, msg_id, ephem_pub);
+      deleteSeed = deriveIntroMessageDeleteSeed(shared, D, introEpoch, tag_hex, msg_id, ephem_pub);
+      const delete_pubkey_hash = editPubkeyHash(publicKey(deleteSeed));
       const sender_sig = signValue(keys.sig, introMessageSigValue(D, introEpoch, intro.hid, msg_id, intro.role, cleanText));
       const payload = { kind: ConversationKind.PostIntro, hid: intro.hid, msg_id, role: intro.role, text: cleanText, sender_sig };
       const aad = mailboxAad(D, introEpoch, msg_id, tag_hex, ephem_pub);
       const encrypted = await encryptPadded(msgKey, payload, paddedSizes.mailbox, aad);
       const box = { ephem_pub, ...encrypted };
-      return await submitRateLimited('/mailbox', { msg_id, tag_hex, ...box }, 'post', mailboxPayloadDigest(msg_id, tag_hex, box));
+      return await submitRateLimited(
+        '/mailbox',
+        { msg_id, tag_hex, ...box, delete_pubkey_hash },
+        'post',
+        mailboxPayloadDigest(msg_id, tag_hex, box, delete_pubkey_hash),
+      );
     } finally {
       ephem.fill(0);
       zeroizeKeys(keys);
       shared?.fill(0);
       msgKey?.fill(0);
+      deleteSeed?.fill(0);
     }
   }
 
@@ -1105,7 +1174,15 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
           const aad = mailboxAad(D, introEpoch, row.msg_id, tag_hex, row.ephem_pub);
           const payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
           const verified = verifyIntroMessage(D, introEpoch, intro, row, payload);
-          if (verified.state === MessageVerificationState.Verified) messages.push(verified.message);
+          if (verified.state === MessageVerificationState.Verified) {
+            messages.push({
+              ...verified.message,
+              epoch: introEpoch,
+              tag_hex,
+              ephem_pub: row.ephem_pub,
+              server_deletable: isHex(row.delete_pubkey_hash, 32),
+            });
+          }
         } catch {
           // Drop undecryptable or forged mailbox rows fail-closed.
         } finally {
@@ -1117,6 +1194,30 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       shared?.fill(0);
     }
     return messages.sort((left, right) => left.created_at - right.created_at || left.msg_id.localeCompare(right.msg_id));
+  }
+
+  async function deleteIntroMessage(intro, message) {
+    requireValue(intro && isHex(message?.msg_id, 16) && isValidKemPub(message?.ephem_pub), 'Invalid intro message reference');
+    const msgEpoch = message.epoch ?? intro.epoch ?? epoch;
+    const tag_hex = message.tag_hex ?? introChatTag(D, msgEpoch, intro.hid);
+    const keys = introKeysFor(intro);
+    let shared;
+    let deleteSeed;
+    try {
+      shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
+      deleteSeed = deriveIntroMessageDeleteSeed(shared, D, msgEpoch, tag_hex, message.msg_id, message.ephem_pub);
+      const delete_sig = signValue(deleteSeed, mailboxDeleteSigValue(D, msgEpoch, message.msg_id));
+      return await callCoordinator('/mailbox/delete', {
+        epoch: msgEpoch,
+        msg_id: message.msg_id,
+        delete_pubkey: publicKey(deleteSeed),
+        delete_sig,
+      });
+    } finally {
+      zeroizeKeys(keys);
+      shared?.fill(0);
+      deleteSeed?.fill(0);
+    }
   }
 
   async function sendDirectMessage(recipientPersona, text) {
@@ -1139,12 +1240,17 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const tag_hex = dmInboxTag(D, epoch, recipientPersona.persona_pk_hash);
     const key = ownPersonaKey(ownPersona);
     let ephem;
+    let shared;
     let msgKey;
+    let deleteSeed;
     try {
       ephem = deriveDmEphemeral(key.seed, D, epoch, recipientPersona.persona_pk_hash, msg_id);
       const ephem_pub = hex(x25519.getPublicKey(ephem));
       const aad = mailboxAad(D, epoch, msg_id, tag_hex, ephem_pub);
-      msgKey = deriveBoxKey(ephem, personaKemPublicKey(recipientPersona.persona_pk), aad);
+      shared = x25519.getSharedSecret(ephem, unhex(personaKemPublicKey(recipientPersona.persona_pk), 32));
+      msgKey = derive(shared, aad, 32);
+      deleteSeed = deriveDmDeleteSeed(shared, D, epoch, tag_hex, msg_id, ephem_pub);
+      const delete_pubkey_hash = editPubkeyHash(publicKey(deleteSeed));
       const sender_sig = signValue(key.seed, dmMessageSigValue(
         D, epoch, msg_id, key.persona_pk, recipientPersona.persona_pk_hash, intro_kem_pub, intro_sig_pub, cleanText,
       ));
@@ -1160,11 +1266,18 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       };
       const encrypted = await encryptPadded(msgKey, payload, paddedSizes.mailbox, aad);
       const box = { ephem_pub, ...encrypted };
-      return await submitRateLimited('/mailbox', { msg_id, tag_hex, ...box }, 'post', mailboxPayloadDigest(msg_id, tag_hex, box));
+      return await submitRateLimited(
+        '/mailbox',
+        { msg_id, tag_hex, ...box, delete_pubkey_hash },
+        'post',
+        mailboxPayloadDigest(msg_id, tag_hex, box, delete_pubkey_hash),
+      );
     } finally {
       key.seed.fill(0);
       ephem?.fill(0);
+      shared?.fill(0);
       msgKey?.fill(0);
+      deleteSeed?.fill(0);
     }
   }
 
@@ -1230,7 +1343,14 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
             if (!peer) continue;
             discoveredPeers.add(peer.persona_pk_hash);
             const thread = ensureThread(me, peer);
-            thread.messages.push({ ...verified.message, epoch: targetEpoch, own: false });
+            thread.messages.push({
+              ...verified.message,
+              epoch: targetEpoch,
+              own: false,
+              tag_hex: incomingTag,
+              ephem_pub: row.ephem_pub,
+              server_deletable: isHex(row.delete_pubkey_hash, 32),
+            });
             if (!thread.peerIntro || targetEpoch >= thread.peerIntro.epoch) {
               thread.peerIntro = {
                 epoch: targetEpoch,
@@ -1281,7 +1401,14 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
             const verified = verifyDirectMessage(D, targetEpoch, peerHash, row, payload, epochAuthors);
             if (verified.state !== MessageVerificationState.Verified) continue;
             const thread = ensureThread(me, peer);
-            thread.messages.push({ ...verified.message, epoch: targetEpoch, own: true });
+            thread.messages.push({
+              ...verified.message,
+              epoch: targetEpoch,
+              own: true,
+              tag_hex: peerTag,
+              ephem_pub: row.ephem_pub,
+              server_deletable: isHex(row.delete_pubkey_hash, 32),
+            });
           }
         }
       } finally {
@@ -1314,6 +1441,46 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         };
       })
       .sort((left, right) => (right.messages.at(-1)?.created_at ?? 0) - (left.messages.at(-1)?.created_at ?? 0));
+  }
+
+  async function deleteDirectMessage(ownPersona, peerPersona, message) {
+    requireValue(ownPersona?.own, 'Own persona is required');
+    requireValue(peerPersona && validPublicKey(peerPersona.persona_pk), 'Peer persona is required');
+    requireValue(isHex(message?.msg_id, 16) && isValidKemPub(message?.ephem_pub), 'Invalid direct message reference');
+    const msgEpoch = message.epoch ?? epoch;
+    const tag_hex = message.tag_hex ?? dmInboxTag(
+      D,
+      msgEpoch,
+      message.own ? peerPersona.persona_pk_hash : ownPersona.persona_pk_hash,
+    );
+    const meKey = ownPersonaKey(ownPersona);
+    let ephem;
+    let meKemPriv;
+    let shared;
+    let deleteSeed;
+    try {
+      if (message.own) {
+        ephem = deriveDmEphemeral(meKey.seed, D, msgEpoch, peerPersona.persona_pk_hash, message.msg_id);
+        shared = x25519.getSharedSecret(ephem, unhex(personaKemPublicKey(peerPersona.persona_pk), 32));
+      } else {
+        meKemPriv = personaKemSecretKey(meKey.seed);
+        shared = x25519.getSharedSecret(meKemPriv, unhex(message.ephem_pub, 32));
+      }
+      deleteSeed = deriveDmDeleteSeed(shared, D, msgEpoch, tag_hex, message.msg_id, message.ephem_pub);
+      const delete_sig = signValue(deleteSeed, mailboxDeleteSigValue(D, msgEpoch, message.msg_id));
+      return await callCoordinator('/mailbox/delete', {
+        epoch: msgEpoch,
+        msg_id: message.msg_id,
+        delete_pubkey: publicKey(deleteSeed),
+        delete_sig,
+      });
+    } finally {
+      meKey.seed.fill(0);
+      ephem?.fill(0);
+      meKemPriv?.fill(0);
+      shared?.fill(0);
+      deleteSeed?.fill(0);
+    }
   }
 
   // --- Device-local encrypted contacts & ignored threads vault ---
@@ -1450,6 +1617,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     deleteBoard,
     board,
     respond,
+    deleteResponse,
     responses,
     introduction,
     directIntroduction,
@@ -1457,8 +1625,10 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     reveal,
     sendIntroMessage,
     introMessages,
+    deleteIntroMessage,
     sendDirectMessage,
     directMessages,
+    deleteDirectMessage,
     loadLocalVault,
     saveLocalVault,
     createPoll,

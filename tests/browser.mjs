@@ -1112,7 +1112,11 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await recruiterCard.getByRole('button', { name: 'Reach out privately', exact: true }).click();
     await recruiterCard.locator('.inline-composer textarea').fill('Confidential VP Data role for Nov cycle.');
     await recruiterCard.locator('.inline-composer button[type=submit]').click();
+    await recruiterCard.locator('.inline-composer form').waitFor({ state: 'detached', timeout: 60_000 });
     await recruiterPage.getByText(/Sent privately/u).waitFor({ timeout: 60_000 });
+    await recruiterCard.getByText('Pitch sent ✓', { exact: true }).waitFor();
+    await recruiterCard.getByRole('button', { name: 'Open in Messages', exact: true }).waitFor();
+    assert.equal(await recruiterCard.getByRole('button', { name: 'Reach out privately', exact: true }).count(), 0);
 
     // Candidate opens pitch from Jobs and exchanges structured Name + Contact + Resume reveal packet.
     await candidatePage.locator('#refresh-jobs').click();
@@ -1170,6 +1174,37 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await ownRole.getByRole('button', { name: 'Mark filled', exact: true }).click();
     await recruiterPage.getByText('Status updated.', { exact: true }).waitFor({ timeout: 60_000 });
     assert.equal(await recruiterPage.locator('#jobs-list article').filter({ hasText: 'General Counsel' }).count(), 0);
+
+    // Recruiter deletes a single message in Messages, then deletes the conversation cleanly (not ignored).
+    await recruiterPage.locator('#tab-introductions').click();
+    await recruiterPage.locator('#chat-form textarea').fill('Can we schedule Thursday morning?');
+    await recruiterPage.locator('#chat-form button[type=submit]').click();
+    const sentBubble = recruiterPage.locator('#chat-messages .chat-bubble').filter({ hasText: 'Can we schedule Thursday morning?' });
+    await sentBubble.waitFor({ timeout: 60_000 });
+    await sentBubble.getByRole('button', { name: 'Delete message', exact: true }).click();
+    await sentBubble.getByRole('button', { name: 'Confirm delete', exact: true }).click();
+    await recruiterPage.getByText('Deleted.', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await recruiterPage.locator('#chat-messages .chat-bubble').filter({ hasText: 'Can we schedule Thursday morning?' }).count(), 0);
+
+    await recruiterPage.locator('#intro-detail .chat-header').getByRole('button', { name: 'Delete', exact: true }).click();
+    await recruiterPage.locator('.chat-header-confirm').getByRole('button', { name: 'Confirm delete', exact: true }).click();
+    await recruiterPage.getByText('Deleted.', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await recruiterPage.locator('#intro-list li').count(), 0);
+    await recruiterPage.locator('#refresh-intro').click();
+    assert.equal(await recruiterPage.locator('#intro-list li').count(), 0);
+    assert.equal(await recruiterPage.locator('#toggle-ignored').isVisible(), false);
+
+    // Candidate deletes the received pitch from Jobs & verifies it vanishes from Messages too.
+    const candidatePitchCard = candidatePage.locator('#jobs-responses article').filter({ hasText: 'Senior Campaign Data Director' });
+    await candidatePitchCard.waitFor();
+    await candidatePitchCard.getByRole('button', { name: 'Delete', exact: true }).click();
+    await candidatePitchCard.getByRole('button', { name: 'Confirm delete', exact: true }).click();
+    await candidatePage.getByText('Deleted.', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await candidatePage.locator('#jobs-responses article').filter({ hasText: 'Senior Campaign Data Director' }).count(), 0);
+    await candidatePage.locator('#tab-introductions').click();
+    await candidatePage.locator('#refresh-intro').click();
+    assert.equal(await candidatePage.locator('#intro-list li').count(), 0);
+
     await candidatePage.close();
     await candidateCtx.close();
     await recruiterPage.close();

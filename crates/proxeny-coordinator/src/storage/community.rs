@@ -16,8 +16,11 @@ use proxeny_core::{
         community::{
             BoardDeleteDecision, BoardDeleteInput, BoardDeleteRequest, BoardEditInput,
             BoardEditRequest, BoardItemKind, BoardPersonaState, BoardPostState, BoardRevision,
-            EncryptedWrite, IntroDeposit, ModeratedObject, ObjectKind, PollVote, PostVisibility,
-            ProofWrite, SignedIntroAction, decide_board_delete, decide_board_edit, hex_field,
+            EditPubKeyHash, EncryptedWrite, EpochLookup, IntroDeposit, ModeratedObject, ObjectKind,
+            PollVote, PostVisibility, PrivateMessageDeleteDecision, PrivateMessageDeleteInput,
+            PrivateMessageDeleteRequest, PrivateMessageKind, PrivateMessageRowState, ProofWrite,
+            SignedIntroAction, decide_board_delete, decide_board_edit,
+            decide_private_message_delete, hex_field,
         },
     },
 };
@@ -90,6 +93,7 @@ impl Community<'_> {
             tag,
             persona_pk_hash,
             edit_pubkey_hash,
+            delete_pubkey_hash,
             proof,
         } = EncryptedWrite::parse(kind, body, &self.identity.deployment, &period_at(now))?;
         let epoch = proof.epoch.get();
@@ -105,10 +109,10 @@ impl Community<'_> {
                     params![id, epoch, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey_hash])?,
                 ObjectKind::Comment => tx.execute("INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                     params![id, epoch, tag, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey_hash])?,
-                ObjectKind::Response => tx.execute("INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    params![id, epoch, ephem_pub, iv_hex, ciphertext_hex, created])?,
-                ObjectKind::Mailbox => tx.execute("INSERT INTO mailbox VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    params![id, epoch, tag, ephem_pub, iv_hex, ciphertext_hex, created])?,
+                ObjectKind::Response => tx.execute("INSERT INTO responses (response_id, epoch, ephem_pub, iv_hex, ciphertext_hex, created_at, delete_pubkey_hash) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    params![id, epoch, ephem_pub, iv_hex, ciphertext_hex, created, delete_pubkey_hash])?,
+                ObjectKind::Mailbox => tx.execute("INSERT INTO mailbox (msg_id, epoch, tag_hex, ephem_pub, iv_hex, ciphertext_hex, created_at, delete_pubkey_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    params![id, epoch, tag, ephem_pub, iv_hex, ciphertext_hex, created, delete_pubkey_hash])?,
                 ObjectKind::Poll => tx.execute("INSERT INTO polls (poll_id, epoch, option_count, iv_hex, ciphertext_hex, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                     params![id, epoch, options, iv_hex, ciphertext_hex, created])?,
             };
@@ -177,6 +181,46 @@ impl Community<'_> {
         }
         tx.commit()?;
         Ok(json!({kind.id_field(): request.post_id.as_str(), "deleted": true}))
+    }
+
+    pub fn delete_private_message(
+        &mut self,
+        kind: PrivateMessageKind,
+        body: &Value,
+    ) -> Result<Value> {
+        let request = PrivateMessageDeleteRequest::parse(kind, body)?;
+        let tx = immediate(self.db)?;
+        let epoch_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM epochs WHERE epoch = ?)",
+            [request.epoch.get()],
+            |row| row.get(0),
+        )?;
+        let epoch_lookup = if epoch_exists {
+            EpochLookup::Exists
+        } else {
+            EpochLookup::Missing
+        };
+        let row = private_message_row(&tx, kind, request.id)?;
+        match decide_private_message_delete(PrivateMessageDeleteInput {
+            deployment: &self.identity.deployment,
+            epoch_lookup,
+            row: row.as_ref(),
+            request: &request,
+        })? {
+            PrivateMessageDeleteDecision::DeleteRow => {
+                // Hard delete with PRAGMA secure_delete = ON wipes ciphertext bytes on disk.
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {} WHERE epoch = ? AND {} = ?",
+                        private_message_table(kind),
+                        kind.id_field()
+                    ),
+                    params![request.epoch.get(), request.id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(json!({kind.id_field(): request.id, "deleted": true}))
     }
 
     pub fn claim_persona(
@@ -415,7 +459,7 @@ impl Community<'_> {
             ReadKind::Board => read_objects(&tx, "SELECT json_object('post_id', post_id, 'epoch', epoch, 'iv_hex', iv_hex,
                 'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'persona_pk_hash', persona_pk_hash, 'edit_pubkey_hash', edit_pubkey_hash, 'revision', revision, 'updated_at', updated_at) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
             ReadKind::Responses => read_objects(&tx, "SELECT json_object('response_id', response_id, 'epoch', epoch, 'ephem_pub', ephem_pub,
-                'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at) FROM responses WHERE epoch = ? ORDER BY created_at DESC, response_id", [epoch])?,
+                'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'delete_pubkey_hash', delete_pubkey_hash) FROM responses WHERE epoch = ? ORDER BY created_at DESC, response_id", [epoch])?,
             ReadKind::Personas => read_objects(&tx, "SELECT json_object(
                 'persona_pk_hash', p.persona_pk_hash, 'handle_hash', handle_hash, 'status', status,
                 'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at,
@@ -546,7 +590,7 @@ fn read_objects(db: &Connection, sql: &str, params: impl rusqlite::Params) -> Re
 
 fn read_mailbox(db: &Connection, epoch: i64, tag: Option<&str>) -> Result<Vec<Value>> {
     const SELECT: &str = "SELECT json_object('msg_id', msg_id, 'epoch', epoch, 'tag_hex', tag_hex, 'ephem_pub', ephem_pub,
-         'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at) FROM mailbox WHERE epoch = ?";
+         'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'delete_pubkey_hash', delete_pubkey_hash) FROM mailbox WHERE epoch = ?";
     if let Some(tag) = tag {
         return read_objects(
             db,
@@ -653,6 +697,41 @@ const fn board_table(kind: BoardItemKind) -> &'static str {
         BoardItemKind::Post => "board_posts",
         BoardItemKind::Comment => "board_comments",
     }
+}
+
+const fn private_message_table(kind: PrivateMessageKind) -> &'static str {
+    match kind {
+        PrivateMessageKind::Response => "responses",
+        PrivateMessageKind::Mailbox => "mailbox",
+    }
+}
+
+fn private_message_row(
+    db: &Connection,
+    kind: PrivateMessageKind,
+    id: &str,
+) -> Result<Option<PrivateMessageRowState>> {
+    let row = db
+        .query_row(
+            &format!(
+                "SELECT epoch, delete_pubkey_hash FROM {} WHERE {} = ?",
+                private_message_table(kind),
+                kind.id_field()
+            ),
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((epoch, delete_hash)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(PrivateMessageRowState {
+        epoch: protocol::EpochNumber::new(epoch)?,
+        delete_pubkey_hash: delete_hash
+            .as_deref()
+            .map(EditPubKeyHash::parse)
+            .transpose()?,
+    }))
 }
 
 fn read_comments(db: &Connection, epoch: i64, tag: Option<&str>) -> Result<Vec<Value>> {

@@ -213,6 +213,10 @@ import { startStewards } from '../stewards/server.mjs';
     contacts: [{ persona_pk_hash: key.persona_pk_hash, handle: '  Cedar-Harbor ', contact: 'should-be-stripped' },
       { persona_pk_hash: key.persona_pk_hash, handle: 'duplicate' }, { persona_pk_hash: 'bad', handle: 'nope' }],
     ignored: ['direct:aa', 'direct:aa', 123, ''],
+    deleted: {
+      responses: ['02'.repeat(16), '02'.repeat(16), 'bad'],
+      messages: ['03'.repeat(16), 99, 'short'],
+    },
     seen: {
       responses: ['01'.repeat(16), '01'.repeat(16), 'not-hex', 42],
       threads: { 'direct:aa': 'dm:11', '': 'drop', 'bad': '' },
@@ -222,6 +226,7 @@ import { startStewards } from '../stewards/server.mjs';
   }), {
     contacts: [{ persona_pk_hash: key.persona_pk_hash, handle: 'cedar-harbor' }],
     ignored: ['direct:aa'],
+    deleted: { responses: ['02'.repeat(16)], messages: ['03'.repeat(16)] },
     seen: { responses: ['01'.repeat(16)], threads: { 'direct:aa': 'dm:11' } },
     responded: { '2': ['aa'.repeat(16)] },
     dmPeers: { '2': ['11'.repeat(32)] },
@@ -229,6 +234,7 @@ import { startStewards } from '../stewards/server.mjs';
   assert.deepEqual(parseContactsVault(null), {
     contacts: [],
     ignored: [],
+    deleted: { responses: [], messages: [] },
     seen: { responses: [], threads: {} },
     responded: {},
     dmPeers: {},

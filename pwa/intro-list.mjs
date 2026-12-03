@@ -147,12 +147,14 @@ export function conversationWatermark(entry, introMessages = [], revealState = n
 
 export function computeActivityCounts({ replies = [], introductions = [], vault, introActivity = new Map() }) {
   const ignoredSet = new Set(vault?.ignored ?? []);
+  const deletedResponses = new Set(vault?.deleted?.responses ?? []);
   const seenResponses = new Set(vault?.seen?.responses ?? []);
   const seenThreads = vault?.seen?.threads ?? {};
 
   const unreadResponseIds = new Set();
   for (const response of replies) {
     if (!response?.response_id) continue;
+    if (deletedResponses.has(response.response_id)) continue;
     const convId = 'requester:' + response.response_id;
     if (ignoredSet.has(convId)) continue;
     if (!seenResponses.has(response.response_id)) unreadResponseIds.add(response.response_id);

@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS responses (
     ephem_pub TEXT NOT NULL,
     iv_hex TEXT NOT NULL,
     ciphertext_hex TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    delete_pubkey_hash TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS mailbox (
     msg_id TEXT PRIMARY KEY,
@@ -102,7 +103,8 @@ CREATE TABLE IF NOT EXISTS mailbox (
     ephem_pub TEXT NOT NULL,
     iv_hex TEXT NOT NULL,
     ciphertext_hex TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    delete_pubkey_hash TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS intros (
     hid TEXT PRIMARY KEY,

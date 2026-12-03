@@ -17,7 +17,7 @@ use axum::{
 use proxeny_core::{
     Rejection,
     crypto::{DeploymentId, Ed25519PubKey, is_hex},
-    protocol::{IntroAction, ObjectKind, WriteAccess},
+    protocol::{IntroAction, ObjectKind, WriteAccess, community::PrivateMessageKind},
     tree::MAX_LEAVES,
 };
 use serde_json::{Value, json};
@@ -132,11 +132,13 @@ pub fn router(app: App) -> Router {
             epoch_route(|epoch| CommunityRead(epoch, ReadKind::Board)),
         )
         .route("/v1/responses", route(EncryptedWrite(ObjectKind::Response)))
+        .route("/v1/responses/delete", route(DeleteResponse))
         .route(
             "/v1/epochs/{epoch}/responses",
             epoch_route(|epoch| CommunityRead(epoch, ReadKind::Responses)),
         )
         .route("/v1/mailbox", route(EncryptedWrite(ObjectKind::Mailbox)))
+        .route("/v1/mailbox/delete", route(DeleteMailboxMessage))
         .route(
             "/v1/epochs/{epoch}/mailbox",
             epoch_route(|epoch| CommunityRead(epoch, ReadKind::Mailbox)),
@@ -187,6 +189,8 @@ enum Route {
     EditBoardComment,
     DeleteBoardComment,
     DeleteBoardPost,
+    DeleteResponse,
+    DeleteMailboxMessage,
     CommunityRead(i64, ReadKind),
     IntroDeposit,
     IntroductionAction(IntroAction),
@@ -218,6 +222,8 @@ impl Route {
             | Self::DeleteBoardComment
             | Self::EditBoardPost
             | Self::DeleteBoardPost
+            | Self::DeleteResponse
+            | Self::DeleteMailboxMessage
             | Self::EncryptedWrite(_)
             | Self::IntroDeposit
             | Self::IntroductionAction(_)
@@ -342,6 +348,12 @@ fn handle_route(app: &App, route: Route, access: Access, request: &RequestData) 
         ),
         Route::EditBoardPost => community.edit_board_post(&request.json()?, now),
         Route::DeleteBoardPost => community.delete_board_post(&request.json()?),
+        Route::DeleteResponse => {
+            community.delete_private_message(PrivateMessageKind::Response, &request.json()?)
+        }
+        Route::DeleteMailboxMessage => {
+            community.delete_private_message(PrivateMessageKind::Mailbox, &request.json()?)
+        }
         Route::CommunityRead(epoch, kind @ (ReadKind::Mailbox | ReadKind::Comments)) => community
             .read_community(
                 kind,

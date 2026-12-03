@@ -17,10 +17,37 @@ export const MessageVerificationState = Object.freeze({
 const isNonEmptyText = value => typeof value === 'string' && value.trim().length > 0;
 const isValidKemPub = value => isHex(value, 32) && value !== '00'.repeat(32);
 
-// Matches crates/proxeny-core/src/protocol/community.rs (`ObjectKind::Mailbox`).
-export const mailboxPayloadDigest = (msgId, tagHex, box) => hashValue([
-  'intro-mailbox-v1', msgId, tagHex, box.ephem_pub, box.iv_hex, box.ciphertext_hex,
-]);
+// Matches crates/proxeny-core/src/protocol/community.rs (`ObjectKind::Mailbox` / `ObjectKind::Response`).
+export const mailboxPayloadDigest = (msgId, tagHex, box, deletePubkeyHash) => hashValue(
+  deletePubkeyHash === undefined
+    ? ['intro-mailbox-v1', msgId, tagHex, box.ephem_pub, box.iv_hex, box.ciphertext_hex]
+    : ['intro-mailbox-v2', msgId, tagHex, box.ephem_pub, box.iv_hex, box.ciphertext_hex, deletePubkeyHash],
+);
+
+export const responsePayloadDigest = (responseId, ciphertextDigest, deletePubkeyHash) =>
+  deletePubkeyHash === undefined
+    ? ciphertextDigest
+    : hashValue(['proxeny-response-v2', responseId, deletePubkeyHash, ciphertextDigest]);
+
+export const responseDeleteSigValue = (D, epoch, responseId) => [
+  'proxeny-response-delete-v1', D, String(epoch), responseId,
+];
+
+export const mailboxDeleteSigValue = (D, epoch, msgId) => [
+  'proxeny-mailbox-delete-v1', D, String(epoch), msgId,
+];
+
+export function deriveResponseDeleteSeed(sharedSecret, D, epoch, responseId) {
+  return derive(sharedSecret, ['proxeny-response-delete-key-v1', D, String(epoch), responseId], 32);
+}
+
+export function deriveIntroMessageDeleteSeed(sharedSecret, D, epoch, tagHex, msgId, ephemPub) {
+  return derive(sharedSecret, ['proxeny-intro-msg-delete-key-v1', D, String(epoch), tagHex, msgId, ephemPub], 32);
+}
+
+export function deriveDmDeleteSeed(sharedSecret, D, epoch, tagHex, msgId, ephemPub) {
+  return derive(sharedSecret, ['proxeny-dm-delete-key-v1', D, String(epoch), tagHex, msgId, ephemPub], 32);
+}
 
 export const mailboxAad = (D, epoch, msgId, tagHex, ephemPub) => [
   'proxeny-mailbox-v1', D, String(epoch), msgId, tagHex, ephemPub,
@@ -182,6 +209,7 @@ export function emptyContactsVault() {
   return {
     contacts: [],
     ignored: [],
+    deleted: { responses: [], messages: [] },
     seen: { responses: [], threads: {} },
     responded: {},
     dmPeers: {},
@@ -220,6 +248,15 @@ export function parseContactsVault(raw) {
   const ignored = Array.isArray(raw.ignored)
     ? [...new Set(raw.ignored.filter(id => typeof id === 'string' && id.length > 0 && id.length <= 128))]
     : [];
+  const rawDeleted = raw.deleted && typeof raw.deleted === 'object' && !Array.isArray(raw.deleted) ? raw.deleted : {};
+  const deleted = {
+    responses: Array.isArray(rawDeleted.responses)
+      ? [...new Set(rawDeleted.responses.filter(id => isHex(id, 16)))]
+      : [],
+    messages: Array.isArray(rawDeleted.messages)
+      ? [...new Set(rawDeleted.messages.filter(id => isHex(id, 16)))]
+      : [],
+  };
   const rawSeen = raw.seen && typeof raw.seen === 'object' && !Array.isArray(raw.seen) ? raw.seen : {};
   const responses = Array.isArray(rawSeen.responses)
     ? [...new Set(rawSeen.responses.filter(id => isHex(id, 16)))]
@@ -234,5 +271,5 @@ export function parseContactsVault(raw) {
   }
   const responded = parseEpochIdMap(raw.responded, 16);
   const dmPeers = parseEpochIdMap(raw.dmPeers, 32);
-  return { contacts, ignored, seen: { responses, threads }, responded, dmPeers };
+  return { contacts, ignored, deleted, seen: { responses, threads }, responded, dmPeers };
 }

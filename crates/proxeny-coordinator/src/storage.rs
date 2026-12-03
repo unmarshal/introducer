@@ -81,6 +81,20 @@ pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
     }
     migrate_edit_pubkey_hashes(&tx, "board_posts", "post_id")?;
     migrate_edit_pubkey_hashes(&tx, "board_comments", "comment_id")?;
+    for table in ["responses", "mailbox"] {
+        let has_delete_column: bool = tx.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'delete_pubkey_hash')"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_delete_column {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN delete_pubkey_hash TEXT"
+            ))?;
+        }
+    }
     if setting(&tx, "deployment")?.is_none() {
         set_setting(&tx, "deployment", deployment)?;
         set_setting(&tx, "seed", &hex::encode(random_seed()?))?;

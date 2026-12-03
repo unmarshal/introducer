@@ -107,6 +107,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       composer: (...args) => composer(...args),
       responseAttributionSelect: () => responseAttributionSelect(),
       recordResponded: (active, postId) => rememberRespondedPost(active, postId),
+      onDeleteResponse: (post, response) => deleteReceivedResponse(post, response),
     })
     : null;
   let client;
@@ -147,6 +148,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let pollRefreshInFlight = false;
   let messagesRefreshInFlight = false;
   let running = false;
+  let activeRefresh = null;
   let reloadSelected = false;
   let reloadIntro = false;
   let unlocked = false;
@@ -206,15 +208,15 @@ export function communityUi(config, changeBusy, refreshMembership) {
       if (focus && active) tabs[index].focus();
     }
     status('');
-    if (running) {
+    if (running || activeRefresh) {
       reloadSelected = true;
       return;
     }
-    if (section === 'admin') void run(adminPanel.load);
-    if (section === 'membership' && client) void run(loadPersonas);
-    if (section === 'board' || section === 'jobs') void run(loadBoard);
-    if (section === 'polls') void run(loadPolls);
-    if (section === 'introductions') void run(loadIntroductions);
+    if (section === 'admin') void runRefresh(adminPanel.load);
+    if (section === 'membership' && client) void runRefresh(loadPersonas);
+    if (section === 'board' || section === 'jobs') void runRefresh(loadBoard);
+    if (section === 'polls') void runRefresh(loadPolls);
+    if (section === 'introductions') void runRefresh(loadIntroductions);
   }
   for (const [index, tab] of tabs.entries()) {
     tab.addEventListener('click', () => {
@@ -257,19 +259,44 @@ export function communityUi(config, changeBusy, refreshMembership) {
     byId('category-filters').append(pill);
   }
 
+  function runRefresh(action) {
+    if (running || activeRefresh || !unlocked) return;
+    changeBusy(true);
+    const task = (async () => {
+      try {
+        await action();
+      } catch (error) {
+        status(error.message, true);
+      } finally {
+        if (activeRefresh === task) activeRefresh = null;
+        changeBusy(running || Boolean(activeRefresh));
+        if (!running && reloadSelected) {
+          reloadSelected = false;
+          reloadIntro = false;
+          select(selected);
+        }
+      }
+    })();
+    activeRefresh = task;
+    return task;
+  }
+
   async function run(action, progress = '', success = '') {
     if (running || !unlocked) return;
     running = true;
     changeBusy(true);
     if (progress) status(progress);
     try {
+      // Wait for any in-flight tab refresh instead of dropping an explicit user action.
+      if (activeRefresh) await activeRefresh.catch(() => {});
+      if (!unlocked) return;
       await action();
       if (progress || success) status(success);
     } catch (error) {
       status(error.message, true);
     } finally {
       running = false;
-      changeBusy(false);
+      changeBusy(Boolean(activeRefresh));
       if (reloadSelected) {
         reloadSelected = false;
         reloadIntro = false;
@@ -284,9 +311,16 @@ export function communityUi(config, changeBusy, refreshMembership) {
     form.addEventListener('submit', event => {
       event.preventDefault();
       const data = Object.fromEntries(new FormData(form));
+      const submit = form.querySelector('button[type=submit]');
+      const wasDisabled = Boolean(submit?.disabled);
       void run(async () => {
-        await action(data);
-        form.reset();
+        if (submit) submit.disabled = true;
+        try {
+          await action(data);
+          form.reset();
+        } finally {
+          if (submit) submit.disabled = wasDisabled;
+        }
       }, progress, success);
     });
   }
@@ -454,6 +488,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       await active.respond(post, text.trim(), { attribution });
       if (client !== active) return;
       if (!post.own) await rememberRespondedPost(active, post.post_id);
+      form.closest('.inline-composer')?.replaceChildren();
       await loadBoard();
     }, 'Generating response proof…', 'Response sent. You can now open Messages to chat or exchange contact details.');
     return form;
@@ -517,12 +552,14 @@ export function communityUi(config, changeBusy, refreshMembership) {
         await active.respond(post, text.trim(), { attribution });
         if (client !== active) return;
         if (!post.own) await rememberRespondedPost(active, post.post_id);
+        form.closest('.inline-composer')?.replaceChildren();
         await loadBoard();
         return;
       }
       await active.sendDirectMessage(peerPersona, text.trim());
       if (client !== active) return;
       await rememberDmPeer(peerPersona.persona_pk_hash);
+      form.closest('.inline-composer')?.replaceChildren();
       selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
       select('introductions', true);
     }, 'Sending encrypted message…', 'Message sent.');
@@ -643,6 +680,22 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
   }
 
+  async function forgetRespondedPost(active, postId) {
+    responded = responded.filter(id => id !== postId);
+    respondedEpochs.delete(postId);
+    if (responseStorageKey) {
+      try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
+      catch { /* Best-effort sessionStorage sync. */ }
+    }
+    const nextResponded = {};
+    for (const [epochKey, ids] of Object.entries(vault.responded)) {
+      const remaining = ids.filter(id => id !== postId);
+      if (remaining.length) nextResponded[epochKey] = remaining;
+    }
+    vault = { ...vault, responded: nextResponded };
+    await persistVaultQuietly(active);
+  }
+
   async function rememberDmPeer(peerHash, active = client) {
     dmPeers = parseDmPeers([...dmPeers, peerHash]);
     if (dmPeersKey) {
@@ -658,6 +711,148 @@ export function communityUi(config, changeBusy, refreshMembership) {
       };
       await persistVaultQuietly(active);
     }
+  }
+
+  async function forgetDmPeer(peerHash, active = client) {
+    dmPeers = dmPeers.filter(hash => hash !== peerHash);
+    if (dmPeersKey) {
+      try { sessionStorage.setItem(dmPeersKey, JSON.stringify(dmPeers)); }
+      catch { /* Best-effort sessionStorage sync. */ }
+    }
+    const nextPeers = {};
+    for (const [epochKey, hashes] of Object.entries(vault.dmPeers)) {
+      const remaining = hashes.filter(hash => hash !== peerHash);
+      if (remaining.length) nextPeers[epochKey] = remaining;
+    }
+    vault = { ...vault, dmPeers: nextPeers };
+    await persistVaultQuietly(active);
+  }
+
+  function ignoreNotFound(promise) {
+    return promise.catch(error => {
+      if (error?.status === 404) return null;
+      throw error;
+    });
+  }
+
+  function pruneConversationMetadata(conversationId, { responseId = null, extraDeletedMessages = [], extraDeletedResponse = null } = {}) {
+    const nextThreads = { ...vault.seen.threads };
+    delete nextThreads[conversationId];
+    const nextSeenResponses = responseId
+      ? vault.seen.responses.filter(id => id !== responseId)
+      : vault.seen.responses;
+    const deletedResponses = extraDeletedResponse
+      ? [...new Set([...vault.deleted.responses, extraDeletedResponse])]
+      : vault.deleted.responses;
+    const deletedMessages = extraDeletedMessages.length
+      ? [...new Set([...vault.deleted.messages, ...extraDeletedMessages])]
+      : vault.deleted.messages;
+    vault = {
+      ...vault,
+      ignored: vault.ignored.filter(id => id !== conversationId),
+      deleted: { responses: deletedResponses, messages: deletedMessages },
+      seen: { responses: nextSeenResponses, threads: nextThreads },
+    };
+    introActivity.delete(conversationId);
+    if (selectedIntroId === conversationId) selectedIntroId = undefined;
+    introDetailVersion = '';
+    boardVersion = '';
+  }
+
+  async function deleteReceivedResponse(post, response) {
+    const active = client;
+    if (!active || !post?.own || !response?.response_id) return;
+    const data = active.introduction(post, response);
+    const untrackableMsgs = [];
+    if (data) {
+      const chatMsgs = await active.introMessages(data).catch(() => []);
+      for (const msg of chatMsgs) {
+        if (msg.server_deletable) {
+          await ignoreNotFound(active.deleteIntroMessage(data, msg));
+        } else {
+          untrackableMsgs.push(msg.msg_id);
+        }
+      }
+    }
+    if (response.deletable) {
+      await ignoreNotFound(active.deleteResponse(post, response));
+    }
+    if (client !== active) return;
+    const convId = introductionId(post, response);
+    pruneConversationMetadata(convId, {
+      responseId: response.response_id,
+      extraDeletedMessages: untrackableMsgs,
+      extraDeletedResponse: response.response_id,
+    });
+    await active.saveLocalVault(vault);
+    await loadIntroductions();
+  }
+
+  async function deleteConversation(current, data, chatMessages) {
+    const active = client;
+    if (!active || !current) return;
+    if (current.kind === ConversationKind.PostIntro && current.role === 'requester') {
+      await deleteReceivedResponse(current.post, current.response);
+      return;
+    }
+    const untrackableMsgs = [];
+    if (current.kind === ConversationKind.PostIntro) {
+      for (const msg of chatMessages) {
+        if (msg.server_deletable && data) {
+          await ignoreNotFound(active.deleteIntroMessage(data, msg));
+        } else {
+          untrackableMsgs.push(msg.msg_id);
+        }
+      }
+      if (client !== active) return;
+      pruneConversationMetadata(current.id, { extraDeletedMessages: untrackableMsgs });
+      await forgetRespondedPost(active, current.post.post_id);
+      await loadIntroductions();
+      return;
+    }
+    for (const msg of current.messages) {
+      if (msg.server_deletable) {
+        await ignoreNotFound(active.deleteDirectMessage(current.ownPersona, current.peer, msg));
+      } else {
+        untrackableMsgs.push(msg.msg_id);
+      }
+    }
+    if (client !== active) return;
+    pruneConversationMetadata(current.id, { extraDeletedMessages: untrackableMsgs });
+    await forgetDmPeer(current.peer.persona_pk_hash, active);
+    await loadIntroductions();
+  }
+
+  async function deleteSingleMessage(current, data, msg) {
+    const active = client;
+    if (!active || !current || !msg?.msg_id) return;
+    if (current.kind === ConversationKind.Direct) {
+      if (msg.server_deletable) {
+        await ignoreNotFound(active.deleteDirectMessage(current.ownPersona, current.peer, msg));
+      } else {
+        vault = {
+          ...vault,
+          deleted: { ...vault.deleted, messages: [...new Set([...vault.deleted.messages, msg.msg_id])] },
+        };
+        await active.saveLocalVault(vault);
+      }
+      if (client !== active) return;
+      introDetailVersion = '';
+      await loadIntroductions();
+      return;
+    }
+    if (msg.server_deletable && data) {
+      await ignoreNotFound(active.deleteIntroMessage(data, msg));
+    } else {
+      vault = {
+        ...vault,
+        deleted: { ...vault.deleted, messages: [...new Set([...vault.deleted.messages, msg.msg_id])] },
+      };
+      await active.saveLocalVault(vault);
+    }
+    if (client !== active) return;
+    introDetailVersion = '';
+    await loadIntro();
   }
 
   function renderThread(post) {
@@ -762,6 +957,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       commentCounts,
       [...threads.entries()].sort(([a], [b]) => a.localeCompare(b)),
       replies,
+      [...responded].sort(),
       [...counts.unreadResponseIds].sort(),
     ]);
     if (version === boardVersion) return;
@@ -857,18 +1053,32 @@ export function communityUi(config, changeBusy, refreshMembership) {
       if (counts.unreadResponseIds.has(response.response_id)) {
         heading.append(node('span', 'New', 'badge'));
       }
+      const confirmHost = node('div', undefined, 'inline-composer');
       const actions = node('div', undefined, 'actions');
-      actions.append(button('Open introduction', () => openIntro(post, response)));
+      actions.append(
+        button('Open introduction', () => openIntro(post, response)),
+        button(
+          'Delete',
+          () => deleteConfirmation(confirmHost, () => deleteReceivedResponse(post, response), 'response'),
+          'danger compact',
+        ),
+      );
       card.append(
         heading,
         node('small', 'From ' + moderatedAuthorLabel(response.author), 'muted'),
         node('p', response.text),
         actions,
+        confirmHost,
       );
       return card;
     }).filter(Boolean);
     byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
-    jobsPanel?.render({ posts, replies, unreadResponseIds: counts.unreadResponseIds });
+    jobsPanel?.render({
+      posts,
+      replies,
+      unreadResponseIds: counts.unreadResponseIds,
+      respondedPostIds: new Set(responded),
+    });
   }
   function renderHandleOnboarding() {
     const banner = byId('handle-onboarding-banner');
@@ -1218,18 +1428,25 @@ export function communityUi(config, changeBusy, refreshMembership) {
       ...dmPeers,
       ...vault.contacts.map(item => item.persona_pk_hash),
     ]);
+    const deletedResponses = new Set(vault.deleted.responses);
+    const deletedMessages = new Set(vault.deleted.messages);
     posts = current;
     commentCounts = counts;
     threads.clear();
     for (const [id, comments] of loadedByPostId) threads.set(id, comments);
-    replies = received;
+    replies = received.filter(item => !deletedResponses.has(item.response_id));
     // Paint Boards immediately after 1 RTT before waiting on DM mailbox fan-out.
     if (selected === 'board') {
       renderBoard();
     }
     const dms = await active.directMessages(personas, discoveryPeers);
     if (client !== active) return;
-    directThreads = dms;
+    directThreads = dms
+      .map(thread => ({
+        ...thread,
+        messages: thread.messages.filter(msg => !deletedMessages.has(msg.msg_id)),
+      }))
+      .filter(thread => thread.messages.length > 0);
     introductions = buildIntroductionList(posts, replies, responded, directThreads, vault.ignored);
     if (selected === 'introductions') {
       await refreshIntroStatuses(active, introductions);
@@ -1514,9 +1731,18 @@ export function communityUi(config, changeBusy, refreshMembership) {
     await loadIntro();
   }
 
-  function renderChatBubble(label, text, own) {
+  function renderChatBubble(label, text, own, { onDelete } = {}) {
     const bubble = node('div', undefined, 'chat-bubble' + (own ? ' is-own' : ''));
-    bubble.append(node('span', label, 'chat-meta'), node('p', text));
+    const meta = node('span', undefined, 'chat-meta');
+    meta.append(node('span', label));
+    const confirmHost = node('div', undefined, 'inline-confirmation chat-bubble-confirm');
+    if (onDelete) {
+      const delBtn = button('Delete', () => deleteConfirmation(confirmHost, onDelete, 'message'), 'ghost compact chat-delete-btn');
+      delBtn.setAttribute('aria-label', 'Delete message');
+      meta.append(delBtn);
+    }
+    bubble.append(meta, node('p', text));
+    if (onDelete) bubble.append(confirmHost);
     return bubble;
   }
 
@@ -1683,8 +1909,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
         }),
         isDirect ? Promise.resolve([]) : service.introMessages(data),
       ]);
+      const deletedMessages = new Set(vault.deleted.messages);
       state = statusResult;
-      chatMessages = introMsgs;
+      chatMessages = introMsgs.filter(msg => !deletedMessages.has(msg.msg_id));
     }
     if (client !== service || selectedIntroId !== current.id || visibleEpoch !== epoch) return;
     introActivity.set(current.id, { messages: chatMessages, state });
@@ -1738,15 +1965,21 @@ export function communityUi(config, changeBusy, refreshMembership) {
       saveBtn.disabled = alreadySaved;
       headerActions.append(saveBtn);
     }
+    const headerConfirm = node('div', undefined, 'chat-header-confirm');
     headerActions.append(
       button(current.ignored ? 'Restore' : 'Ignore', () => void run(
         () => toggleIgnoreConversation(current.id),
         'Updating conversation…',
         current.ignored ? 'Conversation restored.' : 'Conversation ignored.',
       )),
+      button('Delete', () => deleteConfirmation(
+        headerConfirm,
+        () => deleteConversation(current, data, chatMessages),
+        'conversation',
+      ), 'danger compact'),
     );
     header.append(heading, headerActions);
-    detailNodes.push(header);
+    detailNodes.push(header, headerConfirm);
 
     const revealSection = node('details', undefined, 'reveal-section');
     revealSection.id = 'intro-reveal-section';
@@ -1788,7 +2021,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (isDirect) {
       for (const msg of current.messages) {
         const senderLabel = msg.own ? 'You (@' + msg.sender.handle + ')' : moderatedAuthorLabel(msg.sender);
-        thread.append(renderChatBubble(senderLabel, msg.text, msg.own));
+        thread.append(renderChatBubble(senderLabel, msg.text, msg.own, {
+          onDelete: () => deleteSingleMessage(current, data, msg),
+        }));
       }
     } else {
       if (current.role === 'requester') {
@@ -1797,7 +2032,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
         thread.append(node('p', 'Your private response opened this conversation. You can chat here before exchanging real-world contact details.', 'hint'));
       }
       for (const msg of chatMessages) {
-        thread.append(renderChatBubble(msg.own ? 'You' : peerLabel, msg.text, msg.own));
+        thread.append(renderChatBubble(msg.own ? 'You' : peerLabel, msg.text, msg.own, {
+          onDelete: () => deleteSingleMessage(current, data, msg),
+        }));
       }
     }
     detailNodes.push(thread);

@@ -128,6 +128,7 @@ pub struct EncryptedWrite<'a> {
     pub tag: Option<&'a str>,
     pub persona_pk_hash: Option<String>,
     pub edit_pubkey_hash: Option<String>,
+    pub delete_pubkey_hash: Option<String>,
     pub proof: ProofWrite<'a>,
 }
 
@@ -153,7 +154,8 @@ impl<'a> EncryptedWrite<'a> {
             ObjectKind::Board | ObjectKind::Comment => {
                 &["persona_pk", "persona_sig", "edit_pubkey_hash"]
             }
-            ObjectKind::Response | ObjectKind::Mailbox | ObjectKind::Poll => &[],
+            ObjectKind::Response | ObjectKind::Mailbox => &["delete_pubkey_hash"],
+            ObjectKind::Poll => &[],
         };
         protocol::fields(body, &required, optional)?;
         let id = hex_field(&body[field], 16, "Invalid object ID")?;
@@ -191,39 +193,66 @@ impl<'a> EncryptedWrite<'a> {
             .get("edit_pubkey_hash")
             .map(EditPubKeyHash::parse_value)
             .transpose()?;
+        let delete_pubkey_hash = body
+            .get("delete_pubkey_hash")
+            .map(EditPubKeyHash::parse_value)
+            .transpose()?;
         let ciphertext_digest =
             digest(&hex::decode(&envelope.ciphertext_hex).expect("validated ciphertext hex"));
-        let payload_digest = if matches!(kind, ObjectKind::Comment) {
-            let value = match &edit_pubkey_hash {
-                Some(hash) => json!([
-                    "intro-comment-v3",
+        let base_digest = match kind {
+            ObjectKind::Comment => {
+                let value = match &edit_pubkey_hash {
+                    Some(hash) => json!([
+                        "intro-comment-v3",
+                        id,
+                        tag,
+                        envelope.iv_hex,
+                        envelope.ciphertext_hex,
+                        hash.as_str()
+                    ]),
+                    None => json!([
+                        "intro-comment-v1",
+                        id,
+                        tag,
+                        envelope.iv_hex,
+                        envelope.ciphertext_hex
+                    ]),
+                };
+                hash_value(&value)
+            }
+            ObjectKind::Mailbox => {
+                // Bind the addressing metadata, ciphertext, and optional delete key hash in the proof message.
+                let mailbox_tag = tag.expect("mailbox tag validated above");
+                match &delete_pubkey_hash {
+                    Some(hash) => hash_value(&json!([
+                        "intro-mailbox-v2",
+                        id,
+                        mailbox_tag,
+                        envelope.ephem_pub,
+                        envelope.iv_hex,
+                        envelope.ciphertext_hex,
+                        hash.as_str()
+                    ])),
+                    None => hash_value(&json!([
+                        "intro-mailbox-v1",
+                        id,
+                        mailbox_tag,
+                        envelope.ephem_pub,
+                        envelope.iv_hex,
+                        envelope.ciphertext_hex
+                    ])),
+                }
+            }
+            ObjectKind::Response => match &delete_pubkey_hash {
+                Some(hash) => hash_value(&json!([
+                    "proxeny-response-v2",
                     id,
-                    tag,
-                    envelope.iv_hex,
-                    envelope.ciphertext_hex,
-                    hash.as_str()
-                ]),
-                None => json!([
-                    "intro-comment-v1",
-                    id,
-                    tag,
-                    envelope.iv_hex,
-                    envelope.ciphertext_hex
-                ]),
-            };
-            hash_value(&value)
-        } else if let Some(tag) = tag {
-            // Bind the addressing metadata and ciphertext together in the proof message.
-            hash_value(&json!([
-                "intro-mailbox-v1",
-                id,
-                tag,
-                envelope.ephem_pub,
-                envelope.iv_hex,
-                envelope.ciphertext_hex
-            ]))
-        } else {
-            digest(&hex::decode(&envelope.ciphertext_hex).expect("validated ciphertext hex"))
+                    hash.as_str(),
+                    ciphertext_digest
+                ])),
+                None => ciphertext_digest.clone(),
+            },
+            ObjectKind::Board | ObjectKind::Poll => ciphertext_digest.clone(),
         };
         let persona = if matches!(kind, ObjectKind::Comment) {
             protocol::persona::verify_comment_persona(
@@ -234,32 +263,32 @@ impl<'a> EncryptedWrite<'a> {
                 &ciphertext_digest,
             )?
         } else if matches!(kind, ObjectKind::Board) {
-            protocol::persona::verify_board_persona(body, deployment, epoch, id, &payload_digest)?
+            protocol::persona::verify_board_persona(body, deployment, epoch, id, &base_digest)?
         } else {
             None
         };
-        let payload_digest = if matches!(kind, ObjectKind::Comment) {
-            payload_digest
-        } else {
+        let payload_digest = if matches!(kind, ObjectKind::Board) {
             match (&persona, &edit_pubkey_hash) {
                 (Some(persona_hash), Some(edit_hash)) => hash_value(&json!([
                     "proxeny-board-post-v3",
                     id,
                     persona_hash.as_str(),
                     edit_hash.as_str(),
-                    payload_digest
+                    base_digest
                 ])),
                 (None, Some(edit_hash)) => hash_value(&json!([
                     "proxeny-board-anon-v3",
                     id,
                     edit_hash.as_str(),
-                    payload_digest
+                    base_digest
                 ])),
                 (Some(hash), None) => {
-                    protocol::persona::board_persona_payload_digest(id, hash, &payload_digest)
+                    protocol::persona::board_persona_payload_digest(id, hash, &base_digest)
                 }
-                (None, None) => payload_digest,
+                (None, None) => base_digest,
             }
+        } else {
+            base_digest
         };
         let proof = ProofWrite::rate_limited(
             body,
@@ -276,6 +305,7 @@ impl<'a> EncryptedWrite<'a> {
             tag,
             persona_pk_hash: persona.map(|hash| hash.as_str().to_owned()),
             edit_pubkey_hash: edit_pubkey_hash.map(|hash| hash.as_str().to_owned()),
+            delete_pubkey_hash: delete_pubkey_hash.map(|hash| hash.as_str().to_owned()),
             proof,
         })
     }
@@ -821,6 +851,127 @@ pub fn decide_board_delete(input: BoardDeleteInput<'_>) -> Result<BoardDeleteDec
         PostVisibility::Visible => BoardDeleteDecision::TransitionToHidden,
         PostVisibility::Hidden => BoardDeleteDecision::AlreadyHidden,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateMessageKind {
+    Response,
+    Mailbox,
+}
+
+impl PrivateMessageKind {
+    pub const fn id_field(self) -> &'static str {
+        match self {
+            Self::Response => "response_id",
+            Self::Mailbox => "msg_id",
+        }
+    }
+
+    pub const fn delete_domain(self) -> &'static str {
+        match self {
+            Self::Response => "proxeny-response-delete-v1",
+            Self::Mailbox => "proxeny-mailbox-delete-v1",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpochLookup {
+    Exists,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateMessageDeleteDecision {
+    DeleteRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateMessageRowState {
+    pub epoch: EpochNumber,
+    pub delete_pubkey_hash: Option<EditPubKeyHash>,
+}
+
+pub struct PrivateMessageDeleteRequest<'a> {
+    pub kind: PrivateMessageKind,
+    pub epoch: EpochNumber,
+    pub id: &'a str,
+    pub delete_pubkey: Ed25519PubKey,
+    signature: &'a str,
+}
+
+impl<'a> PrivateMessageDeleteRequest<'a> {
+    pub fn parse(kind: PrivateMessageKind, body: &'a Value) -> Result<Self, Rejection> {
+        let id_field = kind.id_field();
+        protocol::fields(
+            body,
+            &["epoch", id_field, "delete_pubkey", "delete_sig"],
+            &[],
+        )?;
+        let epoch = protocol::epoch(&body["epoch"]).map_err(|_| Rejection::bad("Invalid epoch"))?;
+        let id = hex_field(&body[id_field], 16, "Invalid message ID")?;
+        let delete_pubkey = protocol::text(&body["delete_pubkey"], "Invalid delete public key")?
+            .parse::<Ed25519PubKey>()
+            .map_err(|_| Rejection::bad("Invalid delete public key"))?;
+        let signature = hex_field(&body["delete_sig"], 64, "Invalid delete signature")?;
+        Ok(Self {
+            kind,
+            epoch,
+            id,
+            delete_pubkey,
+            signature,
+        })
+    }
+
+    pub fn signature_value(&self, deployment: &str) -> Value {
+        json!([
+            self.kind.delete_domain(),
+            deployment,
+            self.epoch.get().to_string(),
+            self.id
+        ])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PrivateMessageDeleteInput<'a> {
+    pub deployment: &'a str,
+    pub epoch_lookup: EpochLookup,
+    pub row: Option<&'a PrivateMessageRowState>,
+    pub request: &'a PrivateMessageDeleteRequest<'a>,
+}
+
+pub fn decide_private_message_delete(
+    input: PrivateMessageDeleteInput<'_>,
+) -> Result<PrivateMessageDeleteDecision, Rejection> {
+    // Verify proof of possession before probing row presence so unauthenticated callers
+    // cannot enumerate response or message existence across epochs.
+    if !verify_value(
+        input.request.delete_pubkey.as_str(),
+        &input.request.signature_value(input.deployment),
+        input.request.signature,
+    ) {
+        return Err(Rejection::new(403, "Invalid delete signature"));
+    }
+    if matches!(input.epoch_lookup, EpochLookup::Missing) {
+        return Err(Rejection::new(404, "Epoch not found"));
+    }
+    let Some(row) = input.row else {
+        return Err(Rejection::new(404, "Message not found"));
+    };
+    if row.epoch != input.request.epoch {
+        return Err(Rejection::new(404, "Message not found"));
+    }
+    let Some(expected_hash) = &row.delete_pubkey_hash else {
+        return Err(Rejection::new(
+            403,
+            "Message cannot be deleted on coordinator",
+        ));
+    };
+    if EditPubKeyHash::from_key(&input.request.delete_pubkey) != *expected_hash {
+        return Err(Rejection::new(403, "Invalid delete public key"));
+    }
+    Ok(PrivateMessageDeleteDecision::DeleteRow)
 }
 
 #[cfg(test)]
@@ -1428,6 +1579,197 @@ mod intro_deposit_tests {
             let (deposit, _proof) = IntroDeposit::parse(&valid, "test", Some(1), "2026-01-01")
                 .expect("valid deposit with proof");
             assert!(deposit.role == role);
+        }
+    }
+}
+
+#[cfg(test)]
+mod private_message_delete_tests {
+    use ed25519_dalek::SigningKey;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::crypto::{public_key, sign_value};
+
+    fn fake_proof() -> Value {
+        json!({
+            "merkleTreeDepth": 16,
+            "merkleTreeRoot": "1",
+            "nullifier": "2",
+            "message": "3",
+            "scope": "4",
+            "points": ["1", "2", "3", "4", "5", "6", "7", "8"]
+        })
+    }
+
+    fn signed_delete_body(
+        kind: PrivateMessageKind,
+        epoch: i64,
+        id: &str,
+        key: &SigningKey,
+    ) -> Value {
+        let mut body = json!({
+            "epoch": epoch,
+            kind.id_field(): id,
+            "delete_pubkey": public_key(key),
+            "delete_sig": "00".repeat(64),
+        });
+        let value = PrivateMessageDeleteRequest::parse(kind, &body)
+            .unwrap()
+            .signature_value("test");
+        body["delete_sig"] = json!(sign_value(key, &value));
+        body
+    }
+
+    #[test]
+    fn delete_pubkey_hash_binds_response_and_mailbox_digests() {
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let pk: Ed25519PubKey = public_key(&key).parse().unwrap();
+        let hash = EditPubKeyHash::from_key(&pk).as_str().to_owned();
+
+        let resp_id = "ab".repeat(16);
+        let resp_legacy = json!({
+            "epoch": 1, "period": "2026-01-01", "slot": 0, "proof": fake_proof(),
+            "response_id": resp_id, "ephem_pub": "11".repeat(32),
+            "iv_hex": "22".repeat(12), "ciphertext_hex": "33".repeat(1024 + 16),
+        });
+        let parsed_legacy =
+            EncryptedWrite::parse(ObjectKind::Response, &resp_legacy, "test", "2026-01-01")
+                .unwrap();
+        assert!(parsed_legacy.delete_pubkey_hash.is_none());
+
+        let mut resp_v2 = resp_legacy.clone();
+        resp_v2["delete_pubkey_hash"] = json!(hash);
+        let parsed_v2 =
+            EncryptedWrite::parse(ObjectKind::Response, &resp_v2, "test", "2026-01-01").unwrap();
+        assert_eq!(parsed_v2.delete_pubkey_hash.as_deref(), Some(hash.as_str()));
+        assert_ne!(parsed_legacy.proof.message, parsed_v2.proof.message);
+
+        let msg_id = "cd".repeat(16);
+        let mail_legacy = json!({
+            "epoch": 1, "period": "2026-01-01", "slot": 0, "proof": fake_proof(),
+            "msg_id": msg_id, "tag_hex": "ee".repeat(32), "ephem_pub": "11".repeat(32),
+            "iv_hex": "22".repeat(12), "ciphertext_hex": "33".repeat(2048 + 16),
+        });
+        let mail_parsed_legacy =
+            EncryptedWrite::parse(ObjectKind::Mailbox, &mail_legacy, "test", "2026-01-01").unwrap();
+        assert!(mail_parsed_legacy.delete_pubkey_hash.is_none());
+
+        let mut mail_v2 = mail_legacy.clone();
+        mail_v2["delete_pubkey_hash"] = json!(hash);
+        let mail_parsed_v2 =
+            EncryptedWrite::parse(ObjectKind::Mailbox, &mail_v2, "test", "2026-01-01").unwrap();
+        assert_eq!(
+            mail_parsed_v2.delete_pubkey_hash.as_deref(),
+            Some(hash.as_str())
+        );
+        assert_ne!(
+            mail_parsed_legacy.proof.message,
+            mail_parsed_v2.proof.message
+        );
+    }
+
+    #[test]
+    fn decide_private_message_delete_enforces_ordered_guards() {
+        let key = SigningKey::from_bytes(&[5; 32]);
+        let wrong_key = SigningKey::from_bytes(&[6; 32]);
+        let pk: Ed25519PubKey = public_key(&key).parse().unwrap();
+        let expected_hash = EditPubKeyHash::from_key(&pk);
+        let id = "12".repeat(16);
+
+        for kind in [PrivateMessageKind::Response, PrivateMessageKind::Mailbox] {
+            let valid_body = signed_delete_body(kind, 1, &id, &key);
+            let request = PrivateMessageDeleteRequest::parse(kind, &valid_body).unwrap();
+
+            let mut bad_sig = valid_body.clone();
+            bad_sig["delete_sig"] = json!("00".repeat(64));
+            let bad_sig_req = PrivateMessageDeleteRequest::parse(kind, &bad_sig).unwrap();
+            assert_eq!(
+                decide_private_message_delete(PrivateMessageDeleteInput {
+                    deployment: "test",
+                    epoch_lookup: EpochLookup::Exists,
+                    row: None,
+                    request: &bad_sig_req,
+                }),
+                Err(Rejection::new(403, "Invalid delete signature"))
+            );
+
+            assert_eq!(
+                decide_private_message_delete(PrivateMessageDeleteInput {
+                    deployment: "test",
+                    epoch_lookup: EpochLookup::Missing,
+                    row: None,
+                    request: &request,
+                }),
+                Err(Rejection::new(404, "Epoch not found"))
+            );
+
+            assert_eq!(
+                decide_private_message_delete(PrivateMessageDeleteInput {
+                    deployment: "test",
+                    epoch_lookup: EpochLookup::Exists,
+                    row: None,
+                    request: &request,
+                }),
+                Err(Rejection::new(404, "Message not found"))
+            );
+
+            let mismatched_epoch = PrivateMessageRowState {
+                epoch: EpochNumber::new(2).unwrap(),
+                delete_pubkey_hash: Some(expected_hash.clone()),
+            };
+            assert_eq!(
+                decide_private_message_delete(PrivateMessageDeleteInput {
+                    deployment: "test",
+                    epoch_lookup: EpochLookup::Exists,
+                    row: Some(&mismatched_epoch),
+                    request: &request,
+                }),
+                Err(Rejection::new(404, "Message not found"))
+            );
+
+            let legacy_row = PrivateMessageRowState {
+                epoch: EpochNumber::new(1).unwrap(),
+                delete_pubkey_hash: None,
+            };
+            assert_eq!(
+                decide_private_message_delete(PrivateMessageDeleteInput {
+                    deployment: "test",
+                    epoch_lookup: EpochLookup::Exists,
+                    row: Some(&legacy_row),
+                    request: &request,
+                }),
+                Err(Rejection::new(
+                    403,
+                    "Message cannot be deleted on coordinator"
+                ))
+            );
+
+            let wrong_req_body = signed_delete_body(kind, 1, &id, &wrong_key);
+            let wrong_req = PrivateMessageDeleteRequest::parse(kind, &wrong_req_body).unwrap();
+            let valid_row = PrivateMessageRowState {
+                epoch: EpochNumber::new(1).unwrap(),
+                delete_pubkey_hash: Some(expected_hash.clone()),
+            };
+            assert_eq!(
+                decide_private_message_delete(PrivateMessageDeleteInput {
+                    deployment: "test",
+                    epoch_lookup: EpochLookup::Exists,
+                    row: Some(&valid_row),
+                    request: &wrong_req,
+                }),
+                Err(Rejection::new(403, "Invalid delete public key"))
+            );
+
+            assert_eq!(
+                decide_private_message_delete(PrivateMessageDeleteInput {
+                    deployment: "test",
+                    epoch_lookup: EpochLookup::Exists,
+                    row: Some(&valid_row),
+                    request: &request,
+                }),
+                Ok(PrivateMessageDeleteDecision::DeleteRow)
+            );
         }
     }
 }

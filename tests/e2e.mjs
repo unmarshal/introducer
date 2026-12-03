@@ -432,8 +432,8 @@ try {
       persona_epochs: ['epoch', 'persona_pk_hash'],
       board_comments: ['comment_id', 'thread_tag', 'persona_pk_hash', 'edit_pubkey_hash', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       board_posts: ['post_id', 'persona_pk_hash', 'edit_pubkey_hash', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
-      responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
-      mailbox: ['msg_id', 'epoch', 'tag_hex', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at', 'delete_pubkey_hash'],
+      mailbox: ['msg_id', 'epoch', 'tag_hex', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at', 'delete_pubkey_hash'],
       intros: ['hid', 'epoch', 'req_sig_pub', 'resp_sig_pub', 'req_ephem_pub', 'req_iv_hex', 'req_ciphertext_hex',
         'req_pkg_hash', 'resp_ephem_pub', 'resp_iv_hex', 'resp_ciphertext_hex', 'resp_pkg_hash', 'req_accepted',
         'resp_accepted', 'committed', 'req_acked', 'resp_acked', 'created_at'],
@@ -1026,6 +1026,20 @@ try {
   assert.equal(await bobPersonas.reveal(bobDmThread.intro, dmCommitted), dmContacts[0]);
   await alicePersonas.ack(aliceDmThread.intro);
   await bobPersonas.ack(bobDmThread.intro);
+  const tempDmAlice = 'Temporary Alice DM to delete from sender side.';
+  const tempDmBob = 'Temporary Bob DM to delete from recipient side.';
+  communitySecrets.push(tempDmAlice, tempDmBob);
+  await alicePersonas.sendDirectMessage(bobPersona, tempDmAlice);
+  await bobPersonas.sendDirectMessage(rotatedPersona, tempDmBob);
+  const [aliceWithTemp] = await alicePersonas.directMessages();
+  const aliceSentTemp = aliceWithTemp.messages.find(m => m.own && m.text === tempDmAlice);
+  const bobSentTemp = aliceWithTemp.messages.find(m => !m.own && m.text === tempDmBob);
+  assert(aliceSentTemp && aliceSentTemp.server_deletable === true);
+  assert(bobSentTemp && bobSentTemp.server_deletable === true);
+  await alicePersonas.deleteDirectMessage(aliceWithTemp.ownPersona, aliceWithTemp.peer, aliceSentTemp);
+  await alicePersonas.deleteDirectMessage(aliceWithTemp.ownPersona, aliceWithTemp.peer, bobSentTemp);
+  const [aliceAfterTempDelete] = await alicePersonas.directMessages();
+  assert.equal(aliceAfterTempDelete.messages.length, 2);
   const carolPost = await carolPersonas.postBoard(postFields);
   const contentWithPersonas = await steward('content');
   assert.equal(contentWithPersonas.handle_salt, handleSalt);
@@ -1302,6 +1316,36 @@ try {
   assert(await verifyProof(requests.get('/v1/board/posts').proof));
   assert((await invitedCommunity.board()).some(post => post.post_id === invitedResult.post_id && post.own));
   console.log('Bearer invite to blind issuance, redemption, seal and real Groth16 board post passed');
+
+  // Verify real coordinator deletion for responses, intro mailbox messages, and archived Epoch 1 DMs.
+  const invitedBoardPost = (await invitedCommunity.board()).find(post => post.post_id === invitedResult.post_id);
+  const alicePeerBoardPost = (await restoredCommunity.board()).find(post => post.post_id === invitedResult.post_id);
+  const deletableRespText = 'Private response ready to be deleted.';
+  const deletableIntroMsgText = 'Temporary intro message to delete.';
+  communitySecrets.push(deletableRespText, deletableIntroMsgText);
+  const { response_id: deletableRespId } = await restoredCommunity.respond(alicePeerBoardPost, deletableRespText);
+  const carolReceived = (await invitedCommunity.responses(invitedCommunity.board())).find(r => r.response_id === deletableRespId);
+  assert(carolReceived && carolReceived.deletable === true);
+  const aliceRespIntro = restoredCommunity.introduction(alicePeerBoardPost);
+  const carolReqIntro = invitedCommunity.introduction(invitedBoardPost, carolReceived);
+  await restoredCommunity.sendIntroMessage(aliceRespIntro, deletableIntroMsgText);
+  const [introMsgRow] = await invitedCommunity.introMessages(carolReqIntro);
+  assert(introMsgRow && introMsgRow.server_deletable === true);
+  await restoredCommunity.deleteIntroMessage(aliceRespIntro, introMsgRow);
+  assert.equal((await invitedCommunity.introMessages(carolReqIntro)).length, 0);
+  assert.equal(coord.query('SELECT COUNT(*) AS n FROM mailbox WHERE msg_id = ?', introMsgRow.msg_id).n, 0);
+  await invitedCommunity.deleteResponse(invitedBoardPost, carolReceived);
+  assert(!(await invitedCommunity.responses(invitedCommunity.board())).some(r => r.response_id === deletableRespId));
+  assert.equal(coord.query('SELECT COUNT(*) AS n FROM responses WHERE response_id = ?', deletableRespId).n, 0);
+
+  // Also test deleting a rolled-over Epoch 1 DM message from Epoch 2.
+  assert(rolledOverBobDm.messages.every(m => m.server_deletable === true));
+  await alice2Archive.deleteDirectMessage(rolledOverBobDm.ownPersona, rolledOverBobDm.peer, rolledOverBobDm.messages[0]);
+  const afterArchivedDmDelete = await alice2Archive.directMessages();
+  const rolledAfter = afterArchivedDmDelete.find(thread => thread.peer.handle === 'slate-beacon');
+  assert.equal(rolledAfter.messages.length, 1);
+  console.log('Response, intro mailbox, and bidirectional active/archived DM server deletions passed');
+
   privacy();
   console.log('Coordinator restart, phrase-only restore, signed moderation and final schema, row and WAL privacy checks passed');
   if (process.env.PROXENY_PLAYWRIGHT_MODULE) {

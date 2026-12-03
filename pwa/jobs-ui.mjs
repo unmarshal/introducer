@@ -78,6 +78,7 @@ export function jobsUi({
   composer,
   responseAttributionSelect,
   recordResponded,
+  onDeleteResponse,
 }) {
   let subview = JobCardKind.Talent;
   let activeComposer = null; // null | JobCardKind.Talent | JobCardKind.Role
@@ -86,7 +87,7 @@ export function jobsUi({
   let filterWorkType = '';
   let filterQuery = '';
   let showClosed = false;
-  let lastSnapshot = { posts: [], replies: [], unreadResponseIds: new Set() };
+  let lastSnapshot = { posts: [], replies: [], unreadResponseIds: new Set(), respondedPostIds: new Set() };
   let lastVersion = '';
 
   const trackOptions = JOB_TRACKS.map(track => [track, track]);
@@ -214,7 +215,10 @@ export function jobsUi({
       }
     }
 
-    form.append(bodyObj.label);
+    const errBox = node('p', '', 'notice error');
+    errBox.setAttribute('role', 'alert');
+    errBox.hidden = true;
+    form.append(bodyObj.label, errBox);
     const submit = node('button', submitLabel);
     submit.type = 'submit';
     const actions = node('div', undefined, 'actions');
@@ -225,24 +229,36 @@ export function jobsUi({
     form.addEventListener('submit', event => {
       event.preventDefault();
       const data = Object.fromEntries(new FormData(form));
+      errBox.hidden = true;
+      errBox.textContent = '';
       void run(async () => {
-        const job = parseJobPayload({
-          v: 1,
-          kind,
-          track: data.track,
-          experience: data.experience,
-          work_type: data.work_type,
-          location: data.location,
-          skills: data.skills,
-          status: initialJob?.status ?? JobStatus.Open,
-          ...(isTalent ? { availability: data.availability } : { compensation: data.compensation }),
-        });
-        await onSave({
-          title: data.title,
-          body: data.body,
-          attribution: data.attribution,
-          job,
-        });
+        submit.disabled = true;
+        submit.textContent = 'Saving…';
+        try {
+          const job = parseJobPayload({
+            v: 1,
+            kind,
+            track: data.track,
+            experience: data.experience,
+            work_type: data.work_type,
+            location: data.location,
+            skills: data.skills,
+            status: initialJob?.status ?? JobStatus.Open,
+            ...(isTalent ? { availability: data.availability } : { compensation: data.compensation }),
+          });
+          await onSave({
+            title: data.title,
+            body: data.body,
+            attribution: data.attribution,
+            job,
+          });
+        } catch (error) {
+          errBox.textContent = error.message || 'Could not save.';
+          errBox.hidden = false;
+          submit.disabled = false;
+          submit.textContent = submitLabel;
+          throw error;
+        }
       }, 'Encrypting & publishing…', isTalent ? 'Talent profile saved.' : 'Role saved.');
     });
 
@@ -273,6 +289,7 @@ export function jobsUi({
     const active = getClient();
     if (!active) return;
     const isTalent = post.job.kind === JobCardKind.Talent;
+    const submitLabel = isTalent ? 'Send private pitch' : 'Send private inquiry';
     const form = node('form', undefined, 'stack');
     const attrLabel = node('label', 'Your identity');
     attrLabel.append(responseAttributionSelect());
@@ -287,16 +304,33 @@ export function jobsUi({
           : 'Share relevant experience and availability. Your name/resume stays private until mutual introduction.',
       },
     );
-    const submit = node('button', isTalent ? 'Send private pitch' : 'Send private inquiry');
+    const errBox = node('p', '', 'notice error');
+    errBox.setAttribute('role', 'alert');
+    errBox.hidden = true;
+    const submit = node('button', submitLabel);
     submit.type = 'submit';
-    form.append(attrLabel, noteField.label, submit);
+    form.append(attrLabel, noteField.label, errBox, submit);
     form.addEventListener('submit', event => {
       event.preventDefault();
       const data = Object.fromEntries(new FormData(form));
+      errBox.hidden = true;
+      errBox.textContent = '';
       void run(async () => {
-        await active.respond(post, data.text.trim(), { attribution: data.attribution });
-        if (!post.own) await recordResponded(active, post.post_id);
-        await reloadBoard();
+        submit.disabled = true;
+        submit.textContent = 'Sending…';
+        try {
+          await active.respond(post, data.text.trim(), { attribution: data.attribution });
+          if (!post.own) await recordResponded(active, post.post_id);
+          // Close the inline composer immediately so a slow refresh cannot invite duplicate submits.
+          host.replaceChildren();
+          await reloadBoard();
+        } catch (error) {
+          errBox.textContent = error.message || 'Could not send message.';
+          errBox.hidden = false;
+          submit.disabled = false;
+          submit.textContent = submitLabel;
+          throw error;
+        }
       }, 'Encrypting private message…', 'Sent privately. Track replies and resume reveal inside Messages.');
     });
     composer(host, form);
@@ -312,6 +346,7 @@ export function jobsUi({
       onCancel: () => host.replaceChildren(),
       onSave: async ({ title, body, job }) => {
         await active.editBoard(post, { title, body, job });
+        host.replaceChildren();
         await reloadBoard();
       },
     });
@@ -334,7 +369,7 @@ export function jobsUi({
     }, 'Updating status…', 'Status updated.');
   }
 
-  function renderCard(post) {
+  function renderCard(post, respondedPostIds = new Set()) {
     const active = getClient();
     const job = post.job;
     const isTalent = job.kind === JobCardKind.Talent;
@@ -382,11 +417,18 @@ export function jobsUi({
     }
 
     if (!post.own && isOpen) {
-      footer.append(button(
-        isTalent ? 'Reach out privately' : 'Apply / Inquire privately',
-        () => renderOutreachForm(post, host),
-        'compact',
-      ));
+      if (respondedPostIds.has(post.post_id)) {
+        footer.append(
+          node('span', isTalent ? 'Pitch sent ✓' : 'Inquiry sent ✓', 'badge'),
+          button('Open in Messages', () => openIntro(post), 'secondary compact'),
+        );
+      } else {
+        footer.append(button(
+          isTalent ? 'Reach out privately' : 'Apply / Inquire privately',
+          () => renderOutreachForm(post, host),
+          'compact',
+        ));
+      }
     }
     if (post.editable) {
       footer.append(
@@ -416,8 +458,13 @@ export function jobsUi({
     return card;
   }
 
-  function render({ posts = [], replies = [], unreadResponseIds = new Set() } = lastSnapshot) {
-    lastSnapshot = { posts, replies, unreadResponseIds };
+  function render({
+    posts = [],
+    replies = [],
+    unreadResponseIds = new Set(),
+    respondedPostIds = new Set(),
+  } = lastSnapshot) {
+    lastSnapshot = { posts, replies, unreadResponseIds, respondedPostIds };
     const jobPosts = posts.filter(post => Boolean(post.job));
     const talentTotal = jobPosts.filter(post => post.job.kind === JobCardKind.Talent && isJobActive(post.job)).length;
     const roleTotal = jobPosts.filter(post => post.job.kind === JobCardKind.Role && isJobActive(post.job)).length;
@@ -435,7 +482,7 @@ export function jobsUi({
 
     const version = JSON.stringify([
       subview, filterTrack, filterExperience, filterWorkType, filterQuery, showClosed,
-      jobPosts, replies, [...unreadResponseIds].sort(),
+      jobPosts, replies, [...unreadResponseIds].sort(), [...respondedPostIds].sort(),
     ]);
     if (version === lastVersion) return;
     lastVersion = version;
@@ -449,7 +496,7 @@ export function jobsUi({
       visibility: showClosed ? JobVisibility.IncludeClosed : JobVisibility.ActiveOnly,
     });
 
-    const cards = matching.map(renderCard);
+    const cards = matching.map(post => renderCard(post, respondedPostIds));
     const emptyText = subview === JobCardKind.Talent
       ? 'No matching anonymous talent profiles yet.'
       : 'No matching open roles yet.';
@@ -468,13 +515,26 @@ export function jobsUi({
       if (unreadResponseIds.has(response.response_id)) {
         heading.append(node('span', 'New', 'badge'));
       }
+      const confirmHost = node('div', undefined, 'inline-composer');
       const actions = node('div', undefined, 'actions');
       actions.append(button('Open introduction', () => openIntro(post, response)));
+      if (onDeleteResponse) {
+        actions.append(button(
+          'Delete',
+          () => deleteConfirmation(
+            confirmHost,
+            () => onDeleteResponse(post, response),
+            post.job.kind === JobCardKind.Talent ? 'pitch' : 'application',
+          ),
+          'danger compact',
+        ));
+      }
       card.append(
         heading,
         node('small', 'From ' + moderatedAuthorLabel(response.author), 'muted'),
         node('p', response.text),
         actions,
+        confirmHost,
       );
       return card;
     }).filter(Boolean);
@@ -526,7 +586,7 @@ export function jobsUi({
       filterQuery = '';
       showClosed = false;
       lastVersion = '';
-      lastSnapshot = { posts: [], replies: [], unreadResponseIds: new Set() };
+      lastSnapshot = { posts: [], replies: [], unreadResponseIds: new Set(), respondedPostIds: new Set() };
       setComposePanel(null);
       if (byId('jobs-search')) byId('jobs-search').value = '';
       if (byId('jobs-filter-track')) byId('jobs-filter-track').value = '';

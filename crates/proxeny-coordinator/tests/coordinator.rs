@@ -1674,3 +1674,205 @@ fn comment_lifecycle_counts_filter_and_atomic_edit() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn private_message_delete_across_active_and_archived_epochs() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let resp_key = SigningKey::from_bytes(&[11; 32]);
+        let mail_key = SigningKey::from_bytes(&[12; 32]);
+        let wrong_key = SigningKey::from_bytes(&[13; 32]);
+        let steward = SigningKey::from_bytes(&[8; 32]);
+        let service = coordinator(&data.0, &steward)?;
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        seed_editable_board(&db, &resp_key, &"ab".repeat(16))?;
+        db.execute(
+            "INSERT INTO epoch_read_tokens VALUES (1, ?)",
+            [digest(&[0xab; 32])],
+        )?;
+
+        let resp_id = "11".repeat(16);
+        let resp_legacy_id = "22".repeat(16);
+        let mail_id = "33".repeat(16);
+        let mail_archived_id = "44".repeat(16);
+        let mail_tag = "ee".repeat(32);
+
+        let resp_hash = digest(resp_key.verifying_key().as_bytes());
+        let mail_hash = digest(mail_key.verifying_key().as_bytes());
+        db.execute(
+            "INSERT INTO responses (response_id, epoch, ephem_pub, iv_hex, ciphertext_hex, created_at, delete_pubkey_hash) VALUES (?, 1, ?, ?, ?, 1, ?)",
+            rusqlite::params![resp_id, "01".repeat(32), "02".repeat(12), "03".repeat(1040), resp_hash],
+        )?;
+        db.execute(
+            "INSERT INTO responses (response_id, epoch, ephem_pub, iv_hex, ciphertext_hex, created_at, delete_pubkey_hash) VALUES (?, 1, ?, ?, ?, 2, NULL)",
+            rusqlite::params![resp_legacy_id, "01".repeat(32), "02".repeat(12), "03".repeat(1040)],
+        )?;
+        db.execute(
+            "INSERT INTO mailbox (msg_id, epoch, tag_hex, ephem_pub, iv_hex, ciphertext_hex, created_at, delete_pubkey_hash) VALUES (?, 1, ?, ?, ?, ?, 1, ?)",
+            rusqlite::params![mail_id, mail_tag, "01".repeat(32), "02".repeat(12), "03".repeat(2064), mail_hash],
+        )?;
+        db.execute(
+            "INSERT INTO mailbox (msg_id, epoch, tag_hex, ephem_pub, iv_hex, ciphertext_hex, created_at, delete_pubkey_hash) VALUES (?, 2, ?, ?, ?, ?, 2, ?)",
+            rusqlite::params![mail_archived_id, mail_tag, "01".repeat(32), "02".repeat(12), "03".repeat(2064), mail_hash],
+        )?;
+
+        let read = |path: String| {
+            let service = service.clone();
+            async move {
+                json_response(
+                    service
+                        .call(
+                            request(Method::GET, &path, CLIENT)
+                                .header("X-Proxeny-Read-Token", "ab".repeat(32))
+                                .body(Body::empty())?,
+                        )
+                        .await?,
+                    StatusCode::OK,
+                )
+                .await
+            }
+        };
+
+        let responses = read("/v1/epochs/1/responses".into()).await?;
+        assert_eq!(responses.as_array().unwrap().len(), 2);
+        let resp_row = responses
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["response_id"] == resp_id)
+            .unwrap();
+        assert_eq!(resp_row["delete_pubkey_hash"], resp_hash);
+
+        let mailbox = read(format!("/v1/epochs/1/mailbox?tag={mail_tag}")).await?;
+        assert_eq!(mailbox.as_array().unwrap().len(), 1);
+        assert_eq!(mailbox[0]["delete_pubkey_hash"], mail_hash);
+
+        let sign_delete = |domain: &str, epoch: i64, id_field: &str, id: &str, key: &SigningKey| {
+            json!({
+                "epoch": epoch,
+                id_field: id,
+                "delete_pubkey": public_key(key),
+                "delete_sig": sign_value(key, &json!([domain, DEPLOYMENT, epoch.to_string(), id])),
+            })
+        };
+
+        // Wrong key, bad signature, and legacy rows without delete_pubkey_hash are rejected.
+        client(
+            &service,
+            "/v1/responses/delete",
+            Some(sign_delete(
+                "proxeny-response-delete-v1",
+                1,
+                "response_id",
+                &resp_id,
+                &wrong_key,
+            )),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/responses/delete",
+            Some(json!({
+                "epoch": 1,
+                "response_id": resp_id,
+                "delete_pubkey": public_key(&resp_key),
+                "delete_sig": "00".repeat(64),
+            })),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/responses/delete",
+            Some(sign_delete(
+                "proxeny-response-delete-v1",
+                1,
+                "response_id",
+                &resp_legacy_id,
+                &resp_key,
+            )),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+
+        // Advance active_epoch to 2 to verify archived epoch deletion still works for epoch 1.
+        storage::set_setting(&db, "active_epoch", "2")?;
+        client(
+            &service,
+            "/v1/responses/delete",
+            Some(sign_delete(
+                "proxeny-response-delete-v1",
+                1,
+                "response_id",
+                &resp_id,
+                &resp_key,
+            )),
+            StatusCode::OK,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/responses/delete",
+            Some(sign_delete(
+                "proxeny-response-delete-v1",
+                1,
+                "response_id",
+                &resp_id,
+                &resp_key,
+            )),
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+
+        client(
+            &service,
+            "/v1/mailbox/delete",
+            Some(sign_delete(
+                "proxeny-mailbox-delete-v1",
+                1,
+                "msg_id",
+                &mail_id,
+                &wrong_key,
+            )),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/mailbox/delete",
+            Some(sign_delete(
+                "proxeny-mailbox-delete-v1",
+                1,
+                "msg_id",
+                &mail_id,
+                &mail_key,
+            )),
+            StatusCode::OK,
+        )
+        .await?;
+        client(
+            &service,
+            "/v1/mailbox/delete",
+            Some(sign_delete(
+                "proxeny-mailbox-delete-v1",
+                2,
+                "msg_id",
+                &mail_archived_id,
+                &mail_key,
+            )),
+            StatusCode::OK,
+        )
+        .await?;
+
+        let remaining_responses = read("/v1/epochs/1/responses".into()).await?;
+        assert_eq!(remaining_responses.as_array().unwrap().len(), 1);
+        assert_eq!(remaining_responses[0]["response_id"], resp_legacy_id);
+
+        assert_eq!(
+            read(format!("/v1/epochs/1/mailbox?tag={mail_tag}")).await?,
+            json!([])
+        );
+        Ok(())
+    })
+}
