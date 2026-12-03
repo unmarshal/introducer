@@ -7,11 +7,15 @@ import {
   getManifestConditional, issueMember, lookupMember,
 } from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
-import { trustManifest } from '../sdk/history.mjs';
+import { PostingPolicy, trustManifest } from '../sdk/history.mjs';
+import { rollHandle } from '../sdk/persona.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
 import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../sdk/config.mjs';
 import { communityUi } from './community-ui.mjs';
+import {
+  detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel, nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep,
+} from './onboarding.mjs';
 import {
   createLocalPasskeyWrap, isIosNonStandalone, parsePasskeyWrap, passkeyApiAvailable, unlockLocalPasskeyWrap,
 } from './passkey.mjs';
@@ -47,7 +51,26 @@ let landingState = LandingState.Settled;
 let keepOnDevice = false;
 const boardKeys = new Map();
 let handleSalt;
+let wizardStep = OnboardingStep.Inactive;
+let wizardEntropy;
+let wizardPhrase = '';
+let wizardClient;
+let wizardEpoch;
+let wizardPersona;
+let wizardTakenHandles = new Set();
+let wizardRerollAttempt = 0;
+let wizardInviteLinkCode;
+let currentPostingPolicy = PostingPolicy.HandleRequired;
+const wizardActive = () => wizardStep !== OnboardingStep.Inactive;
 const locked = () => !entropy;
+function browserEnv() {
+  return {
+    userAgent: navigator.userAgent,
+    maxTouchPoints: navigator.maxTouchPoints,
+    standalone: Boolean(navigator.standalone),
+    matchStandalone: Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches),
+  };
+}
 const restoreButton = byId('restore').querySelector('button[type=submit]');
 function badge(text, warning = false) {
   const el = byId('badge');
@@ -153,19 +176,25 @@ function clearTabSession() {
     sessionStorage.removeItem(sessionKey);
   } catch { /* Ignore unavailable sessionStorage. */ }
 }
-function activate(material, { persistence = 'ephemeral', tab = 'auto' } = {}) {
+function setupMemberEntropy(material, persistence) {
   entropy = material;
   keepOnDevice = persistence === 'saved';
   saveTabSession(material, persistence);
   inviteNotice = undefined;
-  resetPhraseForm();
   const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
   seed.fill(0);
   byId('auth-key').value = auth_pubkey;
   byId('manual-onboarding').hidden = Boolean(pendingInvite);
+  renderPasskeyControls();
+  return auth_pubkey;
+}
+function activate(material, { persistence = 'ephemeral', tab = 'auto' } = {}) {
+  const auth_pubkey = setupMemberEntropy(material, persistence);
+  resetPhraseForm();
+  const wizard = byId('onboarding-wizard');
+  if (wizard) wizard.hidden = true;
   byId('auth-screen').hidden = true;
   byId('identity').hidden = false;
-  renderPasskeyControls();
   byId('renew').disabled = false;
   let initialTab;
   if (tab === 'restore') {
@@ -182,6 +211,223 @@ function activate(material, { persistence = 'ephemeral', tab = 'auto' } = {}) {
   badge('Checking membership…');
   void refresh('background');
 }
+function clearWizardSecrets() {
+  wizardEntropy?.fill(0);
+  wizardEntropy = undefined;
+  wizardPhrase = '';
+  byId('onboarding-words')?.replaceChildren();
+}
+
+function showWizardError(text) {
+  const box = byId('onboarding-error');
+  if (!box) return;
+  byId('onboarding-error-text').textContent = text;
+  box.hidden = false;
+}
+
+function clearWizardError() {
+  const box = byId('onboarding-error');
+  if (!box) return;
+  byId('onboarding-error-text').textContent = '';
+  box.hidden = true;
+}
+
+function renderOnboardingWizard() {
+  const wizard = byId('onboarding-wizard');
+  if (!wizard) return;
+  const active = wizardActive();
+  wizard.hidden = !active;
+  if (!active) {
+    if (locked()) byId('auth-screen').hidden = false;
+    return;
+  }
+  byId('auth-screen').hidden = true;
+  const progress = onboardingProgress(wizardStep);
+  byId('onboarding-step-label').textContent = progress.label;
+  const segments = byId('onboarding-progress').querySelectorAll('.onboarding-meter span');
+  segments.forEach((segment, index) => {
+    const position = index + 1;
+    segment.classList.toggle('is-done', position < progress.index);
+    segment.classList.toggle('is-current', position === progress.index);
+  });
+
+  const inAppKind = wizardInviteLinkCode ? detectInAppBrowser(browserEnv()) : InAppBrowserKind.None;
+  const webviewBanner = byId('onboarding-webview-banner');
+  if (inAppKind !== InAppBrowserKind.None && wizardStep === OnboardingStep.Welcome) {
+    byId('onboarding-webview-text').textContent = 'Opened inside ' + inAppBrowserLabel(inAppKind)
+      + '. For Face ID unlock and saved login, open this link in Safari, or copy it below.';
+    webviewBanner.hidden = false;
+  } else {
+    webviewBanner.hidden = true;
+  }
+
+  byId('onboarding-step-welcome').hidden = wizardStep !== OnboardingStep.Welcome;
+  byId('onboarding-step-backup').hidden = wizardStep !== OnboardingStep.Backup;
+  byId('onboarding-step-unlock').hidden = wizardStep !== OnboardingStep.QuickUnlock;
+  byId('onboarding-step-activating').hidden = wizardStep !== OnboardingStep.Activating;
+  byId('onboarding-step-handle').hidden = wizardStep !== OnboardingStep.Handle;
+
+  byId('onboarding-enable-passkey').hidden = !passkeyUnlockEnabled();
+  byId('onboarding-passphrase-details').hidden = !passwordUnlockEnabled();
+  byId('onboarding-skip-handle').hidden = currentPostingPolicy !== PostingPolicy.AllowAnonymous;
+}
+
+function startOnboardingWizard() {
+  if (!byId('onboarding-wizard') || !config) return;
+  clearWizardSecrets();
+  clearWizardError();
+  wizardClient = undefined;
+  wizardEpoch = undefined;
+  wizardPersona = undefined;
+  wizardTakenHandles = new Set();
+  wizardRerollAttempt = 0;
+  wizardInviteLinkCode = pendingInvite;
+  byId('onboarding-community-name').textContent = config.communityName
+    ? 'Join ' + config.communityName
+    : "You're invited";
+  const tagline = byId('onboarding-tagline');
+  tagline.textContent = config.tagline ?? '';
+  tagline.hidden = !config.tagline;
+  byId('onboarding-copy-code').hidden = !isIosNonStandalone(browserEnv());
+  wizardStep = OnboardingStep.Welcome;
+  message('');
+  renderOnboardingWizard();
+}
+
+function exitOnboardingWizardToSignIn() {
+  wizardStep = OnboardingStep.Inactive;
+  clearWizardSecrets();
+  wizardClient = undefined;
+  wizardEpoch = undefined;
+  wizardPersona = undefined;
+  wizardTakenHandles = new Set();
+  wizardRerollAttempt = 0;
+  wizardInviteLinkCode = undefined;
+  clearWizardError();
+  renderOnboardingWizard();
+  showUnlock();
+  syncOnboardingControls();
+}
+
+function enterBackupStep() {
+  clearWizardSecrets();
+  clearWizardError();
+  const phrase = generatePhrase();
+  wizardPhrase = phrase;
+  wizardEntropy = decodePhrase(phrase);
+  byId('onboarding-words').replaceChildren(...phrase.split(' ').map(word => node('li', word)));
+  byId('onboarding-copy-phrase').textContent = 'Copy recovery key';
+  byId('onboarding-share-phrase').hidden = typeof navigator.share !== 'function';
+  byId('onboarding-saved-check').checked = false;
+  byId('onboarding-backup-continue').disabled = true;
+  wizardStep = OnboardingStep.Backup;
+  renderOnboardingWizard();
+}
+
+function startWizardActivation() {
+  if (!wizardEntropy || busy) return;
+  const material = wizardEntropy;
+  wizardEntropy = undefined;
+  wizardPhrase = '';
+  byId('onboarding-words').replaceChildren();
+  setupMemberEntropy(material, 'ephemeral');
+  byId('onboarding-passkey-error').hidden = true;
+  byId('onboarding-passkey-error').textContent = '';
+  byId('onboarding-passphrase').value = '';
+  byId('onboarding-passphrase-details').open = !passkeyUnlockEnabled();
+  clearWizardError();
+  wizardStep = OnboardingStep.QuickUnlock;
+  renderOnboardingWizard();
+  badge('Accepting invitation…');
+  void refresh('background');
+}
+
+async function enterHandleStep() {
+  if (locked() || !wizardClient) return;
+  wizardStep = OnboardingStep.Handle;
+  byId('onboarding-handle-error').hidden = true;
+  byId('onboarding-handle-error').textContent = '';
+  byId('onboarding-claim-handle').disabled = true;
+  byId('onboarding-reroll-handle').disabled = true;
+  renderOnboardingWizard();
+  try {
+    const personas = await wizardClient.personas();
+    const mine = await wizardClient.myPersona(personas);
+    if (wizardStep !== OnboardingStep.Handle || !wizardClient) return;
+    if (mine.status === 'active' && mine.active_in_epoch) {
+      finishOnboardingWizard();
+      return;
+    }
+    if (mine.status === 'active' && !mine.active_in_epoch) {
+      try { await wizardClient.activatePersona(mine); }
+      catch { /* Fall through cleanly if already active or let Boards handle it. */ }
+      finishOnboardingWizard();
+      return;
+    }
+    wizardPersona = mine;
+    wizardTakenHandles = new Set(personas.map(item => item.handle));
+    wizardRerollAttempt = 0;
+    byId('onboarding-handle-input').value = mine.handle;
+    byId('onboarding-claim-handle').disabled = false;
+    byId('onboarding-reroll-handle').disabled = false;
+    renderOnboardingWizard();
+  } catch (error) {
+    byId('onboarding-handle-error').textContent = error.message || 'Could not load available handles.';
+    byId('onboarding-handle-error').hidden = false;
+    byId('onboarding-claim-handle').disabled = false;
+    byId('onboarding-reroll-handle').disabled = false;
+  }
+}
+
+function advanceAfterQuickUnlock() {
+  const next = nextStepAfterQuickUnlock({
+    sealed: Boolean(wizardClient),
+    hasActiveHandle: Boolean(wizardPersona?.status === 'active' && wizardPersona.active_in_epoch),
+  });
+  switch (next) {
+    case OnboardingStep.Inactive:
+      finishOnboardingWizard();
+      return;
+    case OnboardingStep.Handle:
+      void enterHandleStep();
+      return;
+    case OnboardingStep.Activating:
+      wizardStep = OnboardingStep.Activating;
+      renderOnboardingWizard();
+      refreshDelay = 3_000;
+      scheduleRefresh();
+      return;
+    default:
+      throw new Error('Unexpected onboarding transition: ' + next);
+  }
+}
+
+function finishOnboardingWizard() {
+  const readyClient = wizardClient;
+  const readyEpoch = wizardEpoch;
+  const authPubkey = byId('auth-key').value;
+  wizardStep = OnboardingStep.Inactive;
+  clearWizardSecrets();
+  wizardClient = undefined;
+  wizardEpoch = undefined;
+  wizardPersona = undefined;
+  wizardTakenHandles = new Set();
+  wizardRerollAttempt = 0;
+  wizardInviteLinkCode = undefined;
+  clearWizardError();
+  renderOnboardingWizard();
+  byId('identity').hidden = false;
+  byId('renew').disabled = false;
+  landingState = LandingState.Settled;
+  // Always call community.unlock() before community.update() so authPubkey is set.
+  community.unlock(authPubkey, 'board');
+  if (readyClient) {
+    communityEpoch = readyEpoch;
+    community.update(readyClient, readyEpoch);
+  }
+  message('');
+}
+
 function lock() {
   if (busy || communityBusy || locked()) return;
   clearTimeout(refreshTimer);
@@ -189,6 +435,16 @@ function lock() {
   pendingRefresh = undefined;
   refreshDelay = 10_000;
   landingState = LandingState.Settled;
+  wizardStep = OnboardingStep.Inactive;
+  clearWizardSecrets();
+  wizardClient = undefined;
+  wizardEpoch = undefined;
+  wizardPersona = undefined;
+  wizardTakenHandles = new Set();
+  wizardRerollAttempt = 0;
+  wizardInviteLinkCode = undefined;
+  clearWizardError();
+  renderOnboardingWizard();
   clearTabSession();
   entropy.fill(0);
   entropy = undefined;
@@ -328,6 +584,7 @@ function renderHistory(results, active) {
   }));
 }
 function membershipMessage(text, error = false) {
+  if (wizardActive()) return;
   message([inviteNotice, text].filter(Boolean).join(' '), error || Boolean(inviteNotice));
 }
 function scheduleRefresh() {
@@ -365,13 +622,14 @@ async function refresh(refreshMode) {
     lookupPromise.catch(() => {});
     const manifestResult = await awaitCurrent(getManifestConditional(config, manifestCache));
     const manifest = manifestResult.manifest;
-    community.setPostingPolicy(manifest.posting_policy ?? 'handle_required');
+    currentPostingPolicy = manifest.posting_policy ?? PostingPolicy.HandleRequired;
+    community.setPostingPolicy(currentPostingPolicy);
     const rosterPinned = manifestResult.notModified && manifestCache?.rosterPinned
       ? true
       : await awaitCurrent(pinRoster(manifest));
     manifestCache = { etag: manifestResult.etag, manifest, rosterPinned };
     const active = manifest.active_epoch;
-    if (communityEpoch !== active) {
+    if (!wizardActive() && communityEpoch !== active) {
       communityEpoch = undefined;
       community.update(undefined, active);
     }
@@ -402,6 +660,9 @@ async function refresh(refreshMode) {
           }
           inviteNotice = error.message + '. ' + (member.standing === 'unregistered'
             ? 'Ask a steward for a new invitation.' : 'Continuing with your existing membership.');
+          if (wizardActive() && member.standing === 'unregistered') {
+            showWizardError(inviteNotice);
+          }
           byId('invite-banner').hidden = true;
           syncOnboardingControls();
         } else {
@@ -469,11 +730,22 @@ async function refresh(refreshMode) {
           await awaitCurrent(cachedBoardKey(epochNum, keyHex, material));
         }
       }
-      if (boardKeys.has(active) && communityEpoch !== active) {
-        communityEpoch = active;
-        const client = communityClient(config, manifest, entropy, boardKeys.get(active), undefined,
-          { handleSalt, archiveKeys: boardKeys, membership: () => checkAndPin(manifest, active) });
-        community.update(client, active);
+      if (boardKeys.has(active)) {
+        if (wizardActive()) {
+          if (wizardEpoch !== active || !wizardClient) {
+            wizardEpoch = active;
+            wizardClient = communityClient(config, manifest, entropy, boardKeys.get(active), undefined,
+              { handleSalt, archiveKeys: boardKeys, membership: () => checkAndPin(manifest, active) });
+          }
+          if (wizardStep === OnboardingStep.Activating) {
+            void enterHandleStep();
+          }
+        } else if (communityEpoch !== active) {
+          communityEpoch = active;
+          const client = communityClient(config, manifest, entropy, boardKeys.get(active), undefined,
+            { handleSalt, archiveKeys: boardKeys, membership: () => checkAndPin(manifest, active) });
+          community.update(client, active);
+        }
       }
       if (!zkPrewarmed) {
         zkPrewarmed = true;
@@ -484,19 +756,25 @@ async function refresh(refreshMode) {
       membershipMessage(inviteNotice ? '' : config.onboardingMode === OnboardingMode.InviteOnly
         ? 'Redeem an invite code below to activate enrollment.'
         : 'Share your public key with the registrar to activate enrollment.');
-      if (landingState === LandingState.Pending) {
+      if (wizardActive() && !pendingInvite) {
+        showWizardError(inviteNotice || 'This invitation link is invalid or already used.');
+      }
+      if (!wizardActive() && landingState === LandingState.Pending) {
         landingState = LandingState.Settled;
         community.selectIfIdle('membership');
       }
     } else if (member.standing === 'revoked') {
       badge('Revoked — excluded from Epoch ' + active, true);
       membershipMessage('');
-      if (landingState === LandingState.Pending) {
+      if (wizardActive()) {
+        showWizardError('This membership standing is revoked.');
+      }
+      if (!wizardActive() && landingState === LandingState.Pending) {
         landingState = LandingState.Settled;
         community.selectIfIdle('membership');
       }
     } else {
-      if (landingState === LandingState.Pending) {
+      if (!wizardActive() && landingState === LandingState.Pending) {
         landingState = LandingState.Settled;
         community.selectIfIdle('membership');
       }
@@ -516,6 +794,7 @@ async function refresh(refreshMode) {
         catch (error) {
           if (error instanceof ApiError && error.status === 403 && error.message === 'revoked') {
             badge('Revoked — excluded from Epoch ' + active, true);
+            if (wizardActive()) showWizardError('This membership standing is revoked.');
             return;
           }
           throw error;
@@ -523,14 +802,15 @@ async function refresh(refreshMode) {
       }
       if (redemption !== 'accepted' && redemption !== 'already-enrolled') throw new Error('Redemption returned ' + redemption);
       redeemedEpoch = active;
-      refreshDelay = 5_000;
+      refreshDelay = wizardActive() ? 3_000 : 5_000;
       badge('Awaiting seal · Epoch ' + active);
       membershipMessage('Renewing membership for Epoch ' + active + ' automatically — waiting for the next Coordinator seal.');
     }
   } catch (error) {
     if (refreshTask !== task) return;
     badge('Membership check interrupted', true);
-    membershipMessage(error.message, true);
+    if (wizardActive()) showWizardError(error.message);
+    else membershipMessage(error.message, true);
   } finally {
     material.fill(0);
     if (refreshTask === task) {
@@ -617,54 +897,70 @@ byId('unlock').addEventListener('submit', async event => {
   if (material && locked()) activate(material, { persistence: 'saved', tab: 'auto' });
   else material?.fill(0);
 });
+async function savePassphraseOnDevice(passphrase) {
+  if (locked()) return false;
+  const material = entropy;
+  const salt = randomBytes(16);
+  const iv = randomBytes(12);
+  const key = await wrappingKey(passphrase, salt, 'encrypt');
+  if (material !== entropy) return false;
+  const bytes = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: wrapContext() }, key, material);
+  if (material !== entropy) return false;
+  localStorage.setItem(storageKey, JSON.stringify({ salt: hex(salt), iv: hex(iv), wrapped: hex(new Uint8Array(bytes)) }));
+  keepOnDevice = true;
+  requestPersistentStorage();
+  saveTabSession(material, 'saved');
+  await Promise.all([...boardKeys].map(([epoch, boardKey]) => cachedBoardKey(epoch, boardKey)));
+  if (handleSalt) await cachedHandleSalt(handleSalt);
+  return material === entropy;
+}
+
+async function savePasskeyOnDevice() {
+  if (locked() || busy || !passkeyUnlockEnabled()) return false;
+  busy = true;
+  const material = entropy;
+  try {
+    const record = await createLocalPasskeyWrap({ config, entropy: material });
+    if (material !== entropy) return false;
+    localStorage.setItem(passkeyStorageKey, JSON.stringify(record));
+    keepOnDevice = true;
+    requestPersistentStorage();
+    saveTabSession(material, 'saved');
+    await Promise.all([...boardKeys].map(([epoch, boardKey]) => cachedBoardKey(epoch, boardKey)));
+    if (handleSalt) await cachedHandleSalt(handleSalt);
+    if (material !== entropy) return false;
+    renderPasskeyControls();
+    return true;
+  } finally {
+    busy = false;
+  }
+}
+
 byId('save').addEventListener('submit', async event => {
   event.preventDefault();
   if (locked()) return;
   const input = byId('save-passphrase');
   const passphrase = input.value;
   input.value = '';
-  const material = entropy;
   try {
-    const salt = randomBytes(16);
-    const iv = randomBytes(12);
-    const key = await wrappingKey(passphrase, salt, 'encrypt');
-    if (material !== entropy) return;
-    const bytes = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: wrapContext() }, key, material);
-    if (material !== entropy) return;
-    localStorage.setItem(storageKey, JSON.stringify({ salt: hex(salt), iv: hex(iv), wrapped: hex(new Uint8Array(bytes)) }));
-    keepOnDevice = true;
-    requestPersistentStorage();
-    saveTabSession(material, 'saved');
-    await Promise.all([...boardKeys].map(([epoch, key]) => cachedBoardKey(epoch, key)));
-    if (handleSalt) await cachedHandleSalt(handleSalt);
-    if (material !== entropy) return;
-    message('Encrypted membership saved on this device.');
+    if (await savePassphraseOnDevice(passphrase)) {
+      message('Encrypted membership saved on this device.');
+    }
   } catch (error) {
     message(error.message, true);
   }
 });
 byId('save-passkey')?.addEventListener('click', async () => {
   if (locked() || busy || !passkeyUnlockEnabled()) return;
-  busy = true;
   const btn = byId('save-passkey');
   btn.disabled = true;
-  const material = entropy;
   try {
-    const record = await createLocalPasskeyWrap({ config, entropy: material });
-    if (material !== entropy) return;
-    localStorage.setItem(passkeyStorageKey, JSON.stringify(record));
-    keepOnDevice = true;
-    requestPersistentStorage();
-    saveTabSession(material, 'saved');
-    await Promise.all([...boardKeys].map(([epoch, key]) => cachedBoardKey(epoch, key)));
-    if (handleSalt) await cachedHandleSalt(handleSalt);
-    if (material !== entropy) return;
-    renderPasskeyControls();
-    message('Passkey saved on this device. You can unlock with Face ID or Touch ID next time.');
+    if (await savePasskeyOnDevice()) {
+      message('Passkey saved on this device. You can unlock with Face ID or Touch ID next time.');
+    }
   } catch (error) {
     message(error.message || 'Could not save passkey on this device.', true);
   } finally {
-    busy = false;
     btn.disabled = false;
   }
 });
@@ -770,6 +1066,138 @@ byId('copy-admin-code')?.addEventListener('click', async () => {
   }
 });
 
+byId('onboarding-accept')?.addEventListener('click', enterBackupStep);
+byId('onboarding-signin-link')?.addEventListener('click', exitOnboardingWizardToSignIn);
+byId('onboarding-error-exit')?.addEventListener('click', () => {
+  if (!locked()) lock();
+  else exitOnboardingWizardToSignIn();
+});
+byId('onboarding-copy-link')?.addEventListener('click', async () => {
+  const code = wizardInviteLinkCode ?? pendingInvite;
+  if (!code) return;
+  const inviteUrl = window.location.origin + window.location.pathname + '#invite=' + code;
+  const btn = byId('onboarding-copy-link');
+  try {
+    await navigator.clipboard.writeText(inviteUrl);
+    btn.textContent = 'Copied ✓';
+  } catch {
+    showWizardError('Copy this invite link into Safari: ' + inviteUrl);
+  }
+});
+byId('onboarding-copy-code')?.addEventListener('click', async () => {
+  const code = wizardInviteLinkCode ?? pendingInvite;
+  if (!code) return;
+  const value = '#invite=' + code;
+  const btn = byId('onboarding-copy-code');
+  try {
+    await navigator.clipboard.writeText(value);
+    btn.textContent = 'Code copied ✓';
+  } catch {
+    showWizardError('Paste this invite code in your Home Screen app: ' + value);
+  }
+});
+byId('onboarding-copy-phrase')?.addEventListener('click', async () => {
+  if (!wizardPhrase) return;
+  const btn = byId('onboarding-copy-phrase');
+  try {
+    await navigator.clipboard.writeText(wizardPhrase);
+    btn.textContent = 'Copied ✓';
+  } catch {
+    showWizardError('Clipboard access was blocked. Copy or write down the 12 words in order.');
+  }
+});
+byId('onboarding-share-phrase')?.addEventListener('click', async () => {
+  if (!wizardPhrase || typeof navigator.share !== 'function') return;
+  try {
+    await navigator.share({
+      title: (config?.communityName || 'Community') + ' recovery key',
+      text: wizardPhrase,
+    });
+  } catch (error) {
+    if (error?.name !== 'AbortError') {
+      showWizardError('Could not open the system share sheet. Use Copy recovery key instead.');
+    }
+  }
+});
+byId('onboarding-saved-check')?.addEventListener('change', event => {
+  byId('onboarding-backup-continue').disabled = !event.currentTarget.checked;
+});
+byId('onboarding-backup-continue')?.addEventListener('click', () => {
+  if (!byId('onboarding-saved-check').checked) return;
+  startWizardActivation();
+});
+byId('onboarding-enable-passkey')?.addEventListener('click', async () => {
+  if (locked() || busy || !passkeyUnlockEnabled()) return;
+  const btn = byId('onboarding-enable-passkey');
+  const errBox = byId('onboarding-passkey-error');
+  btn.disabled = true;
+  errBox.hidden = true;
+  errBox.textContent = '';
+  try {
+    if (await savePasskeyOnDevice()) {
+      advanceAfterQuickUnlock();
+    }
+  } catch (error) {
+    errBox.textContent = error.message || 'Could not save passkey on this device.';
+    errBox.hidden = false;
+    if (!byId('onboarding-passphrase-details').hidden) {
+      byId('onboarding-passphrase-details').open = true;
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+byId('onboarding-passphrase-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (locked()) return;
+  const input = byId('onboarding-passphrase');
+  const passphrase = input.value;
+  input.value = '';
+  const errBox = byId('onboarding-passkey-error');
+  errBox.hidden = true;
+  errBox.textContent = '';
+  try {
+    if (await savePassphraseOnDevice(passphrase)) {
+      advanceAfterQuickUnlock();
+    }
+  } catch (error) {
+    errBox.textContent = error.message || 'Could not save device passphrase.';
+    errBox.hidden = false;
+  }
+});
+byId('onboarding-skip-unlock')?.addEventListener('click', advanceAfterQuickUnlock);
+byId('onboarding-reroll-handle')?.addEventListener('click', () => {
+  if (!wizardPersona) return;
+  let candidate = rollHandle(wizardPersona.persona_pk, ++wizardRerollAttempt);
+  while (wizardTakenHandles.has(candidate)) {
+    candidate = rollHandle(wizardPersona.persona_pk, ++wizardRerollAttempt);
+  }
+  byId('onboarding-handle-input').value = candidate;
+});
+byId('onboarding-handle-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (locked() || !wizardClient) return;
+  const btn = byId('onboarding-claim-handle');
+  const errBox = byId('onboarding-handle-error');
+  btn.disabled = true;
+  errBox.hidden = true;
+  errBox.textContent = '';
+  try {
+    await wizardClient.claimPersona({ handle: byId('onboarding-handle-input').value });
+    finishOnboardingWizard();
+  } catch (error) {
+    errBox.textContent = error.message || 'Could not claim that handle.';
+    errBox.hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+});
+byId('onboarding-skip-handle')?.addEventListener('click', () => {
+  if (currentPostingPolicy === PostingPolicy.AllowAnonymous) {
+    finishOnboardingWizard();
+  }
+});
+
 byId('redeem-invite-form')?.addEventListener('submit', event => {
   event.preventDefault();
   const input = byId('redeem-invite-input');
@@ -780,6 +1208,10 @@ byId('redeem-invite-form')?.addEventListener('submit', event => {
   }
   applyParsedCode(parsed);
   input.value = '';
+  if (parsed.kind === RedemptionCodeKind.Invite && locked()) {
+    startOnboardingWizard();
+    return;
+  }
   message(parsed.kind === RedemptionCodeKind.AdminGrant
     ? 'Admin code loaded. Unlock your membership to activate admin access.'
     : 'Invite code loaded. Create or restore your recovery phrase to join.');
@@ -804,6 +1236,10 @@ byId('redeem-code-form')?.addEventListener('submit', async event => {
 });
 window.addEventListener('hashchange', () => {
   captureInvitation();
+  if (pendingInvite && locked() && !wizardActive()) {
+    startOnboardingWizard();
+    return;
+  }
   if (community && !locked()) void refresh('manual');
 });
 document.addEventListener('visibilitychange', () => {
@@ -858,18 +1294,16 @@ async function initialize() {
   restoreButton.disabled = false;
   syncOnboardingControls();
   byId('save').hidden = !passwordUnlockEnabled();
+  const nonStandaloneIos = isIosNonStandalone(browserEnv());
   const iosHint = byId('ios-install-hint');
-  if (iosHint) {
-    iosHint.hidden = !isIosNonStandalone({
-      userAgent: navigator.userAgent,
-      maxTouchPoints: navigator.maxTouchPoints,
-      standalone: Boolean(navigator.standalone),
-      matchStandalone: Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches),
-    });
-  }
+  if (iosHint) iosHint.hidden = !nonStandaloneIos;
+  const iosHomescreenCard = byId('ios-homescreen-card');
+  if (iosHomescreenCard) iosHomescreenCard.hidden = !nonStandaloneIos;
   renderPasskeyControls();
   showUnlock();
-  if (!pendingInvite) {
+  if (pendingInvite) {
+    startOnboardingWizard();
+  } else {
     let rawSession = null;
     try { rawSession = sessionStorage.getItem(sessionKey); }
     catch { /* Ignore unavailable sessionStorage. */ }

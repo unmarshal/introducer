@@ -63,6 +63,134 @@
       <button type="button" id="copy-admin-code" class="secondary compact">Copy code for app</button>
     </div>
 
+    <!-- GUIDED INVITE ONBOARDING WIZARD (iOS-first QR card flow) -->
+    <section id="onboarding-wizard" class="onboarding-wizard" aria-label="Accept invitation" hidden>
+      <div id="onboarding-progress" class="onboarding-progress">
+        <div class="onboarding-meter" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <span id="onboarding-step-label" class="eyebrow">Step 1 of 4 · Invitation</span>
+      </div>
+
+      <div id="onboarding-webview-banner" class="notice onboarding-webview-banner" role="status" hidden>
+        <p id="onboarding-webview-text"></p>
+        <button type="button" id="onboarding-copy-link" class="secondary compact">Copy invite link</button>
+      </div>
+
+      <div id="onboarding-error" class="notice error onboarding-error" role="alert" hidden>
+        <p id="onboarding-error-text"></p>
+        <button type="button" id="onboarding-error-exit" class="secondary compact">Sign in instead</button>
+      </div>
+
+      <!-- Step 1: Welcome -->
+      <section id="onboarding-step-welcome" class="card onboarding-card">
+        <div class="panel-head"><h3>Private invitation</h3></div>
+        <div class="panel-body">
+          <div class="onboarding-intro">
+            <span class="eyebrow">Step 1 of 4 · Welcome</span>
+            <h2 id="onboarding-community-name">You're invited</h2>
+            <p id="onboarding-tagline" class="hint" hidden></p>
+          </div>
+          <ul class="onboarding-list">
+            <li>Your identity stays private — posts use a pseudonymous <code>@handle</code>.</li>
+            <li>Your recovery key stays on this device — no email or phone number needed.</li>
+            <li>Setup takes about 30 seconds.</li>
+          </ul>
+          <button type="button" id="onboarding-accept" class="onboarding-cta">Accept invitation</button>
+          <div class="onboarding-footer">
+            <button type="button" id="onboarding-signin-link" class="ghost compact">Already a member? Sign in</button>
+            <button type="button" id="onboarding-copy-code" class="ghost compact" hidden>Using the Home Screen app? Copy code</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 2: Save 12-word recovery key -->
+      <section id="onboarding-step-backup" class="card onboarding-card" hidden>
+        <div class="panel-head"><h3>Save your recovery key</h3></div>
+        <div class="panel-body">
+          <div class="onboarding-intro">
+            <span class="eyebrow">Step 2 of 4 · Recovery key</span>
+            <h2>Save these 12 words</h2>
+            <p class="hint">This is the only way to sign back in on a new phone or if browser storage is cleared. Save it in a locked Apple Note, password manager, or on paper.</p>
+          </div>
+          <ol id="onboarding-words" class="words onboarding-words"></ol>
+          <div class="stack">
+            <button type="button" id="onboarding-copy-phrase" class="secondary onboarding-cta">Copy recovery key</button>
+            <button type="button" id="onboarding-share-phrase" class="ghost onboarding-cta" hidden>Save to Notes / Files</button>
+          </div>
+          <label class="onboarding-check">
+            <input type="checkbox" id="onboarding-saved-check">
+            <span>I've saved my 12-word recovery key</span>
+          </label>
+          <button type="button" id="onboarding-backup-continue" class="onboarding-cta" disabled>Continue</button>
+        </div>
+      </section>
+
+      <!-- Step 3: Quick unlock (Face ID / Touch ID / passphrase fallback) -->
+      <section id="onboarding-step-unlock" class="card onboarding-card" hidden>
+        <div class="panel-head"><h3>Quick unlock</h3></div>
+        <div class="panel-body">
+          <div class="onboarding-intro">
+            <span class="eyebrow">Step 3 of 4 · Protect access</span>
+            <h2>Unlock faster next time</h2>
+            <p class="hint">Protect your saved key on this device with Face ID or Touch ID so you don't need to re-enter your 12 words.</p>
+          </div>
+          <button type="button" id="onboarding-enable-passkey" class="onboarding-cta">Enable Face ID / Touch ID</button>
+          <p id="onboarding-passkey-error" class="notice error" role="alert" hidden></p>
+          <details id="onboarding-passphrase-details" class="onboarding-details">
+            <summary>Use a device passphrase instead</summary>
+            <form id="onboarding-passphrase-form" class="stack details-body">
+              <label for="onboarding-passphrase">Device passphrase
+                <input type="password" id="onboarding-passphrase" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters">
+              </label>
+              <button type="submit" class="secondary onboarding-cta">Save passphrase &amp; continue</button>
+            </form>
+          </details>
+          <div class="onboarding-footer">
+            <button type="button" id="onboarding-skip-unlock" class="ghost compact">Skip for now</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 4a: Waiting for seal -->
+      <section id="onboarding-step-activating" class="card onboarding-card" hidden>
+        <div class="panel-head"><h3>Activating</h3></div>
+        <div class="panel-body">
+          <div class="onboarding-intro">
+            <span class="eyebrow">Step 4 of 4 · Finalizing</span>
+            <h2>Activating your private pass…</h2>
+          </div>
+          <div class="onboarding-pulse" aria-hidden="true"><span></span></div>
+          <p class="hint">Your invitation is accepted. Confirming your anonymous membership with the community directory — this usually takes a few seconds.</p>
+        </div>
+      </section>
+
+      <!-- Step 4b: Choose @handle -->
+      <section id="onboarding-step-handle" class="card onboarding-card" hidden>
+        <div class="panel-head"><h3>Choose your handle</h3></div>
+        <div class="panel-body">
+          <div class="onboarding-intro">
+            <span class="eyebrow">Step 4 of 4 · Your @handle</span>
+            <h2>Choose your @handle</h2>
+            <p class="hint">This is the pseudonym other members see on posts and messages. It is never linked to your invite card.</p>
+          </div>
+          <p id="onboarding-handle-error" class="notice error" role="alert" hidden></p>
+          <form id="onboarding-handle-form" class="stack">
+            <label for="onboarding-handle-input">Handle
+              <div class="input-action">
+                <input id="onboarding-handle-input" name="handle" minlength="3" maxlength="24" required autocomplete="off" autocapitalize="off" spellcheck="false">
+                <button type="button" id="onboarding-reroll-handle" class="secondary">Reroll</button>
+              </div>
+            </label>
+            <button type="submit" id="onboarding-claim-handle" class="onboarding-cta">Claim @handle &amp; enter</button>
+          </form>
+          <div class="onboarding-footer">
+            <button type="button" id="onboarding-skip-handle" class="ghost compact" hidden>Browse without a handle</button>
+          </div>
+        </div>
+      </section>
+    </section>
+
     <!-- DEDICATED LOGIN / UNLOCK SCREEN -->
     <section id="auth-screen" class="auth-screen" aria-label="Unlock membership">
       <div class="auth-intro">
@@ -328,6 +456,13 @@
               </form>
             </div>
           </section>
+
+          <section class="card" id="ios-homescreen-card" hidden>
+            <div class="panel-head"><h3>Add to Home Screen (optional)</h3></div>
+            <div class="panel-body">
+              <p class="hint">Tap the Safari Share button and choose <strong>Add to Home Screen</strong> for one-tap app access. Keep your 12-word recovery key handy first — Home Screen apps keep separate browser storage on iPhone.</p>
+            </div>
+          </section>
         </div>
 
         <section class="card">
@@ -404,6 +539,7 @@
             <div class="actions">
               <button id="admin-print" type="button">Print QR sheet</button>
               <button id="admin-download-invites" type="button" class="secondary">Download URLs (.txt)</button>
+              <button id="admin-download-csv" type="button" class="secondary">Download CSV (for card printing)</button>
               <button id="admin-clear-invites" type="button" class="secondary">Clear minted codes</button>
             </div>
             <div id="admin-qr-cards" class="qr-cards"></div>

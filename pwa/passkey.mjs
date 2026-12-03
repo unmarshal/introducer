@@ -169,7 +169,7 @@ export async function createLocalPasskeyWrap({ config, entropy, rpId = window.lo
     } else if (prf.state === PasskeyPrfState.EnabledNeedsAssertion) {
       prfOutput = await assertPasskeyPrf(rpId, credentialId, prfSalt);
     } else {
-      throw new Error('This browser or authenticator does not support passkey encryption (WebAuthn PRF). Use a device passphrase instead.');
+      throw new Error('This passkey provider did not return an encryption key (WebAuthn PRF). On iPhone, choose Apple Passwords or 1Password when prompted — or use a device passphrase instead.');
     }
     return await wrapEntropyWithPrf({
       entropy,

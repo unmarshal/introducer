@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { decodePhrase, generatePhrase } from '../sdk/crypto.mjs';
 
@@ -631,7 +631,15 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#admin-mint-invites button').click();
     await page.waitForFunction(() => document.querySelectorAll('#admin-qr-cards .qr-card').length === 6);
     assert.equal(await page.locator('#admin-download-invites').isVisible(), true);
+    assert.equal(await page.locator('#admin-download-csv').isVisible(), true);
     assert.equal(await page.locator('#admin-clear-invites').isVisible(), true);
+    const csvDownloadPromise = page.waitForEvent('download');
+    await page.locator('#admin-download-csv').click();
+    const csvDownload = await csvDownloadPromise;
+    const csvText = readFileSync(await csvDownload.path(), 'utf8');
+    const csvLines = csvText.trim().split('\n');
+    assert.equal(csvLines[0], 'card_number,code,url,batch_id,expires_at');
+    assert.equal(csvLines.length, 7);
     await page.locator('#admin-batches button', { hasText: 'Revoke unused' }).first().waitFor();
     const inviteUrl = await page.locator('#admin-qr-cards small').first().textContent();
     assert.equal(await page.locator('#admin-qr-cards svg').count(), 6);
@@ -661,6 +669,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const bobPage = await context.newPage();
     bobPage.on('pageerror', error => errors.push(error.message));
     await bobPage.goto(inviteUrl);
+    await bobPage.locator('#onboarding-wizard').waitFor({ state: 'visible' });
+    await bobPage.locator('#onboarding-signin-link').click();
     await bobPage.locator('#phrase').fill(bobPhrase);
     await bobPage.locator('#restore button[type=submit]').click();
     await bobPage.getByText('Awaiting seal · Epoch 2', { exact: true }).waitFor({ timeout: 60_000 });
@@ -803,6 +813,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await inviteOnlyPage.locator('#generate').isVisible(), false);
     await inviteOnlyPage.locator('#redeem-invite-input').fill('ab'.repeat(16));
     await inviteOnlyPage.locator('#redeem-invite-form button[type=submit]').click();
+    await inviteOnlyPage.locator('#onboarding-wizard').waitFor({ state: 'visible' });
+    await inviteOnlyPage.locator('#onboarding-signin-link').click();
     await inviteOnlyPage.locator('#invite-banner').waitFor({ state: 'visible' });
     assert.equal(await inviteOnlyPage.locator('#copy-invite-code').isVisible(), true);
     assert.equal(await inviteOnlyPage.locator('#invite-only-note').isVisible(), false);
@@ -857,6 +869,98 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await newcomer.locator('#chat-messages').getByText('Still rolling smoothly into Epoch 3!', { exact: true }).waitFor({ timeout: 60_000 });
     await newcomer.screenshot({ path: join(outputDir, 'epoch3-rollover-messages.png'), fullPage: true });
     console.log(engine + ': seamless Epoch 3 rollover (auto-handle activation, rolled-over Board/Polls/DMs, cross-epoch DM send) passed');
+
+    // iOS-first 4-step QR business-card onboarding wizard on 390x844 mobile viewport.
+    const qrBatch = await aliceAdmin.adminMintInvites({ count: 2, expires_in_hours: 24 });
+    const mobileContext = await browser.newContext({
+      serviceWorkers: 'block',
+      viewport: { width: 390, height: 844 },
+      permissions: engine === 'chromium' ? ['clipboard-read', 'clipboard-write'] : [],
+    });
+    const qrPage = await mobileContext.newPage();
+    qrPage.on('pageerror', error => errors.push(error.message));
+    const assertMobileNoOverflow = async () => {
+      const overflow = await qrPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+      assert.equal(overflow, false);
+    };
+    await qrPage.goto(qrBatch.invites[0].url);
+    await qrPage.locator('#onboarding-step-welcome').waitFor({ state: 'visible' });
+    assert.equal(await qrPage.locator('#auth-screen').isVisible(), false);
+    assert.equal(await qrPage.locator('#member-tabs').isVisible(), false);
+    assert.equal(await qrPage.evaluate(() => window.location.hash), '');
+    await assertMobileNoOverflow();
+    await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-step1-welcome.png'), fullPage: true });
+
+    await qrPage.locator('#onboarding-accept').click();
+    await qrPage.locator('#onboarding-step-backup').waitFor({ state: 'visible' });
+    assert.equal(await qrPage.locator('#onboarding-words li').count(), 12);
+    assert.equal(await qrPage.locator('#onboarding-backup-continue').isDisabled(), true);
+    if (engine === 'chromium') {
+      await qrPage.locator('#onboarding-copy-phrase').click();
+      await qrPage.locator('#onboarding-copy-phrase').getByText('Copied ✓', { exact: true }).waitFor();
+    }
+    await assertMobileNoOverflow();
+    await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-step2-backup.png'), fullPage: true });
+    await qrPage.locator('#onboarding-saved-check').check();
+    assert.equal(await qrPage.locator('#onboarding-backup-continue').isDisabled(), false);
+
+    await qrPage.locator('#onboarding-backup-continue').click();
+    await qrPage.locator('#onboarding-step-unlock').waitFor({ state: 'visible' });
+    await assertMobileNoOverflow();
+    await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-step3-unlock.png'), fullPage: true });
+    if (!(await qrPage.locator('#onboarding-passphrase-details').evaluate(el => el.open))) {
+      await qrPage.locator('#onboarding-passphrase-details summary').click();
+    }
+    await qrPage.locator('#onboarding-passphrase').fill('qr-mobile-passphrase-1');
+    await qrPage.locator('#onboarding-passphrase-form button[type=submit]').click();
+
+    await qrPage.locator('#onboarding-step-activating').waitFor({ state: 'visible' });
+    await assertMobileNoOverflow();
+    await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-step4a-activating.png'), fullPage: true });
+
+    // Wait briefly for the background claim + blind enrollment before admin seals Epoch 3.
+    await qrPage.waitForFunction(() => document.querySelector('#badge')?.textContent?.includes('Awaiting seal'), { timeout: 30_000 });
+    await aliceAdmin.adminSeal(3);
+    await qrPage.locator('#onboarding-step-handle').waitFor({ state: 'visible', timeout: 30_000 });
+    const suggestedHandle = await qrPage.locator('#onboarding-handle-input').inputValue();
+    assert.match(suggestedHandle, /^[a-z]+-[a-z]+$/u);
+    await qrPage.locator('#onboarding-reroll-handle').click();
+    assert.notEqual(await qrPage.locator('#onboarding-handle-input').inputValue(), suggestedHandle);
+    await qrPage.locator('#onboarding-handle-input').fill('civic-harbor');
+    await assertMobileNoOverflow();
+    await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-step4b-handle.png'), fullPage: true });
+
+    await qrPage.locator('#onboarding-claim-handle').click();
+    await qrPage.locator('#onboarding-wizard').waitFor({ state: 'hidden', timeout: 30_000 });
+    await qrPage.locator('#board-panel').waitFor({ state: 'visible', timeout: 30_000 });
+    await qrPage.locator('#telemetry-handle').getByText('HANDLE @civic-harbor', { exact: true }).waitFor();
+    await assertMobileNoOverflow();
+    await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-landed-board.png'), fullPage: true });
+
+    // Reload after lock confirms quick device-passphrase unlock drops directly back onto 1 Boards.
+    await qrPage.locator('#lock:enabled').waitFor();
+    await qrPage.locator('#lock').click();
+    await qrPage.locator('#auth-screen').waitFor({ state: 'visible' });
+    await qrPage.reload();
+    await qrPage.locator('#unlock-passphrase').fill('qr-mobile-passphrase-1');
+    await qrPage.locator('#unlock button[type=submit]').click();
+    await qrPage.locator('#board-panel').waitFor({ state: 'visible', timeout: 30_000 });
+    await qrPage.locator('#telemetry-handle').getByText('HANDLE @civic-harbor', { exact: true }).waitFor();
+    await qrPage.close();
+
+    // Terminal bad invite code displays an error inside the wizard instead of hanging.
+    const badInvitePage = await mobileContext.newPage();
+    badInvitePage.on('pageerror', error => errors.push(error.message));
+    await badInvitePage.goto(pwaUrl + '#invite=' + '00'.repeat(16));
+    await badInvitePage.locator('#onboarding-accept').click();
+    await badInvitePage.locator('#onboarding-saved-check').check();
+    await badInvitePage.locator('#onboarding-backup-continue').click();
+    await badInvitePage.locator('#onboarding-error').waitFor({ state: 'visible', timeout: 30_000 });
+    await badInvitePage.locator('#onboarding-error-exit').click();
+    await badInvitePage.locator('#auth-screen').waitFor({ state: 'visible' });
+    await badInvitePage.close();
+    await mobileContext.close();
+    console.log(engine + ': mobile 390x844 QR business-card 4-step onboarding wizard, CSV card export, and invalid-invite guard passed');
 
     assert.deepEqual(errors, []);
     console.log(engine + ': local moderation decryption, Hide and Hide by ID, clean three-column QR print layout passed');

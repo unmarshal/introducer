@@ -3,6 +3,7 @@ import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRe
 import { ApiError } from '../sdk/member.mjs';
 import { renderQrSvg } from '../sdk/qr.mjs';
 import { byId, node } from '../sdk/ui.mjs';
+import { formatInviteCsv } from './onboarding.mjs';
 
 function button(text, action, className = 'secondary compact') {
   const result = node('button', text, className);
@@ -374,6 +375,16 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     const link = node('a');
     link.href = url;
     link.download = 'invites-' + mintedBatch.batch_id.slice(0, 12) + '.txt';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  byId('admin-download-csv')?.addEventListener('click', () => {
+    if (!mintedBatch) return;
+    const blob = new Blob([formatInviteCsv(mintedBatch)], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = node('a');
+    link.href = url;
+    link.download = 'invites-' + mintedBatch.batch_id.slice(0, 12) + '.csv';
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });

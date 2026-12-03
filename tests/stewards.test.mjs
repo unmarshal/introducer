@@ -1761,4 +1761,52 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     rmSync(dataDir, { recursive: true, force: true });
   }
 }
+// Pure QR business-card onboarding & CSV print export helpers.
+{
+  const {
+    detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel,
+    nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep, formatInviteCsv,
+  } = await import('../pwa/onboarding.mjs');
+  const safariIos = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1';
+  const chromeIos = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1';
+  const webviewIos = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148';
+  assert.equal(detectInAppBrowser({ userAgent: safariIos }), InAppBrowserKind.None);
+  assert.equal(detectInAppBrowser({ userAgent: chromeIos }), InAppBrowserKind.None);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos, standalone: true }), InAppBrowserKind.None);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos, matchStandalone: true }), InAppBrowserKind.None);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos }), InAppBrowserKind.IosWebView);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos + ' Instagram 350.0' }), InAppBrowserKind.Instagram);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos + ' FBAN/FBIOS' }), InAppBrowserKind.Facebook);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos + ' Signal/7.0' }), InAppBrowserKind.Signal);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos + ' WhatsApp/2.24' }), InAppBrowserKind.WhatsApp);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos + ' Twitter for iPhone' }), InAppBrowserKind.X);
+  assert.equal(detectInAppBrowser({ userAgent: webviewIos + ' LinkedInApp' }), InAppBrowserKind.LinkedIn);
+  assert.equal(inAppBrowserLabel(InAppBrowserKind.Signal), 'Signal');
+  assert.equal(inAppBrowserLabel(InAppBrowserKind.IosWebView), 'an in-app browser');
+  assert.equal(inAppBrowserLabel(InAppBrowserKind.None), '');
+
+  assert.equal(onboardingProgress(OnboardingStep.Inactive).index, 0);
+  assert.equal(onboardingProgress(OnboardingStep.Welcome).index, 1);
+  assert.equal(onboardingProgress(OnboardingStep.Backup).index, 2);
+  assert.equal(onboardingProgress(OnboardingStep.QuickUnlock).index, 3);
+  assert.equal(onboardingProgress(OnboardingStep.Activating).index, 4);
+  assert.equal(onboardingProgress(OnboardingStep.Handle).index, 4);
+
+  assert.equal(nextStepAfterQuickUnlock({ sealed: false, hasActiveHandle: false }), OnboardingStep.Activating);
+  assert.equal(nextStepAfterQuickUnlock({ sealed: true, hasActiveHandle: true }), OnboardingStep.Inactive);
+  assert.equal(nextStepAfterQuickUnlock({ sealed: true, hasActiveHandle: false }), OnboardingStep.Handle);
+
+  const csv = formatInviteCsv({
+    batch_id: 'batch,"quoted"',
+    expires_at: 1700000000,
+    invites: [
+      { url: 'https://example.org/#invite=' + 'ab'.repeat(16) },
+      { code: 'cd'.repeat(16), url: 'https://example.org/?note=a,b#invite=' + 'cd'.repeat(16) },
+    ],
+  });
+  const rows = csv.trim().split('\n');
+  assert.equal(rows[0], 'card_number,code,url,batch_id,expires_at');
+  assert.equal(rows[1], '1,' + 'ab'.repeat(16) + ',https://example.org/#invite=' + 'ab'.repeat(16) + ',"batch,""quoted""",2023-11-14T22:13:20.000Z');
+  assert.equal(rows[2], '2,' + 'cd'.repeat(16) + ',"https://example.org/?note=a,b#invite=' + 'cd'.repeat(16) + '","batch,""quoted""",2023-11-14T22:13:20.000Z');
+}
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');
