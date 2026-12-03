@@ -28,9 +28,18 @@ let
           || lib.hasPrefix "crates/proxeny-coordinator/tests/fixtures/" relative;
         schema = lib.hasPrefix "crates/proxeny-coordinator/src/storage/" relative;
         spec = builtins.elem relative [
+          "specs/BoardComments.tla"
+          "specs/BoardEdits.tla"
+          "specs/Enrollment.tla"
           "specs/Personas.tla"
-          "specs/TracePersonas.tla"
+          "specs/TraceBoardComments.cfg"
+          "specs/TraceBoardComments.tla"
+          "specs/TraceBoardEdits.cfg"
+          "specs/TraceBoardEdits.tla"
+          "specs/TraceEnrollment.cfg"
+          "specs/TraceEnrollment.tla"
           "specs/TracePersonas.cfg"
+          "specs/TracePersonas.tla"
         ];
       in
       (craneLib.filterCargoSources path type)

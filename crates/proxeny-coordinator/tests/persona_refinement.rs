@@ -1,13 +1,13 @@
+mod common;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     fmt::Write as _,
-    fs,
-    path::{Path, PathBuf},
     process::Command,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use common::{TempDir, TlcTraceJob, assert_tlc_accepts, assert_tlc_rejects};
 use proxeny_coordinator::storage::{self, Community, Identity};
 use proxeny_core::{crypto::digest, protocol::WriteAccess};
 use rusqlite::Connection;
@@ -16,25 +16,6 @@ use serde_json::{Value, json};
 const NOW: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z
 const MEMBERS: [&str; 2] = ["Alice", "Bob"];
 const HANDLES: [&str; 3] = ["H1", "H2", "H3"];
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str) -> Result<Self> {
-        let mut bytes = [0_u8; 8];
-        let seed = storage::random_seed()?;
-        bytes.copy_from_slice(&seed[..8]);
-        let path = env::temp_dir().join(format!("{prefix}-{}", hex::encode(bytes)));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelState {
@@ -572,7 +553,7 @@ fn format_tla_state(state: &ModelState) -> String {
     out
 }
 
-fn write_trace_module(path: &Path, states: &[ModelState]) -> Result<()> {
+fn format_trace_module(states: &[ModelState]) -> String {
     let mut content = String::from(
         "---------------------- MODULE PersonaTraceData ----------------------\n\
          EXTENDS TLC, Naturals, FiniteSets, Personas\n\
@@ -588,32 +569,17 @@ fn write_trace_module(path: &Path, states: &[ModelState]) -> Result<()> {
         }
     }
     content.push_str(">>\n=====================================================================\n");
-    fs::write(path, content)?;
-    Ok(())
+    content
 }
 
-fn run_tlc_on_trace(states: &[ModelState]) -> Result<std::process::Output> {
-    let dir = TempDir::new("proxeny-tlc-trace")?;
-    let specs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs");
-    fs::copy(specs_dir.join("Personas.tla"), dir.0.join("Personas.tla"))?;
-    fs::copy(
-        specs_dir.join("TracePersonas.tla"),
-        dir.0.join("TracePersonas.tla"),
-    )?;
-    fs::copy(
-        specs_dir.join("TracePersonas.cfg"),
-        dir.0.join("TracePersonas.cfg"),
-    )?;
-    write_trace_module(&dir.0.join("PersonaTraceData.tla"), states)?;
-    let meta = dir.0.join("meta");
-    fs::create_dir_all(&meta)?;
-    Command::new("tlc")
-        .args(["-workers", "1", "-metadir"])
-        .arg(&meta)
-        .arg("TracePersonas.tla")
-        .current_dir(&dir.0)
-        .output()
-        .context("running tlc on real SQLite persona trace")
+fn persona_trace_job(states: &[ModelState]) -> TlcTraceJob<'static> {
+    TlcTraceJob {
+        base_spec: "Personas.tla",
+        trace_spec: "TracePersonas.tla",
+        trace_cfg: "TracePersonas.cfg",
+        data_module_file: "PersonaTraceData.tla",
+        data_module_content: format_trace_module(states),
+    }
 }
 
 #[test]
@@ -824,14 +790,7 @@ fn real_sqlite_trace_passes_tlc_trace_validation() -> Result<()> {
         return Ok(());
     }
 
-    let output = run_tlc_on_trace(&trace)?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success()
-            && stdout.contains("Model checking completed. No error has been found."),
-        "TLC trace validation failed:\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
-    );
+    assert_tlc_accepts(&persona_trace_job(&trace), "Personas real SQLite trace")?;
 
     // Negative meta-test: corrupting a real step (un-burning Alice's burned persona)
     // must be rejected by TLC, proving TracePersonas.tla does not pass vacuously.
@@ -839,11 +798,10 @@ fn real_sqlite_trace_passes_tlc_trace_validation() -> Result<()> {
     let mut bad_state = corrupted.last().expect("last state").clone();
     bad_state.persona_status.insert(("Alice", 1), "active");
     corrupted.push(bad_state);
-    let bad_output = run_tlc_on_trace(&corrupted)?;
-    assert!(
-        !bad_output.status.success(),
-        "TLC must reject a corrupted trace that un-burns a persona"
-    );
+    assert_tlc_rejects(
+        &persona_trace_job(&corrupted),
+        "Personas corrupted un-burn trace",
+    )?;
 
     Ok(())
 }

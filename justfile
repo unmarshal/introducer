@@ -28,7 +28,9 @@ e2e:
 
 models:
     bash specs/check.sh
-    tlc -workers 1 -metadir "$(mktemp -d)" specs/ThreeService.tla
+    for spec in ThreeService Personas BoardEdits BoardComments AdminRoles ModerationRoles; do \
+      tlc -workers 1 -metadir "$(mktemp -d)" "specs/$spec.tla"; \
+    done
 
 interop:
     bash interop/check.sh
