@@ -470,6 +470,29 @@ import { startStewards } from '../stewards/server.mjs';
     assert.throws(() => parseCommunityConfig(patch));
   }
   assert.doesNotThrow(() => parseCommunityConfig(JSON.parse(readFileSync(new URL('../pwa/community.json', import.meta.url)))));
+
+  const { OnboardingMode, canGenerateNewPhrase, RedemptionCodeKind, parseRedemptionCode } = sdk;
+  assert.equal(parsed.onboardingMode, OnboardingMode.Manual);
+  for (const mode of Object.values(OnboardingMode)) {
+    assert.equal(parseCommunityConfig({ ...minimal, onboardingMode: mode }).onboardingMode, mode);
+  }
+  assert.throws(() => parseCommunityConfig({ ...minimal, onboardingMode: 'secret' }));
+  assert.equal(canGenerateNewPhrase({ onboardingMode: OnboardingMode.InviteOnly, hasPendingInvite: false }), false);
+  assert.equal(canGenerateNewPhrase({ onboardingMode: OnboardingMode.InviteOnly, hasPendingInvite: true }), true);
+  assert.equal(canGenerateNewPhrase({ onboardingMode: OnboardingMode.Manual, hasPendingInvite: false }), true);
+  assert.equal(canGenerateNewPhrase({ onboardingMode: OnboardingMode.Open, hasPendingInvite: false }), true);
+  const sampleCode = 'ab'.repeat(16);
+  const upperCode = sampleCode.toUpperCase();
+  assert.deepEqual(parseRedemptionCode('https://community.example/#invite=' + upperCode), { kind: RedemptionCodeKind.Invite, code: sampleCode });
+  assert.deepEqual(parseRedemptionCode('#invite=' + sampleCode), { kind: RedemptionCodeKind.Invite, code: sampleCode });
+  assert.deepEqual(parseRedemptionCode('invite=' + sampleCode), { kind: RedemptionCodeKind.Invite, code: sampleCode });
+  assert.deepEqual(parseRedemptionCode('https://community.example/#admin=' + upperCode), { kind: RedemptionCodeKind.AdminGrant, code: sampleCode });
+  assert.deepEqual(parseRedemptionCode('#admin=' + sampleCode), { kind: RedemptionCodeKind.AdminGrant, code: sampleCode });
+  assert.deepEqual(parseRedemptionCode(upperCode, { defaultKind: RedemptionCodeKind.Invite }), { kind: RedemptionCodeKind.Invite, code: sampleCode });
+  assert.deepEqual(parseRedemptionCode(sampleCode, { defaultKind: RedemptionCodeKind.AdminGrant }), { kind: RedemptionCodeKind.AdminGrant, code: sampleCode });
+  for (const bad of ['', '   ', sampleCode, '#invite=short', '#admin=zzzz', 'https://community.example/#other=' + sampleCode]) {
+    assert.equal(parseRedemptionCode(bad), null);
+  }
 }
 {
   const {

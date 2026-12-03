@@ -131,10 +131,48 @@ export async function checkMembership(config, manifest, entropy, epoch, pin, fet
     members: snapshot.members };
 }
 
+export const RedemptionCodeKind = Object.freeze({
+  Invite: 'invite',
+  AdminGrant: 'admin_grant',
+});
+
 export function extractInviteCode(hash) {
   if (typeof hash !== 'string') return null;
   const code = hash.startsWith('#invite=') ? hash.slice(8) : null;
   return isHex(code, 16) ? code : null;
+}
+
+export function extractAdminGrantCode(hash) {
+  if (typeof hash !== 'string') return null;
+  const code = hash.startsWith('#admin=') ? hash.slice(7) : null;
+  return isHex(code, 16) ? code : null;
+}
+
+export function parseRedemptionCode(raw, { defaultKind } = {}) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let fragment = trimmed;
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      fragment = new URL(trimmed).hash;
+    } catch {
+      return null;
+    }
+  }
+  const normalized = fragment.toLowerCase();
+  if (normalized.startsWith('#invite=') || normalized.startsWith('invite=')) {
+    const code = normalized.slice(normalized.indexOf('=') + 1);
+    return isHex(code, 16) ? { kind: RedemptionCodeKind.Invite, code } : null;
+  }
+  if (normalized.startsWith('#admin=') || normalized.startsWith('admin=')) {
+    const code = normalized.slice(normalized.indexOf('=') + 1);
+    return isHex(code, 16) ? { kind: RedemptionCodeKind.AdminGrant, code } : null;
+  }
+  if (isHex(normalized, 16) && Object.values(RedemptionCodeKind).includes(defaultKind)) {
+    return { kind: defaultKind, code: normalized };
+  }
+  return null;
 }
 
 export async function claimInvite(config, entropy, inviteCode, fetcher) {
@@ -146,12 +184,6 @@ export async function claimInvite(config, entropy, inviteCode, fetcher) {
   } finally {
     seed.fill(0);
   }
-}
-
-export function extractAdminGrantCode(hash) {
-  if (typeof hash !== 'string') return null;
-  const code = hash.startsWith('#admin=') ? hash.slice(7) : null;
-  return isHex(code, 16) ? code : null;
 }
 
 export async function claimAdminGrant(config, entropy, code, fetcher) {

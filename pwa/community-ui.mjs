@@ -777,8 +777,64 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }).filter(Boolean);
     byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
   }
+  function renderHandleOnboarding() {
+    const banner = byId('handle-onboarding-banner');
+    if (!banner) return;
+    const needsHandle = Boolean(
+      unlocked
+      && client
+      && persona
+      && !allowsAnonymousPosts()
+      && (persona.status === 'unclaimed' || (persona.status === 'active' && !persona.active_in_epoch)),
+    );
+    banner.hidden = !needsHandle;
+    if (!needsHandle) {
+      banner.replaceChildren();
+      return;
+    }
+    const active = client;
+    const current = persona;
+    const head = node('div', undefined, 'panel-head');
+    head.append(node('h3', current.status === 'unclaimed'
+      ? 'Choose your @handle to participate'
+      : 'Activate @' + current.handle + ' for Epoch ' + visibleEpoch));
+    const body = node('div', undefined, 'panel-body');
+    if (current.status === 'unclaimed') {
+      body.append(node('p',
+        'This community requires a pseudonymous handle for posts and replies. Your handle stays separate from your directory identity.',
+        'hint'));
+      const label = node('label', 'Handle');
+      const input = node('input');
+      Object.assign(input, { value: current.handle, maxLength: 24, minLength: 3, autocomplete: 'off' });
+      label.append(input);
+      const actions = node('div', undefined, 'actions');
+      actions.append(
+        button('Reroll', () => {
+          let candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+          while (takenHandles.has(candidate)) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+          input.value = candidate;
+        }, 'secondary'),
+        button('Claim handle', () => void run(async () => {
+          await active.claimPersona({ handle: input.value });
+          await loadBoard();
+        }, 'Claiming handle…', 'Handle claimed.')),
+      );
+      body.append(label, actions);
+    } else {
+      body.append(
+        node('p', 'Activate your handle in the current epoch to post, reply, and send direct messages.', 'hint'),
+        button('Activate @' + current.handle + ' for Epoch ' + visibleEpoch, () => void run(async () => {
+          await active.activatePersona(current);
+          await loadBoard();
+        }, 'Activating handle…', 'Handle activated.')),
+      );
+    }
+    banner.replaceChildren(head, body);
+  }
+
   function renderPersona() {
     byId('persona-card').hidden = !unlocked || !client;
+    renderHandleOnboarding();
     const telemetryHandle = byId('telemetry-handle');
     const bar = byId('persona-bar');
     const attribution = byId('post-attribution');

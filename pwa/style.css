@@ -587,6 +587,23 @@ code, .mono {
   color: var(--danger);
 }
 
+.handoff-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.handoff-banner button {
+  flex-shrink: 0;
+}
+
+.handle-onboarding .panel-body {
+  display: grid;
+  gap: 12px;
+}
+
 .view-head {
   display: flex;
   flex-wrap: wrap;

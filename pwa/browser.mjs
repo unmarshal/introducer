@@ -1,12 +1,15 @@
 import {
   canonical, decodePhrase, derive, directoryIdentity, generatePhrase, hex, isHex, randomBytes, unhex, utf8ToBytes,
 } from '../sdk/crypto.mjs';
-import { api, ApiError, adminClient, claimAdminGrant, extractAdminGrantCode, claimInvite, extractInviteCode, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
+import {
+  api, ApiError, adminClient, claimAdminGrant, extractAdminGrantCode, claimInvite, extractInviteCode,
+  parseRedemptionCode, RedemptionCodeKind, checkMembership, enrollMember, getManifest, issueMember, lookupMember,
+} from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
 import { trustManifest } from '../sdk/history.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
-import { parseCommunityConfig } from '../sdk/config.mjs';
+import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../sdk/config.mjs';
 import { communityUi } from './community-ui.mjs';
 import {
   createLocalPasskeyWrap, isIosNonStandalone, parsePasskeyWrap, passkeyApiAvailable, unlockLocalPasskeyWrap,
@@ -203,7 +206,9 @@ function lock() {
   byId('pin-note').hidden = true;
   byId('renew').disabled = true;
   byId('save').reset();
+  byId('redeem-code-form')?.reset();
   showUnlock();
+  syncOnboardingControls();
   badge('Locked');
   message('');
 }
@@ -350,6 +355,7 @@ async function refresh(refreshMode) {
         member = await awaitCurrent(claimInvite(config, material, pendingInvite));
         pendingInvite = undefined;
         byId('invite-banner').hidden = true;
+        syncOnboardingControls();
       } catch (error) {
         const terminal = error instanceof ApiError && (error.status === 403 ||
           (error.status === 409 && ['Directory public key already registered', 'Invite already used'].includes(error.message)));
@@ -361,17 +367,20 @@ async function refresh(refreshMode) {
           inviteNotice = error.message + '. ' + (member.standing === 'unregistered'
             ? 'Ask a steward for a new invitation.' : 'Continuing with your existing membership.');
           byId('invite-banner').hidden = true;
+          syncOnboardingControls();
         } else {
           throw error;
         }
       }
     }
+    let claimedAdmin = false;
     if (pendingAdminGrant && member.standing === 'active') {
       try {
         const grant = await awaitCurrent(claimAdminGrant(config, material, pendingAdminGrant));
         member = { ...member, role: grant.role };
         pendingAdminGrant = undefined;
         byId('admin-invite-banner').hidden = true;
+        claimedAdmin = true;
       } catch (error) {
         if (!(error instanceof ApiError) || ![403, 409].includes(error.status)) throw error;
         pendingAdminGrant = undefined;
@@ -382,7 +391,8 @@ async function refresh(refreshMode) {
     memberRole = member.standing === 'active' && member.role === 'admin' ? 'admin' : 'member';
     community.setMemberRole(memberRole, memberRole === 'admin' ? adminClient(config, entropy) : undefined);
     byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
-    byId('manual-onboarding').hidden = member.standing !== 'unregistered';
+    byId('manual-onboarding').hidden = member.standing !== 'unregistered'
+      || config.onboardingMode === OnboardingMode.InviteOnly;
     if (!active) {
       badge('Waiting for an epoch');
       membershipMessage('Registration checked. Waiting for a steward to open an epoch.');
@@ -402,7 +412,9 @@ async function refresh(refreshMode) {
       landingState = LandingState.Settled;
       if (persisted) refreshDelay = 60_000;
       badge(status);
-      membershipMessage(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
+      membershipMessage(member.standing === 'revoked'
+        ? 'Standing is revoked. This epoch’s signed inclusion remains valid.'
+        : claimedAdmin ? 'Admin access activated.' : '');
       for (let e = 1; e <= active; e++) {
         if (!boardKeys.has(e)) {
           const cached = await awaitCurrent(cachedBoardKey(e, undefined, material));
@@ -429,7 +441,9 @@ async function refresh(refreshMode) {
       }
     } else if (member.standing === 'unregistered') {
       badge('Awaiting onboarding');
-      membershipMessage(inviteNotice ? '' : 'Share your public key with the registrar to activate enrollment.');
+      membershipMessage(inviteNotice ? '' : config.onboardingMode === OnboardingMode.InviteOnly
+        ? 'Redeem an invite code below to activate enrollment.'
+        : 'Share your public key with the registrar to activate enrollment.');
       if (landingState === LandingState.Pending) {
         landingState = LandingState.Settled;
         community.selectIfIdle('membership');
@@ -655,20 +669,99 @@ byId('copy').addEventListener('click', async () => {
     message('Public key selected. Copy it to share with the registrar.');
   }
 });
+function syncOnboardingControls() {
+  if (!config) return;
+  const allowGenerate = canGenerateNewPhrase({
+    onboardingMode: config.onboardingMode,
+    hasPendingInvite: Boolean(pendingInvite),
+  });
+  const generateBtn = byId('generate');
+  if (generateBtn) generateBtn.hidden = !allowGenerate;
+  const inviteOnlyNote = byId('invite-only-note');
+  if (inviteOnlyNote) {
+    inviteOnlyNote.hidden = config.onboardingMode !== OnboardingMode.InviteOnly || Boolean(pendingInvite);
+  }
+}
+
+function applyParsedCode(parsed) {
+  switch (parsed.kind) {
+    case RedemptionCodeKind.Invite:
+      pendingInvite = parsed.code;
+      byId('invite-banner').hidden = false;
+      syncOnboardingControls();
+      return;
+    case RedemptionCodeKind.AdminGrant:
+      pendingAdminGrant = parsed.code;
+      byId('admin-invite-banner').hidden = false;
+      return;
+    default:
+      throw new Error('Unknown redemption code kind');
+  }
+}
+
 function captureInvitation() {
   const adminCode = extractAdminGrantCode(window.location.hash);
   const inviteCode = extractInviteCode(window.location.hash);
   if (!adminCode && !inviteCode) return;
   history.replaceState(null, '', window.location.pathname + window.location.search);
-  if (adminCode) {
-    pendingAdminGrant = adminCode;
-    byId('admin-invite-banner').hidden = false;
-  }
-  if (inviteCode) {
-    pendingInvite = inviteCode;
-    byId('invite-banner').hidden = false;
-  }
+  if (adminCode) applyParsedCode({ kind: RedemptionCodeKind.AdminGrant, code: adminCode });
+  if (inviteCode) applyParsedCode({ kind: RedemptionCodeKind.Invite, code: inviteCode });
 }
+
+byId('copy-invite-code')?.addEventListener('click', async () => {
+  if (!pendingInvite) return;
+  const value = '#invite=' + pendingInvite;
+  try {
+    await navigator.clipboard.writeText(value);
+    message('Invite code copied. Open your Home Screen app and paste it into Apply code.');
+  } catch {
+    message('Copy this invite code into your Home Screen app: ' + value);
+  }
+});
+
+byId('copy-admin-code')?.addEventListener('click', async () => {
+  if (!pendingAdminGrant) return;
+  const value = '#admin=' + pendingAdminGrant;
+  try {
+    await navigator.clipboard.writeText(value);
+    message('Admin code copied. Open your Home Screen app, go to Membership, and paste it into Redeem.');
+  } catch {
+    message('Copy this admin code into your Home Screen app: ' + value);
+  }
+});
+
+byId('redeem-invite-form')?.addEventListener('submit', event => {
+  event.preventDefault();
+  const input = byId('redeem-invite-input');
+  const parsed = parseRedemptionCode(input.value, { defaultKind: RedemptionCodeKind.Invite });
+  if (!parsed) {
+    message('Paste a valid invite link, #admin= link, or 32-character code.', true);
+    return;
+  }
+  applyParsedCode(parsed);
+  input.value = '';
+  message(parsed.kind === RedemptionCodeKind.AdminGrant
+    ? 'Admin code loaded. Unlock your membership to activate admin access.'
+    : 'Invite code loaded. Create or restore your recovery phrase to join.');
+});
+
+byId('redeem-code-form')?.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (locked()) return;
+  const input = byId('redeem-code-input');
+  const defaultKind = byId('pseudonym').textContent === 'Awaiting registration'
+    ? RedemptionCodeKind.Invite
+    : RedemptionCodeKind.AdminGrant;
+  const parsed = parseRedemptionCode(input.value, { defaultKind });
+  if (!parsed) {
+    message('Paste a valid #admin= link, #invite= link, or 32-character code.', true);
+    return;
+  }
+  applyParsedCode(parsed);
+  input.value = '';
+  message(parsed.kind === RedemptionCodeKind.AdminGrant ? 'Redeeming admin promotion…' : 'Redeeming invitation…');
+  await refresh('manual');
+});
 window.addEventListener('hashchange', () => {
   captureInvitation();
   if (community && !locked()) void refresh('manual');
@@ -723,6 +816,7 @@ async function initialize() {
   }, () => void refresh('manual'));
   byId('generate').disabled = false;
   restoreButton.disabled = false;
+  syncOnboardingControls();
   byId('save').hidden = !passwordUnlockEnabled();
   const iosHint = byId('ios-install-hint');
   if (iosHint) {

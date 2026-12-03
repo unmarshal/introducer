@@ -1,6 +1,24 @@
 import { isHex, requireValue, validDeployment } from './crypto.mjs';
 import { coordinatorEndpoint } from './member.mjs';
 
+export const OnboardingMode = Object.freeze({
+  InviteOnly: 'invite-only',
+  Manual: 'manual',
+  Open: 'open',
+});
+
+export function canGenerateNewPhrase({ onboardingMode, hasPendingInvite }) {
+  switch (onboardingMode) {
+    case OnboardingMode.InviteOnly:
+      return Boolean(hasPendingInvite);
+    case OnboardingMode.Manual:
+    case OnboardingMode.Open:
+      return true;
+    default:
+      throw new Error('Invalid onboardingMode');
+  }
+}
+
 function object(raw, keys, label) {
   requireValue(raw !== null && typeof raw === 'object' && !Array.isArray(raw), 'Invalid ' + label);
   for (const key of Object.keys(raw)) requireValue(keys.includes(key), 'Unknown ' + label + ' key: ' + key);
@@ -31,7 +49,7 @@ function imagePath(raw, extensions, label) {
 
 export function parseCommunityConfig(raw) {
   object(raw, ['deploymentId', 'communityName', 'coordinatorUrl', 'directoryUrl', 'manifestFingerprint',
-    'categories', 'unlockMethods', 'tagline', 'theme', 'branding'], 'community config');
+    'categories', 'unlockMethods', 'onboardingMode', 'tagline', 'theme', 'branding'], 'community config');
   requireValue(validDeployment(raw.deploymentId), 'Invalid deploymentId');
   const communityName = text(raw.communityName, 'communityName', 1, 160);
   coordinatorEndpoint(raw.coordinatorUrl, '/manifest');
@@ -45,6 +63,8 @@ export function parseCommunityConfig(raw) {
   requireValue(Array.isArray(unlockMethods), 'Invalid unlockMethods');
   requireValue(unlockMethods.every(value => ['passkey', 'password'].includes(value)), 'Invalid unlockMethods');
   requireValue(new Set(unlockMethods).size === unlockMethods.length, 'Duplicate unlockMethods');
+  const onboardingMode = raw.onboardingMode === undefined ? OnboardingMode.Manual : raw.onboardingMode;
+  requireValue(Object.values(OnboardingMode).includes(onboardingMode), 'Invalid onboardingMode');
 
   const theme = raw.theme === undefined ? {} : object(raw.theme, ['mode', 'accent', 'accentDark'], 'theme');
   const mode = theme.mode === undefined ? 'auto' : theme.mode;
@@ -53,7 +73,7 @@ export function parseCommunityConfig(raw) {
   return {
     deploymentId: raw.deploymentId, communityName,
     coordinatorUrl: raw.coordinatorUrl, directoryUrl,
-    manifestFingerprint: raw.manifestFingerprint, categories, unlockMethods: [...unlockMethods],
+    manifestFingerprint: raw.manifestFingerprint, categories, unlockMethods: [...unlockMethods], onboardingMode,
     ...(raw.tagline === undefined ? {} : { tagline: text(raw.tagline, 'tagline', 1, 160) }),
     theme: {
       mode,

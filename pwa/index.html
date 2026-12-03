@@ -58,7 +58,10 @@
   <main class="shell">
     <p id="message" class="notice" role="status" hidden></p>
     <p id="community-status" class="notice" role="status" hidden></p>
-    <p id="admin-invite-banner" class="notice" role="status" hidden>Admin invitation detected — unlock your membership to activate admin access.</p>
+    <div id="admin-invite-banner" class="notice handoff-banner" role="status" hidden>
+      <span id="admin-invite-banner-text">Admin invitation detected — unlock your membership to activate admin access.</span>
+      <button type="button" id="copy-admin-code" class="secondary compact">Copy code for app</button>
+    </div>
 
     <!-- DEDICATED LOGIN / UNLOCK SCREEN -->
     <section id="auth-screen" class="auth-screen" aria-label="Unlock membership">
@@ -71,7 +74,10 @@
       <section class="card" id="access">
         <div class="panel-head"><h3>Sign in</h3></div>
         <div class="panel-body">
-          <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
+          <div id="invite-banner" class="notice handoff-banner" role="status" hidden>
+            <span id="invite-banner-text">Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</span>
+            <button type="button" id="copy-invite-code" class="secondary compact">Copy code for app</button>
+          </div>
           <p id="ios-install-hint" class="hint" hidden>On iPhone, Safari tabs and Home Screen apps keep separate local storage. After joining, keep your 12-word phrase handy if you also add Proxeny to your Home Screen.</p>
           <div id="unlock-passkey" class="stack passkey-unlock" hidden>
             <button type="button" id="unlock-passkey-btn">Unlock with passkey</button>
@@ -100,6 +106,15 @@
               <button id="confirm" type="button">Hide words and confirm</button>
             </div>
           </div>
+          <form id="redeem-invite-form" class="stack divider">
+            <p id="invite-only-note" class="hint" hidden>This community is invite-only. Paste an invite link or code below to create a new membership, or restore your existing phrase above.</p>
+            <label for="redeem-invite-input">Have an invite or admin code?
+              <div class="input-action">
+                <input id="redeem-invite-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste invite link or 32-character code">
+                <button type="submit" class="secondary">Apply code</button>
+              </div>
+            </label>
+          </form>
         </div>
       </section>
     </section>
@@ -122,6 +137,8 @@
         <div id="board-shortcuts" class="shortcuts-drawer" hidden>
           <code>j</code>/<code>k</code> move · <code>o</code>/<code>Enter</code> toggle · <code>h</code> collapse · <code>r</code> reply · <code>e</code> edit · <code>n</code> new post · <code>gg</code>/<code>G</code> top/bottom · <code>R</code> refresh · <code>1</code>–<code>5</code> tabs · <code>Esc</code> close
         </div>
+
+        <section id="handle-onboarding-banner" class="card handle-onboarding" aria-live="polite" hidden></section>
 
         <section id="compose-panel" class="compose-panel" hidden>
           <div class="panel-head">
@@ -299,6 +316,15 @@
                   <input type="password" id="save-passphrase" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
                 </label>
                 <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
+              </form>
+              <form id="redeem-code-form" class="stack divider">
+                <label for="redeem-code-input">Redeem admin or invite link / code
+                  <div class="input-action">
+                    <input id="redeem-code-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste #admin=…, #invite=…, or code">
+                    <button type="submit" class="secondary">Redeem</button>
+                  </div>
+                </label>
+                <p class="hint">Useful if a link opened in Safari instead of your installed Home Screen app.</p>
               </form>
             </div>
           </section>

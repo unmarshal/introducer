@@ -740,6 +740,53 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
       aliceClient.postBoard({ category: config.categories[0], title: 'Blocked anon post', body: 'Should be rejected.', attribution: 'anonymous' }),
       { status: 403 },
     );
+
+    // First-unlock handle onboarding banner right on 1 Boards under handle_required policy.
+    await bobPage.locator('#tab-membership').click();
+    await bobPage.locator('#renew').click();
+    await bobPage.locator('#tab-board').click();
+    await bobPage.locator('#handle-onboarding-banner').waitFor({ state: 'visible' });
+    assert.match(await bobPage.locator('#handle-onboarding-banner').textContent(), /Choose your @handle to participate/u);
+    assert.equal(await bobPage.locator('#new-post button[type=submit]').isDisabled(), true);
+    const bobSuggested = await bobPage.locator('#handle-onboarding-banner input').inputValue();
+    await bobPage.locator('#handle-onboarding-banner').getByRole('button', { name: 'Reroll', exact: true }).click();
+    assert.notEqual(await bobPage.locator('#handle-onboarding-banner input').inputValue(), bobSuggested);
+    await bobPage.locator('#handle-onboarding-banner input').fill('harbor-cedar');
+    await bobPage.locator('#handle-onboarding-banner').getByRole('button', { name: 'Claim handle', exact: true }).click();
+    await bobPage.locator('#handle-onboarding-banner').waitFor({ state: 'hidden', timeout: 60_000 });
+    await bobPage.locator('#telemetry-handle').getByText('HANDLE @harbor-cedar', { exact: true }).waitFor();
+    assert.equal(await bobPage.locator('#new-post button[type=submit]').isDisabled(), false);
+
+    // In-PWA admin code redemption (no URL hash navigation needed — solves iOS Home Screen handoff).
+    const inAppGrant = await aliceAdmin.adminMintGrant({ label: 'In-PWA admin', expires_in_hours: 48 });
+    await bobPage.locator('#tab-membership').click();
+    await bobPage.locator('#redeem-code-input').fill(pwaUrl + '#admin=' + inAppGrant.code);
+    await bobPage.locator('#redeem-code-form button[type=submit]').click();
+    await bobPage.locator('#tab-admin').waitFor({ state: 'visible', timeout: 30_000 });
+    const afterInAppSetup = await aliceAdmin.adminSetup();
+    await aliceAdmin.adminRevokeAdmin(afterInAppSetup.admins.find(item => item.label === 'In-PWA admin').pseudonym_id);
+    await bobPage.locator('#renew').click();
+    await bobPage.locator('#tab-admin').waitFor({ state: 'hidden' });
+
+    // Invite-only onboardingMode hides Generate a phrase until a valid invite code is applied.
+    const inviteOnlyPage = await context.newPage();
+    inviteOnlyPage.on('pageerror', error => errors.push(error.message));
+    await inviteOnlyPage.route('**/community.json', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      await route.fulfill({ response, body: JSON.stringify({ ...json, onboardingMode: 'invite-only' }) });
+    });
+    await inviteOnlyPage.goto(pwaUrl);
+    await inviteOnlyPage.locator('#invite-only-note').waitFor({ state: 'visible' });
+    assert.equal(await inviteOnlyPage.locator('#generate').isVisible(), false);
+    await inviteOnlyPage.locator('#redeem-invite-input').fill('ab'.repeat(16));
+    await inviteOnlyPage.locator('#redeem-invite-form button[type=submit]').click();
+    await inviteOnlyPage.locator('#invite-banner').waitFor({ state: 'visible' });
+    assert.equal(await inviteOnlyPage.locator('#copy-invite-code').isVisible(), true);
+    assert.equal(await inviteOnlyPage.locator('#invite-only-note').isVisible(), false);
+    assert.equal(await inviteOnlyPage.locator('#generate').isVisible(), true);
+    await inviteOnlyPage.close();
+
     await page.locator('#tab-admin').click();
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
