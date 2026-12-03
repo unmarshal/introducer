@@ -8,8 +8,10 @@ import { adminClient } from '../sdk/member.mjs';
 // Optional: point PROXENY_PLAYWRIGHT_MODULE at an existing Playwright installation.
 // No browser automation dependency is added to the SDK or production bundles.
 export async function browserChecks({ pwaUrl, config, branding, alice, carol, handleSalt, aliceClient, peerClient, operatorAdmin, bootstrapAdmin, outputDir }) {
-  const { chromium } = await import(process.env.PROXENY_PLAYWRIGHT_MODULE);
-  const browser = await chromium.launch({ headless: true, executablePath: process.env.PROXENY_CHROMIUM_BIN });
+  const playwright = await import(process.env.PROXENY_PLAYWRIGHT_MODULE);
+  const engine = process.env.PROXENY_BROWSER_ENGINE === 'webkit' ? 'webkit' : 'chromium';
+  const executablePath = engine === 'webkit' ? process.env.PROXENY_WEBKIT_BIN : process.env.PROXENY_CHROMIUM_BIN;
+  const browser = await playwright[engine].launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
   const errors = [];
   mkdirSync(outputDir, { recursive: true });
   try {
@@ -24,6 +26,9 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.goto(pwaUrl);
     await page.locator('#generate:enabled').waitFor();
     assert.equal(await page.title(), 'Sample community · Proxeny');
+    assert.match(await page.locator('meta[name=viewport]').getAttribute('content'), /viewport-fit=cover/u);
+    assert.equal(await page.locator('meta[name=apple-mobile-web-app-capable]').getAttribute('content'), 'yes');
+    assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), './icon-192.png');
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
     assert.equal(await page.locator('#tagline').textContent(), 'Connect and exchange.');
     assert.equal(await page.locator('#community-image').getAttribute('alt'), 'Sample mark');
@@ -46,6 +51,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal((await styles()).accent, '#7045aa');
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
+    const mobileInputFontSize = await page.locator('#phrase').evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    assert(mobileInputFontSize >= 16, 'Mobile input font-size must be >= 16px to prevent iOS Safari zoom');
     await page.screenshot({ path: join(outputDir, 'pwa-light-mobile.png'), fullPage: true });
     themeConfig = { ...config };
     await page.emulateMedia({ colorScheme: 'light' });
@@ -211,13 +218,21 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#intro-detail h3').waitFor();
     await page.locator('#intro-list button').filter({ hasText: 'Responder' }).click();
     await page.locator('#intro-detail h3').getByText(peerPost.title, { exact: true }).waitFor();
-    console.log('Chromium: multiple incoming/outgoing introductions, switching, response gating and reload persistence passed');
+    // Outgoing responded posts survive even if sessionStorage response keys are evicted (via encrypted localStorage vault).
+    await page.evaluate(() => {
+      for (const key of Object.keys(sessionStorage)) if (key.startsWith('proxeny-responses:')) sessionStorage.removeItem(key);
+    });
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
+    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 3);
+    console.log(engine + ': multiple incoming/outgoing introductions, switching, response gating and reload/vault persistence passed');
 
     await aliceClient.createPoll('Choose a workshop format', ['Pair review', 'Group review']);
     const [commentToHide] = await aliceClient.comments(peerPost);
     await operatorAdmin.adminHide({ epoch: 2, objectType: 'board_comment', objectId: commentToHide.comment_id });
     assert.deepEqual(await aliceClient.comments(peerPost), []);
     await page.locator('#tab-board').click();
+    await page.locator('#lock:enabled').waitFor();
     await card.locator('.post-toggle').waitFor();
     if (await card.locator('.post-toggle').getAttribute('aria-expanded') === 'false') await card.locator('.post-toggle').click();
     await card.getByText('No replies yet.', { exact: true }).waitFor();
@@ -474,7 +489,44 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     assert.equal(issues, 1);
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
-    console.log('Chromium: Persona claim/reroll, signed post, anonymous toggle, steward mute, permanent burn/rotation and encrypted salt cache recovery passed');
+
+    // Passkey (WebAuthn PRF) local wrap, 1-tap unlock, and removal with zero server footprint.
+    await newcomer.addInitScript(() => {
+      const credId = new Uint8Array(16).fill(0x5a);
+      const prfKey = new Uint8Array(32).fill(0xa5);
+      Object.defineProperty(window, 'PublicKeyCredential', { configurable: true, value: function PublicKeyCredential() {} });
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: {
+          create: async () => ({
+            rawId: credId.buffer.slice(0),
+            getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prfKey.buffer.slice(0) } } }),
+          }),
+          get: async () => ({
+            rawId: credId.buffer.slice(0),
+            getClientExtensionResults: () => ({ prf: { results: { first: prfKey.buffer.slice(0) } } }),
+          }),
+        },
+      });
+    });
+    await newcomer.reload();
+    await newcomer.locator('#lock:enabled').waitFor();
+    await newcomer.locator('#tab-membership').click();
+    await newcomer.locator('#save-passkey').waitFor({ state: 'visible' });
+    await newcomer.locator('#save-passkey').click();
+    await newcomer.getByText(/Passkey saved on this device/u).waitFor();
+    await newcomer.locator('#passkey-status').getByText('Passkey saved', { exact: true }).waitFor();
+    const passkeyRaw = await newcomer.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('proxeny-passkey-wrap:')));
+    assert.equal(passkeyRaw.length, 1);
+    await newcomer.locator('#lock').click();
+    await newcomer.locator('#unlock-passkey-btn').waitFor({ state: 'visible' });
+    await newcomer.locator('#unlock-passkey-btn').click();
+    await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
+    await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
+    await newcomer.locator('#remove-passkey').click();
+    await newcomer.locator('#passkey-status').getByText('Not configured', { exact: true }).waitFor();
+    await newcomer.evaluate(() => sessionStorage.clear());
+    console.log(engine + ': Persona claim/reroll, signed post, anonymous toggle, passkey PRF wrap/unlock, steward mute, permanent burn/rotation and encrypted salt cache recovery passed');
     // Bootstrap the existing member through the CLI; no browser Basic Auth is configured.
     assert.equal(await page.locator('#tab-admin').isVisible(), false);
     assert.equal(await newcomer.locator('#tab-admin').isVisible(), false);
@@ -529,7 +581,9 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(print.visibleCards, 6);
     assert(print.widths.every(width => Math.abs(parseFloat(width) - 42 * 96 / 25.4) < 1));
     await page.screenshot({ path: join(outputDir, 'admin-qr-print.png'), fullPage: true });
-    await page.pdf({ path: join(outputDir, 'qr-print.pdf'), format: 'A4', preferCSSPageSize: true });
+    if (engine === 'chromium') {
+      await page.pdf({ path: join(outputDir, 'qr-print.pdf'), format: 'A4', preferCSSPageSize: true });
+    }
     await page.emulateMedia({ media: 'screen' });
     await page.screenshot({ path: join(outputDir, 'admin-desktop.png'), fullPage: true });
     await page.locator('#admin-clear-invites').click();

@@ -8,6 +8,9 @@ import { byId, message, node } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
 import { parseCommunityConfig } from '../sdk/config.mjs';
 import { communityUi } from './community-ui.mjs';
+import {
+  createLocalPasskeyWrap, isIosNonStandalone, parsePasskeyWrap, passkeyApiAvailable, unlockLocalPasskeyWrap,
+} from './passkey.mjs';
 
 let config;
 let pendingInvite;
@@ -25,6 +28,7 @@ let pendingRefresh;
 let refreshDelay = 10_000;
 let redeemedEpoch = null;
 let storageKey;
+let passkeyStorageKey;
 let sessionKey;
 let community;
 let communityEpoch;
@@ -54,16 +58,49 @@ function syncThemeChrome(prefersLight) {
 function storedWrap() {
   return localStorage.getItem(storageKey);
 }
+function storedPasskeyWrap() {
+  if (!passkeyStorageKey) return null;
+  try {
+    const raw = localStorage.getItem(passkeyStorageKey);
+    return raw ? parsePasskeyWrap(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
 function passwordUnlockEnabled() {
   return !Array.isArray(config?.unlockMethods) || config.unlockMethods.includes('password');
+}
+function passkeyUnlockEnabled() {
+  return Array.isArray(config?.unlockMethods) && config.unlockMethods.includes('passkey') && passkeyApiAvailable();
+}
+function requestPersistentStorage() {
+  try { void navigator.storage?.persist?.().catch(() => {}); }
+  catch { /* Persistent storage hints are optional. */ }
+}
+function renderPasskeyControls() {
+  const section = byId('passkey-section');
+  if (!section) return;
+  const enabled = passkeyUnlockEnabled();
+  section.hidden = !enabled;
+  if (!enabled) return;
+  const saved = Boolean(storedPasskeyWrap());
+  const statusBadge = byId('passkey-status');
+  statusBadge.textContent = saved ? 'Passkey saved' : 'Not configured';
+  statusBadge.classList.toggle('neutral', !saved);
+  byId('save-passkey').textContent = saved ? 'Replace passkey' : 'Save with Face ID / passkey';
+  byId('remove-passkey').hidden = !saved;
 }
 function showUnlock() {
   if (!passwordUnlockEnabled()) {
     byId('unlock').hidden = true;
-    return;
+  } else {
+    try { byId('unlock').hidden = !storedWrap(); }
+    catch { byId('unlock').hidden = true; }
   }
-  try { byId('unlock').hidden = !storedWrap(); }
-  catch { byId('unlock').hidden = true; }
+  const passkeyBox = byId('unlock-passkey');
+  if (passkeyBox) {
+    passkeyBox.hidden = !(passkeyUnlockEnabled() && storedPasskeyWrap());
+  }
 }
 function resetPhraseForm() {
   byId('phrase').value = '';
@@ -71,6 +108,8 @@ function resetPhraseForm() {
   byId('words').replaceChildren();
   byId('restore').hidden = false;
   byId('unlock').hidden = true;
+  const passkeyBox = byId('unlock-passkey');
+  if (passkeyBox) passkeyBox.hidden = true;
   restoreButton.textContent = 'Restore phrase';
 }
 function parseTabSession(raw, expectedManifest) {
@@ -114,6 +153,7 @@ function activate(material, { persistence = 'ephemeral', tab = 'membership' } = 
   byId('manual-onboarding').hidden = Boolean(pendingInvite);
   byId('access').hidden = true;
   byId('identity').hidden = false;
+  renderPasskeyControls();
   byId('renew').disabled = false;
   community.unlock(auth_pubkey, tab);
   badge('Checking membership…');
@@ -416,6 +456,8 @@ byId('generate').addEventListener('click', () => {
   byId('backup').hidden = false;
   byId('restore').hidden = true;
   byId('unlock').hidden = true;
+  const passkeyBox = byId('unlock-passkey');
+  if (passkeyBox) passkeyBox.hidden = true;
   message('');
 });
 byId('copy-phrase').addEventListener('click', async () => {
@@ -490,6 +532,7 @@ byId('save').addEventListener('submit', async event => {
     if (material !== entropy) return;
     localStorage.setItem(storageKey, JSON.stringify({ salt: hex(salt), iv: hex(iv), wrapped: hex(new Uint8Array(bytes)) }));
     keepOnDevice = true;
+    requestPersistentStorage();
     saveTabSession(material, 'saved');
     await Promise.all([...boardKeys].map(([epoch, key]) => cachedBoardKey(epoch, key)));
     if (handleSalt) await cachedHandleSalt(handleSalt);
@@ -498,6 +541,61 @@ byId('save').addEventListener('submit', async event => {
   } catch (error) {
     message(error.message, true);
   }
+});
+byId('save-passkey')?.addEventListener('click', async () => {
+  if (locked() || busy || !passkeyUnlockEnabled()) return;
+  busy = true;
+  const btn = byId('save-passkey');
+  btn.disabled = true;
+  const material = entropy;
+  try {
+    const record = await createLocalPasskeyWrap({ config, entropy: material });
+    if (material !== entropy) return;
+    localStorage.setItem(passkeyStorageKey, JSON.stringify(record));
+    keepOnDevice = true;
+    requestPersistentStorage();
+    saveTabSession(material, 'saved');
+    await Promise.all([...boardKeys].map(([epoch, key]) => cachedBoardKey(epoch, key)));
+    if (handleSalt) await cachedHandleSalt(handleSalt);
+    if (material !== entropy) return;
+    renderPasskeyControls();
+    message('Passkey saved on this device. You can unlock with Face ID or Touch ID next time.');
+  } catch (error) {
+    message(error.message || 'Could not save passkey on this device.', true);
+  } finally {
+    busy = false;
+    btn.disabled = false;
+  }
+});
+byId('remove-passkey')?.addEventListener('click', () => {
+  if (locked() || !passkeyStorageKey) return;
+  try { localStorage.removeItem(passkeyStorageKey); }
+  catch { /* Ignore unavailable localStorage. */ }
+  renderPasskeyControls();
+  message('Saved passkey removed from this device.');
+});
+byId('unlock-passkey-btn')?.addEventListener('click', async () => {
+  if (!locked() || busy || !passkeyUnlockEnabled()) return;
+  const record = storedPasskeyWrap();
+  if (!record) {
+    showUnlock();
+    return;
+  }
+  busy = true;
+  const btn = byId('unlock-passkey-btn');
+  btn.disabled = true;
+  let material;
+  try {
+    material = await unlockLocalPasskeyWrap({ config, record });
+    message('');
+  } catch (error) {
+    message(error.message || 'Could not unlock with passkey. Use your passphrase or 12-word recovery phrase.', true);
+  } finally {
+    busy = false;
+    btn.disabled = false;
+  }
+  if (material && locked()) activate(material, { persistence: 'saved', tab: 'membership' });
+  else material?.fill(0);
 });
 byId('lock').addEventListener('click', lock);
 byId('renew').addEventListener('click', () => refresh('manual'));
@@ -527,6 +625,11 @@ function captureInvitation() {
 window.addEventListener('hashchange', () => {
   captureInvitation();
   if (community && !locked()) void refresh('manual');
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || locked() || busy) return;
+  void refresh('background');
+  community?.refreshVisible();
 });
 async function initialize() {
   captureInvitation();
@@ -565,6 +668,7 @@ async function initialize() {
   document.title = config.communityName + ' · Proxeny';
   pins = await openPins();
   storageKey = 'introducer-wrap:' + config.deploymentId;
+  passkeyStorageKey = 'proxeny-passkey-wrap:' + config.deploymentId;
   sessionKey = 'proxeny-session:' + config.deploymentId;
   community = communityUi(config, working => {
     communityBusy = working;
@@ -573,6 +677,16 @@ async function initialize() {
   byId('generate').disabled = false;
   restoreButton.disabled = false;
   byId('save').hidden = !passwordUnlockEnabled();
+  const iosHint = byId('ios-install-hint');
+  if (iosHint) {
+    iosHint.hidden = !isIosNonStandalone({
+      userAgent: navigator.userAgent,
+      maxTouchPoints: navigator.maxTouchPoints,
+      standalone: Boolean(navigator.standalone),
+      matchStandalone: Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches),
+    });
+  }
+  renderPasskeyControls();
   showUnlock();
   if (!pendingInvite) {
     let rawSession = null;

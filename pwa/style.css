@@ -135,6 +135,11 @@ html, body {
 button, input, select, textarea {
   font: inherit;
   color: inherit;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button, a, summary {
+  touch-action: manipulation;
 }
 
 button {
@@ -265,6 +270,9 @@ code, .mono {
 .site-header {
   background: var(--surface);
   border-bottom: 1px solid var(--line);
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 .rail-inner {
@@ -423,6 +431,8 @@ code, .mono {
 .telemetry {
   border-bottom: 1px solid var(--line);
   background: var(--bg-recessed);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
 }
 
 .telemetry-inner {
@@ -522,7 +532,13 @@ code, .mono {
 .shell {
   max-width: 1120px;
   margin: 0 auto;
-  padding: 28px 24px 72px;
+  padding: 28px calc(24px + env(safe-area-inset-right, 0px)) calc(72px + env(safe-area-inset-bottom, 0px)) calc(24px + env(safe-area-inset-left, 0px));
+}
+
+.passkey-unlock {
+  padding-bottom: 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--line);
 }
 
 .notice {
@@ -1780,7 +1796,15 @@ tr:last-child td { border-bottom: 0; }
     line-height: 14px;
   }
   .telemetry-inner { padding: 7px 14px; font-size: 10.5px; }
-  .shell { padding: 20px 14px 56px; }
+  .shell {
+    padding: 20px calc(14px + env(safe-area-inset-right, 0px)) calc(56px + env(safe-area-inset-bottom, 0px)) calc(14px + env(safe-area-inset-left, 0px));
+  }
+  /* Prevent iOS Safari automatic focus-zoom on form controls. */
+  input:not([type=checkbox]),
+  select,
+  textarea {
+    font-size: 16px;
+  }
   .view-head { padding-bottom: 14px; margin-bottom: 16px; }
   .view-head h2 { font-size: 21px; }
   .compose-grid { grid-template-columns: 1fr; }

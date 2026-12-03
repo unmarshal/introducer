@@ -108,6 +108,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let replies = [];
   let pollVersion = '';
   let pollRefreshInFlight = false;
+  let messagesRefreshInFlight = false;
   let running = false;
   let reloadSelected = false;
   let unlocked = false;
@@ -375,20 +376,43 @@ export function communityUi(config, changeBusy, refreshMembership) {
       await active.respond(post, text.trim(), { attribution });
       if (client !== active) return;
       if (!post.own) {
-        responded = parseRespondedPosts([...responded, post.post_id]);
-        try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
-        catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
+        await rememberRespondedPost(active, post.post_id);
       }
       await loadBoard();
     }, 'Generating response proof…', 'Response sent. You can now open Messages to chat or exchange contact details.');
     composer(host, form);
   }
 
-  function rememberDmPeer(peerHash) {
+  async function rememberRespondedPost(active, postId) {
+    responded = parseRespondedPosts([...responded, postId]);
+    if (responseStorageKey) {
+      try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
+      catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
+    }
+    if (visibleEpoch) {
+      const key = String(visibleEpoch);
+      vault = {
+        ...vault,
+        responded: { ...vault.responded, [key]: responded },
+      };
+      await persistVaultQuietly(active);
+    }
+  }
+
+  function rememberDmPeer(peerHash, active = client) {
     dmPeers = parseDmPeers([...dmPeers, peerHash]);
-    if (!dmPeersKey) return;
-    try { sessionStorage.setItem(dmPeersKey, JSON.stringify(dmPeers)); }
-    catch { /* Unavailable sessionStorage still keeps the thread for the current view. */ }
+    if (dmPeersKey) {
+      try { sessionStorage.setItem(dmPeersKey, JSON.stringify(dmPeers)); }
+      catch { /* Unavailable sessionStorage still keeps the thread for the current view. */ }
+    }
+    if (visibleEpoch) {
+      const key = String(visibleEpoch);
+      vault = {
+        ...vault,
+        dmPeers: { ...vault.dmPeers, [key]: dmPeers },
+      };
+      void persistVaultQuietly(active);
+    }
   }
 
   function directMessageForm(author, host) {
@@ -765,14 +789,27 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (!active) { renderPersona(); renderContacts(); renderActivityCounters(); return renderBoard(); }
     const personas = await loadPersonas();
     if (client !== active) return;
-    const current = await active.board(personas);
-    const [received, counts, loadedThreads, dms, loadedVault] = await Promise.all([
+    const [current, loadedVault] = await Promise.all([
+      active.board(personas),
+      active.loadLocalVault(),
+    ]);
+    if (client !== active) return;
+    vault = loadedVault;
+    const epochKey = visibleEpoch ? String(visibleEpoch) : '';
+    if (epochKey) {
+      responded = parseRespondedPosts([...responded, ...(vault.responded[epochKey] ?? [])]);
+      dmPeers = parseDmPeers([...dmPeers, ...(vault.dmPeers[epochKey] ?? [])]);
+    }
+    const discoveryPeers = parseDmPeers([
+      ...dmPeers,
+      ...vault.contacts.map(item => item.persona_pk_hash),
+    ]);
+    const [received, counts, loadedThreads, dms] = await Promise.all([
       active.responses(current, personas),
       active.commentCounts(),
       Promise.all(current.filter(post => expandedPosts.has(post.post_id)).map(async post =>
         [post.post_id, await active.comments(post, personas)])),
-      active.directMessages(personas, dmPeers),
-      active.loadLocalVault(),
+      active.directMessages(personas, discoveryPeers),
     ]);
     if (client !== active) return;
     posts = current;
@@ -781,7 +818,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
     for (const [id, comments] of loadedThreads) threads.set(id, comments);
     replies = received;
     directThreads = dms;
-    vault = loadedVault;
     introductions = buildIntroductionList(posts, replies, responded, directThreads, vault.ignored);
     await refreshIntroStatuses(active, introductions);
     if (client !== active) return;
@@ -1562,14 +1598,46 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
   });
 
+  function hasUnsavedMessageDraft() {
+    if (isTypingTarget(document.activeElement)) return true;
+    const picker = byId('new-dm-panel');
+    if (picker && !picker.hidden) return true;
+    for (const field of introDetail.querySelectorAll('textarea, input')) {
+      if (typeof field.value === 'string' && field.value.trim().length > 0) return true;
+    }
+    return false;
+  }
+
   setInterval(() => {
     if (!unlocked || selected !== 'polls' || !client || running || pollRefreshInFlight) return;
+    if (document.visibilityState === 'hidden') return;
     // Background tally refresh must not disable lock or block an imminent vote click.
     pollRefreshInFlight = true;
     void loadPolls().catch(() => {}).finally(() => { pollRefreshInFlight = false; });
   }, 5000);
 
+  setInterval(() => {
+    if (!unlocked || selected !== 'introductions' || !client || running || messagesRefreshInFlight) return;
+    if (document.visibilityState === 'hidden' || hasUnsavedMessageDraft()) return;
+    messagesRefreshInFlight = true;
+    void loadIntroductions().catch(() => {}).finally(() => { messagesRefreshInFlight = false; });
+  }, 10_000);
+
   return {
+    refreshVisible() {
+      if (!unlocked || !client || running) return;
+      if (selected === 'introductions') {
+        if (messagesRefreshInFlight || hasUnsavedMessageDraft()) return;
+        messagesRefreshInFlight = true;
+        void loadIntroductions().catch(() => {}).finally(() => { messagesRefreshInFlight = false; });
+      } else if (selected === 'polls') {
+        if (pollRefreshInFlight) return;
+        pollRefreshInFlight = true;
+        void loadPolls().catch(() => {}).finally(() => { pollRefreshInFlight = false; });
+      } else if (selected === 'board' && !isTypingTarget(document.activeElement) && byId('compose-panel')?.hidden) {
+        void run(loadBoard);
+      }
+    },
     setMemberRole(role, nextAdmin) {
       const changed = memberRole !== role;
       memberRole = role;

@@ -217,16 +217,70 @@ import { startStewards } from '../stewards/server.mjs';
       responses: ['01'.repeat(16), '01'.repeat(16), 'not-hex', 42],
       threads: { 'direct:aa': 'dm:11', '': 'drop', 'bad': '' },
     },
+    responded: { '2': ['aa'.repeat(16), 'aa'.repeat(16), 'short'], '0': ['bb'.repeat(16)], bad: ['cc'.repeat(16)] },
+    dmPeers: { '2': ['11'.repeat(32), '11'.repeat(32), 'bad'], '-1': ['22'.repeat(32)] },
   }), {
     contacts: [{ persona_pk_hash: key.persona_pk_hash, handle: 'cedar-harbor' }],
     ignored: ['direct:aa'],
     seen: { responses: ['01'.repeat(16)], threads: { 'direct:aa': 'dm:11' } },
+    responded: { '2': ['aa'.repeat(16)] },
+    dmPeers: { '2': ['11'.repeat(32)] },
   });
   assert.deepEqual(parseContactsVault(null), {
     contacts: [],
     ignored: [],
     seen: { responses: [], threads: {} },
+    responded: {},
+    dmPeers: {},
   });
+}
+
+// Passkey (WebAuthn PRF) local wrapping core: round-trip, tamper rejection, and iOS detection.
+{
+  const {
+    PasskeyPrfState, inspectPrfExtensionResult, isIosNonStandalone,
+    parsePasskeyWrap, unwrapEntropyWithPrf, wrapEntropyWithPrf,
+  } = await import('../pwa/passkey.mjs');
+  const prfOutput = new Uint8Array(32).fill(7);
+  const prfSalt = new Uint8Array(32).fill(9);
+  const entropy = new Uint8Array(16).fill(42);
+  const manifestFingerprint = 'ab'.repeat(32);
+  const credentialIdHex = '0123456789abcdef0123456789abcdef';
+
+  const ready = inspectPrfExtensionResult({ prf: { enabled: true, results: { first: prfOutput.buffer } } });
+  assert.equal(ready.state, PasskeyPrfState.OutputReady);
+  assert.deepEqual(ready.output, prfOutput);
+  assert.equal(inspectPrfExtensionResult({ prf: { enabled: true } }).state, PasskeyPrfState.EnabledNeedsAssertion);
+  assert.equal(inspectPrfExtensionResult({ prf: { enabled: false } }).state, PasskeyPrfState.Unsupported);
+  assert.equal(inspectPrfExtensionResult({}).state, PasskeyPrfState.Unsupported);
+
+  const wrapped = await wrapEntropyWithPrf({
+    entropy, prfOutput, deploymentId: 'sample', manifestFingerprint, credentialIdHex, prfSalt,
+  });
+  assert.deepEqual(parsePasskeyWrap(wrapped), wrapped);
+  assert.equal(parsePasskeyWrap({ ...wrapped, v: 2 }), null);
+  assert.equal(parsePasskeyWrap({ ...wrapped, credential_id: 'not-hex' }), null);
+  assert.equal(parsePasskeyWrap({ ...wrapped, prf_salt: 'aa' }), null);
+
+  const unwrapped = await unwrapEntropyWithPrf({
+    record: wrapped, prfOutput, deploymentId: 'sample', manifestFingerprint,
+  });
+  assert.deepEqual(unwrapped, entropy);
+  await assert.rejects(() => unwrapEntropyWithPrf({
+    record: wrapped, prfOutput: new Uint8Array(32).fill(8), deploymentId: 'sample', manifestFingerprint,
+  }));
+  await assert.rejects(() => unwrapEntropyWithPrf({
+    record: wrapped, prfOutput, deploymentId: 'other', manifestFingerprint,
+  }));
+  await assert.rejects(() => unwrapEntropyWithPrf({
+    record: wrapped, prfOutput, deploymentId: 'sample', manifestFingerprint: 'cd'.repeat(32),
+  }));
+
+  assert.equal(isIosNonStandalone({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', standalone: false }), true);
+  assert.equal(isIosNonStandalone({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', standalone: true }), false);
+  assert.equal(isIosNonStandalone({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', matchStandalone: true }), false);
+  assert.equal(isIosNonStandalone({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 5 }), true);
+  assert.equal(isIosNonStandalone({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 0 }), false);
 }
 
 // Wire domains must remain identical to the Rust verifier, including decimal strings.

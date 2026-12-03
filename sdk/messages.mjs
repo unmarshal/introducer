@@ -183,7 +183,20 @@ export function emptyContactsVault() {
     contacts: [],
     ignored: [],
     seen: { responses: [], threads: {} },
+    responded: {},
+    dmPeers: {},
   };
+}
+
+function parseEpochIdMap(raw, hexBytes) {
+  const result = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [epochKey, list] of Object.entries(raw)) {
+    if (!/^[1-9]\d*$/u.test(epochKey) || !Array.isArray(list)) continue;
+    const clean = [...new Set(list.filter(item => isHex(item, hexBytes)))];
+    if (clean.length) result[epochKey] = clean;
+  }
+  return result;
 }
 
 export function parseContactsVault(raw) {
@@ -219,5 +232,7 @@ export function parseContactsVault(raw) {
       threads[conversationId] = watermark;
     }
   }
-  return { contacts, ignored, seen: { responses, threads } };
+  const responded = parseEpochIdMap(raw.responded, 16);
+  const dmPeers = parseEpochIdMap(raw.dmPeers, 32);
+  return { contacts, ignored, seen: { responses, threads }, responded, dmPeers };
 }

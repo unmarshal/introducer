@@ -2,13 +2,18 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#080f11">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Proxeny">
   <meta name="referrer" content="no-referrer">
   <title>Member · Proxeny</title>
   <link rel="stylesheet" href="./style.css">
   <link rel="manifest" href="./manifest.webmanifest">
   <link id="community-favicon" rel="icon" href="./icon-192.png">
+  <link rel="apple-touch-icon" href="./icon-192.png">
   <script type="module" src="./member.js"></script>
 </head>
 <body>
@@ -73,6 +78,11 @@
             <div class="panel-head"><h3>Unlock membership</h3></div>
             <div class="panel-body">
               <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
+              <p id="ios-install-hint" class="hint" hidden>On iPhone, Safari tabs and Home Screen apps keep separate local storage. After joining, keep your 12-word phrase handy if you also add Proxeny to your Home Screen.</p>
+              <div id="unlock-passkey" class="stack passkey-unlock" hidden>
+                <button type="button" id="unlock-passkey-btn">Unlock with passkey</button>
+                <p class="hint">Uses Face ID, Touch ID, or your device passkey to decrypt your locally saved recovery phrase.</p>
+              </div>
               <p class="hint">Your recovery phrase unlocks membership on this device.</p>
               <form id="restore" class="stack">
                 <label for="phrase">12-word recovery phrase
@@ -121,6 +131,17 @@
               <div class="field-row">
                 <span class="eyebrow">Directory pseudonym</span>
                 <code id="pseudonym">Awaiting registration</code>
+              </div>
+              <div id="passkey-section" class="stack divider" hidden>
+                <div class="field-row">
+                  <span class="eyebrow">Passkey unlock</span>
+                  <span id="passkey-status" class="badge neutral">Not configured</span>
+                </div>
+                <p class="hint">Wrap your recovery phrase locally with Face ID, Touch ID, or a platform passkey (WebAuthn PRF). Nothing is sent to any server.</p>
+                <div class="actions">
+                  <button type="button" id="save-passkey">Save with Face ID / passkey</button>
+                  <button type="button" id="remove-passkey" class="danger compact" hidden>Remove passkey</button>
+                </div>
               </div>
               <form id="save" class="stack divider">
                 <label for="save-passphrase">Save on this device (optional)
