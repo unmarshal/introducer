@@ -1031,6 +1031,151 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await mobileContext.close();
     console.log(engine + ': mobile 390x844 QR business-card 4-step onboarding wizard, CSV card export, and invalid-invite guard passed');
 
+    // Jobs & Blind Talent Pool module: hidden by default, end-to-end anonymous talent discovery -> pitch -> structured reveal when enabled.
+    assert.equal(await page.locator('#tab-jobs').count() === 0 || !(await page.locator('#tab-jobs').isVisible()), true);
+    const jobsBatch = await aliceAdmin.adminMintInvites({ count: 2, expires_in_hours: 24 });
+    const createJobsContext = async viewport => {
+      const ctx = await browser.newContext({ serviceWorkers: 'block', viewport });
+      await ctx.route('**/community.json', async route => {
+        const response = await route.fetch();
+        const json = await response.json();
+        await route.fulfill({
+          response,
+          body: JSON.stringify({ ...json, features: { jobs: true } }),
+        });
+      });
+      return ctx;
+    };
+    const candidatePhrase = generatePhrase();
+    const candidateCtx = await createJobsContext({ width: 390, height: 844 });
+    const candidatePage = await candidateCtx.newPage();
+    candidatePage.on('pageerror', error => errors.push(error.message));
+    await candidatePage.goto(jobsBatch.invites[0].url);
+    await candidatePage.locator('#onboarding-signin-link').click();
+    await candidatePage.locator('#phrase').fill(candidatePhrase);
+    await candidatePage.locator('#restore button[type=submit]').click();
+    await candidatePage.getByText('Awaiting seal · Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+
+    const recruiterPhrase = generatePhrase();
+    const recruiterCtx = await createJobsContext({ width: 1100, height: 850 });
+    const recruiterPage = await recruiterCtx.newPage();
+    recruiterPage.on('pageerror', error => errors.push(error.message));
+    await recruiterPage.goto(jobsBatch.invites[1].url);
+    await recruiterPage.locator('#onboarding-signin-link').click();
+    await recruiterPage.locator('#phrase').fill(recruiterPhrase);
+    await recruiterPage.locator('#restore button[type=submit]').click();
+    await recruiterPage.getByText('Awaiting seal · Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+
+    await aliceAdmin.adminSeal(3);
+    await candidatePage.locator('#renew').click();
+    await candidatePage.getByText('Enrolled in Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await candidatePage.locator('#tab-board').click();
+    await candidatePage.locator('#handle-onboarding-banner input').fill('signal-wren');
+    await candidatePage.locator('#handle-onboarding-banner').getByRole('button', { name: 'Claim handle', exact: true }).click();
+    await candidatePage.locator('#handle-onboarding-banner').waitFor({ state: 'hidden', timeout: 60_000 });
+
+    await recruiterPage.locator('#renew').click();
+    await recruiterPage.getByText('Enrolled in Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await recruiterPage.locator('#tab-board').click();
+    await recruiterPage.locator('#handle-onboarding-banner input').fill('iron-beacon');
+    await recruiterPage.locator('#handle-onboarding-banner').getByRole('button', { name: 'Claim handle', exact: true }).click();
+    await recruiterPage.locator('#handle-onboarding-banner').waitFor({ state: 'hidden', timeout: 60_000 });
+
+    // Candidate publishes an anonymous (or handle-bound per policy) Talent Card on Jobs tab.
+    await candidatePage.locator('#tab-jobs').click();
+    await candidatePage.locator('#toggle-talent-compose').click();
+    await candidatePage.locator('#talent-compose-panel input[name=title]').fill('Senior Campaign Data Director');
+    await candidatePage.locator('#talent-compose-panel select[name=track]').selectOption('Data & Tech');
+    await candidatePage.locator('#talent-compose-panel input[name=location]').fill('Remote (US)');
+    await candidatePage.locator('#talent-compose-panel input[name=skills]').fill('python, polling, sql');
+    await candidatePage.locator('#talent-compose-panel textarea[name=body]').fill('Led 20-person voter analytics pipeline.');
+    await candidatePage.locator('#talent-compose-panel button[type=submit]').click();
+    await candidatePage.locator('#jobs-list article').filter({ hasText: 'Senior Campaign Data Director' }).waitFor({ timeout: 60_000 });
+    assert.equal(await candidatePage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1), false);
+    await candidatePage.screenshot({ path: join(outputDir, 'jobs-mobile.png'), fullPage: true });
+
+    // Confirm Talent Card does NOT clutter regular 1 Boards.
+    await candidatePage.locator('#tab-board').click();
+    assert.equal(await candidatePage.locator('#board-posts article').filter({ hasText: 'Senior Campaign Data Director' }).count(), 0);
+    await candidatePage.locator('#tab-jobs').click();
+
+    // Recruiter filters locally and sends a blind pitch.
+    await recruiterPage.locator('#tab-jobs').click();
+    await recruiterPage.locator('#jobs-list article').filter({ hasText: 'Senior Campaign Data Director' }).waitFor({ timeout: 60_000 });
+    await recruiterPage.locator('#jobs-filter-track').selectOption('Legal');
+    assert.equal(await recruiterPage.locator('#jobs-list article').filter({ hasText: 'Senior Campaign Data Director' }).count(), 0);
+    await recruiterPage.locator('#jobs-filter-track').selectOption('Data & Tech');
+    await recruiterPage.locator('#jobs-search').fill('polling');
+    const recruiterCard = recruiterPage.locator('#jobs-list article').filter({ hasText: 'Senior Campaign Data Director' });
+    await recruiterCard.waitFor();
+    await recruiterPage.screenshot({ path: join(outputDir, 'jobs-desktop.png'), fullPage: true });
+    await recruiterCard.getByRole('button', { name: 'Reach out privately', exact: true }).click();
+    await recruiterCard.locator('.inline-composer textarea').fill('Confidential VP Data role for Nov cycle.');
+    await recruiterCard.locator('.inline-composer button[type=submit]').click();
+    await recruiterPage.getByText(/Sent privately/u).waitFor({ timeout: 60_000 });
+
+    // Candidate opens pitch from Jobs and exchanges structured Name + Contact + Resume reveal packet.
+    await candidatePage.locator('#refresh-jobs').click();
+    const pitchItem = candidatePage.locator('#jobs-responses article').filter({ hasText: 'Senior Campaign Data Director' });
+    await pitchItem.waitFor({ timeout: 60_000 });
+    await pitchItem.getByRole('button', { name: 'Open introduction', exact: true }).click();
+    await candidatePage.locator('#introductions-panel').waitFor({ state: 'visible' });
+    await candidatePage.locator('#intro-reveal-section input[name=name]').fill('Jordan Smith · Data Lead');
+    await candidatePage.locator('#intro-reveal-section textarea[name=contact]').fill('@jordansmith on Signal');
+    await candidatePage.locator('#intro-reveal-section textarea[name=resume]').fill('Former national analytics director; Python & Bayesian MRP.');
+    await candidatePage.locator('#intro-reveal-section button[type=submit]').click();
+    await candidatePage.getByText('Encrypted intro details deposited.', { exact: true }).waitFor({ timeout: 60_000 });
+
+    await recruiterPage.locator('#tab-introductions').click();
+    await recruiterPage.locator('#intro-reveal-section input[name=name]').fill('Taylor Reed · Chief of Staff');
+    await recruiterPage.locator('#intro-reveal-section textarea[name=contact]').fill('taylor@campaign.example');
+    await recruiterPage.locator('#intro-reveal-section textarea[name=resume]').fill('Hiring for Civic Analytics Action Fund.');
+    await recruiterPage.locator('#intro-reveal-section button[type=submit]').click();
+    await recruiterPage.getByText('Encrypted intro details deposited.', { exact: true }).waitFor({ timeout: 60_000 });
+    await recruiterPage.getByRole('button', { name: 'Accept introduction', exact: true }).click();
+    await recruiterPage.getByText('Acceptance recorded.', { exact: true }).waitFor({ timeout: 60_000 });
+
+    await candidatePage.locator('#intro-list button').first().click();
+    await candidatePage.getByRole('button', { name: 'Accept introduction', exact: true }).click();
+    await candidatePage.getByRole('button', { name: 'Reveal contact', exact: true }).click();
+    await candidatePage.locator('.reveal-packet').getByText('Taylor Reed · Chief of Staff', { exact: true }).waitFor();
+    await candidatePage.locator('.reveal-packet').getByText('taylor@campaign.example', { exact: true }).waitFor();
+
+    await recruiterPage.getByRole('button', { name: 'Reveal contact', exact: true }).click();
+    await recruiterPage.locator('.reveal-packet').getByText('Jordan Smith · Data Lead', { exact: true }).waitFor();
+    await recruiterPage.locator('.reveal-packet').getByText(/Bayesian MRP/u).waitFor();
+
+    // Candidate pauses profile in 1 click and verifies visibility toggle; Recruiter posts Role and marks filled.
+    await candidatePage.locator('#tab-jobs').click();
+    const ownTalent = candidatePage.locator('#jobs-list article').filter({ hasText: 'Senior Campaign Data Director' });
+    await ownTalent.getByRole('button', { name: 'Pause profile', exact: true }).click();
+    await candidatePage.getByText('Status updated.', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await candidatePage.locator('#jobs-list article').filter({ hasText: 'Senior Campaign Data Director' }).count(), 0);
+    await candidatePage.locator('#jobs-show-closed').check();
+    await candidatePage.locator('#jobs-list article').filter({ hasText: 'Senior Campaign Data Director' }).getByText('Paused', { exact: true }).waitFor();
+
+    await recruiterPage.locator('#tab-jobs').click();
+    await recruiterPage.locator('#jobs-search').fill('');
+    await recruiterPage.locator('#jobs-filter-track').selectOption('');
+    await recruiterPage.locator('#toggle-role-compose').click();
+    await recruiterPage.locator('#role-compose-panel input[name=title]').fill('General Counsel');
+    await recruiterPage.locator('#role-compose-panel select[name=track]').selectOption('Legal');
+    await recruiterPage.locator('#role-compose-panel input[name=compensation]').fill('$160k–$185k');
+    await recruiterPage.locator('#role-compose-panel input[name=location]').fill('Washington, DC');
+    await recruiterPage.locator('#role-compose-panel input[name=skills]').fill('fec compliance, nonprofit law');
+    await recruiterPage.locator('#role-compose-panel textarea[name=body]').fill('Advise 501(c)(4) coalition.');
+    await recruiterPage.locator('#role-compose-panel button[type=submit]').click();
+    const ownRole = recruiterPage.locator('#jobs-list article').filter({ hasText: 'General Counsel' });
+    await ownRole.waitFor({ timeout: 60_000 });
+    await ownRole.getByRole('button', { name: 'Mark filled', exact: true }).click();
+    await recruiterPage.getByText('Status updated.', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await recruiterPage.locator('#jobs-list article').filter({ hasText: 'General Counsel' }).count(), 0);
+    await candidatePage.close();
+    await candidateCtx.close();
+    await recruiterPage.close();
+    await recruiterCtx.close();
+    console.log(engine + ': Jobs & Blind Talent Pool (talent filter, blind pitch, structured reveal packet, pause/filled) passed');
+
     assert.deepEqual(errors, []);
     console.log(engine + ': local moderation decryption, Hide and Hide by ID, clean three-column QR print layout passed');
   } finally { await browser.close(); }

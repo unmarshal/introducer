@@ -1,6 +1,8 @@
 import { adminUi } from './admin-ui.mjs';
 import { availablePersonActions, PersonActionKind } from './author-actions.mjs';
 import { PostingPolicy } from '../sdk/history.mjs';
+import { formatRevealPacket, JobCardKind, parseRevealPacket } from '../sdk/jobs.mjs';
+import { jobsUi } from './jobs-ui.mjs';
 import { ConversationKind, emptyContactsVault } from '../sdk/messages.mjs';
 import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
 import { byId, node } from '../sdk/ui.mjs';
@@ -43,7 +45,7 @@ export function buildCommentTree(comments) {
   return roots;
 }
 
-const sections = ['board', 'introductions', 'polls', 'membership', 'admin'];
+const sections = ['board', 'introductions', 'polls', 'membership', 'admin', 'jobs'];
 const enable = (id, value) => { byId(id).querySelector('button[type=submit]').disabled = !value; };
 function isTypingTarget(target) {
   if (!(target instanceof Element)) return false;
@@ -85,6 +87,28 @@ export function communityUi(config, changeBusy, refreshMembership) {
     refreshMembership,
     onPolicyChange: nextPolicy => applyPostingPolicy(nextPolicy),
   });
+  const jobsEnabled = Boolean(config.features?.jobs);
+  if (byId('tab-jobs')) byId('tab-jobs').hidden = !jobsEnabled;
+  const jobsPanel = jobsEnabled
+    ? jobsUi({
+      run: (...args) => run(...args),
+      getClient: () => client,
+      getVisibleEpoch: () => visibleEpoch,
+      reloadBoard: () => loadBoard(),
+      openIntro: (post, response) => openIntro(post, response),
+      allowsAnonymousPosts: () => allowsAnonymousPosts(),
+      hasActivePersona: () => hasActivePersona(),
+      getPersona: () => persona,
+      moderatedAuthorLabel: author => moderatedAuthorLabel(author),
+      contentModerationControls: (...args) => contentModerationControls(...args),
+      personActionsFor: args => personActionsFor(args),
+      authorActionMenu: args => authorActionMenu(args),
+      deleteConfirmation: (...args) => deleteConfirmation(...args),
+      composer: (...args) => composer(...args),
+      responseAttributionSelect: () => responseAttributionSelect(),
+      recordResponded: (active, postId) => rememberRespondedPost(active, postId),
+    })
+    : null;
   let client;
   let introductions = [];
   let selectedIntroId;
@@ -170,6 +194,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       return;
     }
     if (section === 'admin' && memberRole !== 'admin') section = 'board';
+    if (section === 'jobs' && !jobsEnabled) section = 'board';
     selected = section;
     try { sessionStorage.setItem(tabStorageKey, section); }
     catch { /* Ignore unavailable sessionStorage. */ }
@@ -187,7 +212,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     if (section === 'admin') void run(adminPanel.load);
     if (section === 'membership' && client) void run(loadPersonas);
-    if (section === 'board') void run(loadBoard);
+    if (section === 'board' || section === 'jobs') void run(loadBoard);
     if (section === 'polls') void run(loadPolls);
     if (section === 'introductions') void run(loadIntroductions);
   }
@@ -197,16 +222,24 @@ export function communityUi(config, changeBusy, refreshMembership) {
       select(sections[index]);
     });
     tab.addEventListener('keydown', event => {
+      const visibleTabs = tabs.filter(item => !item.hidden);
+      const visibleIndex = visibleTabs.indexOf(tab);
+      if (visibleIndex < 0) return;
       const offsets = { ArrowRight: 1, ArrowLeft: -1 };
-      let next;
-      const count = memberRole === 'admin' ? tabs.length : tabs.length - 1;
-      if (Object.hasOwn(offsets, event.key)) next = (index + offsets[event.key] + count) % count;
-      else if (event.key === 'Home') next = 0;
-      else if (event.key === 'End') next = count - 1;
-      else return;
+      let nextTab;
+      if (Object.hasOwn(offsets, event.key)) {
+        nextTab = visibleTabs[(visibleIndex + offsets[event.key] + visibleTabs.length) % visibleTabs.length];
+      } else if (event.key === 'Home') {
+        nextTab = visibleTabs[0];
+      } else if (event.key === 'End') {
+        nextTab = visibleTabs.at(-1);
+      } else {
+        return;
+      }
       event.preventDefault();
       userNavigated = true;
-      select(sections[next], true);
+      const nextSection = sections[tabs.indexOf(nextTab)];
+      select(nextSection, true);
     });
   }
   const category = byId('new-post').elements.category;
@@ -733,7 +766,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     ]);
     if (version === boardVersion) return;
     boardVersion = version;
-    const cards = posts.filter(post => filters.has(post.category)).map(post => {
+    const cards = posts.filter(post => !post.job && filters.has(post.category)).map(post => {
       const expanded = expandedPosts.has(post.post_id);
       const itemKey = 'post:' + post.post_id;
       const card = node('article', undefined, 'board-item');
@@ -817,7 +850,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const byPost = new Map(posts.map(post => [post.post_id, post]));
     const responses = replies.map(response => {
       const post = byPost.get(response.post_id);
-      if (!post) return null;
+      if (!post || post.job) return null;
       const card = node('article', undefined, 'feed-item');
       const heading = node('div', undefined, 'admin-row-meta');
       heading.append(node('h3', post.title));
@@ -835,6 +868,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       return card;
     }).filter(Boolean);
     byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
+    jobsPanel?.render({ posts, replies, unreadResponseIds: counts.unreadResponseIds });
   }
   function renderHandleOnboarding() {
     const banner = byId('handle-onboarding-banner');
@@ -1041,10 +1075,24 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
   function renderActivityCounters() {
     const counts = computeActivityCounts({ replies, introductions, vault, introActivity });
+    const byPost = new Map(posts.map(post => [post.post_id, post]));
+    let boardUnread = 0;
+    let jobsUnread = 0;
+    for (const response of replies) {
+      if (!counts.unreadResponseIds.has(response.response_id)) continue;
+      const post = byPost.get(response.post_id);
+      if (jobsEnabled && post?.job) jobsUnread += 1;
+      else boardUnread += 1;
+    }
     const boardBadge = byId('badge-board');
     if (boardBadge) {
-      boardBadge.textContent = counts.boardUnread > 0 ? String(counts.boardUnread) : '';
-      boardBadge.hidden = counts.boardUnread === 0;
+      boardBadge.textContent = boardUnread > 0 ? String(boardUnread) : '';
+      boardBadge.hidden = boardUnread === 0;
+    }
+    const jobsBadge = byId('badge-jobs');
+    if (jobsBadge) {
+      jobsBadge.textContent = jobsUnread > 0 ? String(jobsUnread) : '';
+      jobsBadge.hidden = !jobsEnabled || jobsUnread === 0;
     }
     const messagesBadge = byId('badge-messages');
     if (messagesBadge) {
@@ -1060,14 +1108,22 @@ export function communityUi(config, changeBusy, refreshMembership) {
     catch { /* Unavailable localStorage still keeps read state for the active session. */ }
   }
 
-  async function markBoardResponsesSeen(active) {
+  async function markBoardResponsesSeen(active, mode = 'board') {
     const counts = computeActivityCounts({ replies, introductions, vault, introActivity });
     if (!counts.unreadResponseIds.size) return;
+    const byPost = new Map(posts.map(post => [post.post_id, post]));
+    const matchingIds = [];
+    for (const response of replies) {
+      if (!counts.unreadResponseIds.has(response.response_id)) continue;
+      const isJob = Boolean(jobsEnabled && byPost.get(response.post_id)?.job);
+      if ((mode === 'jobs') === isJob) matchingIds.push(response.response_id);
+    }
+    if (!matchingIds.length) return;
     vault = {
       ...vault,
       seen: {
         ...vault.seen,
-        responses: [...new Set([...vault.seen.responses, ...counts.unreadResponseIds])],
+        responses: [...new Set([...vault.seen.responses, ...matchingIds])],
       },
     };
     await persistVaultQuietly(active);
@@ -1188,7 +1244,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
     renderBoard();
     renderContacts();
     updateIntroductions();
-    if (selected === 'board') await markBoardResponsesSeen(active);
+    if (selected === 'board') await markBoardResponsesSeen(active, 'board');
+    else if (selected === 'jobs') await markBoardResponsesSeen(active, 'jobs');
   }
 
   function visibleIntroductions() {
@@ -1483,10 +1540,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return { own, peer, ownDep, peerDep, ownAcc, peerAcc, committed, acked, stages, currentIndex };
   }
 
-  function renderRevealControls(host, { service, epoch, data, state, isDirect = false, peerLabel = 'the other member' }) {
+  function renderRevealControls(host, {
+    service, epoch, data, state, isDirect = false, peerLabel = 'the other member', jobKind = null,
+  }) {
     const requester = data.role === 'requester';
     const { own, ownDep, peerDep, committed, acked, stages, currentIndex } = revealStages(data, state);
     const bothDeposited = ownDep && peerDep;
+    const includeRecruitingFields = jobsEnabled || Boolean(jobKind);
     const grid = node('div', undefined, 'stage-grid');
     for (const [index, stage] of stages.entries()) {
       const cell = node('div', undefined, 'stage-cell' + (stage.done ? ' is-done' : index === currentIndex ? ' is-current' : ''));
@@ -1503,14 +1563,37 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     if (!ownDep && epoch === visibleEpoch && client) {
       const form = node('form', undefined, 'stack');
-      const submit = node('button', 'Deposit encrypted contact');
+      if (includeRecruitingFields) {
+        const nameLabel = node('label', 'Name / Role (optional)');
+        const nameInput = node('input');
+        Object.assign(nameInput, {
+          name: 'name',
+          maxLength: 100,
+          autocomplete: 'off',
+          placeholder: 'e.g. Jordan Smith · Data Director',
+        });
+        nameLabel.append(nameInput);
+        form.append(nameLabel);
+      }
+      const contactField = formText('Contact details to share', 'contact');
+      form.append(contactField);
+      if (includeRecruitingFields) {
+        const resumeField = formText('Background / Resume summary or link (optional)', 'resume', 3);
+        const resumeArea = resumeField.querySelector('textarea');
+        resumeArea.required = false;
+        resumeArea.maxLength = 500;
+        resumeArea.placeholder = 'Recent experience, organizations, or a private resume link (shared only if both accept)';
+        form.append(resumeField);
+      }
+      const submit = node('button', includeRecruitingFields ? 'Deposit encrypted intro details' : 'Deposit encrypted contact');
       submit.type = 'submit';
-      form.append(formText('Contact details to share', 'contact'), submit);
+      form.append(submit);
       host.append(form);
-      onSubmit(form, async ({ contact }) => {
-        await service.deposit(data, contact.trim());
+      onSubmit(form, async ({ name = '', contact, resume = '' }) => {
+        const payload = formatRevealPacket({ name, contact, resume });
+        await service.deposit(data, payload);
         await loadIntro();
-      }, 'Depositing contact…', 'Contact deposited.');
+      }, 'Depositing details…', 'Encrypted intro details deposited.');
     } else if (!committed) {
       if (bothDeposited && !state[own + '_accepted']) {
         host.append(button('Accept introduction', () => void run(async () => {
@@ -1529,12 +1612,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
       host.append(node('p', 'Contact acknowledged and removed from the introduction.', 'hint'));
     } else {
       const actions = node('div', undefined, 'actions');
-      const value = node('p', undefined, 'contact-value');
+      const value = node('div', undefined, 'contact-value');
       value.hidden = true;
       let revealedContact = '';
       const copyContact = button('Copy contact', () => void run(async () => {
         await navigator.clipboard.writeText(revealedContact);
-      }, '', 'Contact copied. Save it in Signal or your contacts app, then click Acknowledge and delete.'));
+      }, '', 'Details copied. Save them safely off-platform, then click Acknowledge and delete.'));
       copyContact.hidden = true;
       const acknowledge = button('Acknowledge and delete', () => void run(async () => {
         await service.ack(data);
@@ -1543,14 +1626,30 @@ export function communityUi(config, changeBusy, refreshMembership) {
       acknowledge.disabled = true;
       const reveal = button('Reveal contact', () => void run(async () => {
         revealedContact = await service.reveal(data, state);
-        value.textContent = revealedContact;
+        const packet = parseRevealPacket(revealedContact);
+        if (packet.structured) {
+          value.className = 'reveal-packet';
+          const rows = [
+            ...(packet.name ? [['Name / Role', packet.name]] : []),
+            ['Contact', packet.contact],
+            ...(packet.resume ? [['Background / Resume', packet.resume]] : []),
+          ].map(([labelText, bodyText]) => {
+            const row = node('div', undefined, 'reveal-packet-row');
+            row.append(node('span', labelText, 'eyebrow'), node('p', bodyText));
+            return row;
+          });
+          value.replaceChildren(...rows);
+        } else {
+          value.className = 'contact-value';
+          value.textContent = packet.contact;
+        }
         value.hidden = false;
         reveal.hidden = true;
         copyContact.hidden = false;
         acknowledge.disabled = false;
       }));
       actions.append(reveal, copyContact, acknowledge);
-      host.append(node('p', 'Both members accepted. Copy their contact details to Signal or your address book, then acknowledge to wipe the package.', 'hint'), actions, value);
+      host.append(node('p', 'Both members accepted. Save the revealed details off-platform, then acknowledge to wipe the package.', 'hint'), actions, value);
     }
   }
 
@@ -1616,11 +1715,18 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const detailNodes = [];
     const header = node('div', undefined, 'chat-header');
     const heading = node('div');
+    const jobKind = current.post?.job?.kind ?? null;
     const introArchived = !isDirect && introEpoch < visibleEpoch;
+    const jobTag = jobKind === JobCardKind.Talent ? 'Talent Pool' : jobKind === JobCardKind.Role ? 'Open Role' : '';
     const subtitle = isDirect
       ? 'Direct message · With ' + peerLabel + ' · Epoch ' + epoch
-      : (current.role === 'requester' ? 'Requester' : 'Responder') + ' · With ' + peerLabel + ' · Epoch ' + introEpoch
-        + (introArchived ? ' · Archived' : '');
+      : [
+        ...(jobTag ? [jobTag] : []),
+        current.role === 'requester' ? 'Requester' : 'Responder',
+        'With ' + peerLabel,
+        'Epoch ' + introEpoch,
+        ...(introArchived ? ['Archived'] : []),
+      ].join(' · ');
     heading.append(node('h3', current.title), node('p', subtitle, 'muted'));
     const headerActions = node('div', undefined, 'actions');
     if (peerAuthor?.persona_pk_hash && !peerAuthor.own) {
@@ -1668,7 +1774,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
     revealSection.append(summary);
     const revealBody = node('div', undefined, 'details-body');
     if (data) {
-      renderRevealControls(revealBody, { service, epoch: data.epoch ?? epoch, data, state, isDirect, peerLabel });
+      renderRevealControls(revealBody, {
+        service, epoch: data.epoch ?? epoch, data, state, isDirect, peerLabel, jobKind,
+      });
     } else {
       revealBody.append(node('p', 'Once ' + peerLabel + ' replies, you can start a double-opt-in contact exchange here.', 'hint'));
     }
@@ -1925,8 +2033,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     clearPendingG();
 
-    if (/^[1-5]$/u.test(event.key)) {
+    if (/^[1-6]$/u.test(event.key)) {
       if (event.key === '5' && memberRole !== 'admin') return;
+      if (event.key === '6' && !jobsEnabled) return;
       event.preventDefault();
       userNavigated = true;
       select(sections[Number(event.key) - 1], true);
@@ -2046,6 +2155,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
         && byId('compose-panel')?.hidden
         && !byId('board-posts').querySelector('.inline-composer > *')) {
         void run(loadBoard);
+      } else if (selected === 'jobs'
+        && !isTypingTarget(document.activeElement)
+        && byId('talent-compose-panel')?.hidden
+        && byId('role-compose-panel')?.hidden
+        && !byId('jobs-list')?.querySelector('.inline-composer > *')) {
+        void run(loadBoard);
       }
     },
     setMemberRole(role, nextAdmin) {
@@ -2083,6 +2198,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       postingPolicy = PostingPolicy.HandleRequired;
       byId('tab-admin').hidden = true;
       adminPanel.clear();
+      jobsPanel?.clear();
       unlocked = false;
       try { sessionStorage.removeItem(tabStorageKey); }
       catch { /* Ignore unavailable sessionStorage. */ }

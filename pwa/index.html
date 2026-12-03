@@ -34,6 +34,7 @@
         <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Polls</button>
         <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Membership</button>
         <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Admin</button>
+        <button type="button" role="tab" id="tab-jobs" aria-controls="jobs-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">6</span> Jobs <span id="badge-jobs" class="nav-count" aria-label="Unread job responses" hidden></span></button>
       </nav>
 
       <div class="rail-controls">
@@ -624,6 +625,71 @@
           <ul id="admin-revealed" class="history" aria-live="polite"></ul>
         </div>
       </section>
+    </div>
+
+    <!-- 06 // JOBS & BLIND TALENT POOL (Feature-flagged: config.features.jobs) -->
+    <div id="jobs-panel" role="tabpanel" aria-labelledby="tab-jobs" hidden>
+      <div class="view-head">
+        <div>
+          <span class="eyebrow">06 // Blind Recruiting</span>
+          <h2>Jobs &amp; Talent</h2>
+        </div>
+        <div class="view-actions">
+          <button id="toggle-talent-compose" type="button" aria-expanded="false" aria-controls="talent-compose-panel">+ List anonymous profile</button>
+          <button id="toggle-role-compose" type="button" class="secondary" aria-expanded="false" aria-controls="role-compose-panel">+ Post role</button>
+          <button id="refresh-jobs" type="button" class="ghost compact">Refresh</button>
+        </div>
+      </div>
+
+      <div class="board-stack">
+        <div class="jobs-subtabs" role="group" aria-label="Recruiting views">
+          <button type="button" id="jobs-subview-talent" class="secondary" aria-pressed="true">Talent Pool (0)</button>
+          <button type="button" id="jobs-subview-roles" class="secondary" aria-pressed="false">Open Roles (0)</button>
+        </div>
+
+        <section id="talent-compose-panel" class="compose-panel" hidden>
+          <div class="panel-head"><h3>List anonymous talent profile</h3></div>
+          <div id="talent-compose-body" class="panel-body"></div>
+        </section>
+
+        <section id="role-compose-panel" class="compose-panel" hidden>
+          <div class="panel-head"><h3>Post an open role</h3></div>
+          <div id="role-compose-body" class="panel-body"></div>
+        </section>
+
+        <section class="card">
+          <div class="panel-body jobs-filters" id="jobs-filters">
+            <label>Search skills or keywords
+              <input id="jobs-search" type="search" autocomplete="off" spellcheck="false" placeholder="e.g. python, polling, counsel, remote">
+            </label>
+            <label>Track
+              <select id="jobs-filter-track"></select>
+            </label>
+            <label>Experience
+              <select id="jobs-filter-experience"></select>
+            </label>
+            <label>Work type
+              <select id="jobs-filter-work-type"></select>
+            </label>
+            <label class="jobs-closed-toggle">
+              <input type="checkbox" id="jobs-show-closed">
+              <span>Show filled / paused</span>
+            </label>
+          </div>
+        </section>
+
+        <div id="jobs-list" class="jobs-feed"></div>
+
+        <section class="card responses-card">
+          <div class="panel-head">
+            <h3>Private pitches &amp; applications</h3>
+            <span class="eyebrow">Decrypted locally</span>
+          </div>
+          <div class="panel-body">
+            <div id="jobs-responses" class="feed"></div>
+          </div>
+        </section>
+      </div>
     </div>
   </main>
 </body>

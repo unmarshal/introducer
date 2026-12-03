@@ -16,6 +16,7 @@ import {
   contactsVaultStorageKey, emptyContactsVault, parseContactsVault,
 } from './messages.mjs';
 import { api, apiConditional, checkMembership, coordinatorEndpoint } from './member.mjs';
+import { jobCategoryForKind, parseJobPayload } from './jobs.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
   deriveThreadTag, editPubkeyHash, commentEditKeyPair, commentPayload, parseCommentPayload, commentPayloadDigest,
   commentPersonaSigValue, commentEditSigValue, commentDeleteSigValue,
@@ -518,8 +519,13 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
   // --- Board ---
 
-  async function postBoard({ category, title, body, attribution }) {
-    requireValue(config.categories.includes(category) && isNonEmptyText(title) && isNonEmptyText(body), 'Enter a category, title and post');
+  async function postBoard({ category, title, body, attribution, job }) {
+    const parsedJob = job === undefined ? undefined : parseJobPayload(job);
+    const effectiveCategory = parsedJob ? jobCategoryForKind(parsedJob.kind) : category;
+    if (!parsedJob) {
+      requireValue(config.categories.includes(effectiveCategory), 'Enter a category, title and post');
+    }
+    requireValue(isNonEmptyText(title) && isNonEmptyText(body), 'Enter a category, title and post');
 
     const persona = await resolveAttribution(attribution);
     const post_id = hex(randomBytes(16));
@@ -527,7 +533,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const intro = introKeys(post_id, 'requester');
     const payload = {
       ...(persona ? { persona_pk: persona.persona_pk } : {}),
-      category,
+      ...(parsedJob ? { job: parsedJob } : {}),
+      category: effectiveCategory,
       title,
       body,
       request_kem_pub: reqKeys.kemPub,
@@ -577,6 +584,15 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
           let cached = postRecordCache.get(cacheKey);
           if (cached === undefined) {
             const post = await decryptPadded(key, row, paddedSizes.board, domainTagFor(targetEpoch, 'proxeny-board-v1', post_id));
+            let parsedJob;
+            if (post.job !== undefined) {
+              try {
+                parsedJob = parseJobPayload(post.job);
+              } catch {
+                postRecordCache.set(cacheKey, null);
+                continue;
+              }
+            }
             const validPost = isNonEmptyText(post.category)
               && isNonEmptyText(post.title)
               && isNonEmptyText(post.body)
@@ -588,16 +604,17 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
               postRecordCache.set(cacheKey, null);
               continue;
             }
+            const validatedPost = parsedJob ? { ...post, job: parsedJob } : post;
             const reqKeys = requestKeysFor(targetEpoch, post_id);
             const reqSigPubHash = editPubkeyHash(reqKeys.sigPub);
-            let own = reqKeys.kemPub === post.request_kem_pub && reqKeys.sigPub === post.request_sig_pub;
+            let own = reqKeys.kemPub === validatedPost.request_kem_pub && reqKeys.sigPub === validatedPost.request_sig_pub;
             zeroizeKeys(reqKeys);
             if (own) {
               const intro = introKeysForEpoch(targetEpoch, post_id, 'requester');
-              own = intro.kemPub === post.req_intro_kem_pub && intro.sigPub === post.req_intro_sig_pub;
+              own = intro.kemPub === validatedPost.req_intro_kem_pub && intro.sigPub === validatedPost.req_intro_sig_pub;
               zeroizeKeys(intro);
             }
-            cached = { post, own, reqSigPubHash };
+            cached = { post: validatedPost, own, reqSigPubHash };
             postRecordCache.set(cacheKey, cached);
           }
           if (!cached) continue;
@@ -627,8 +644,17 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     return perEpoch.flat();
   }
 
-  async function editBoard(post, { category, title, body }) {
-    requireValue(config.categories.includes(category) && isNonEmptyText(title) && isNonEmptyText(body), 'Enter a category, title and post');
+  async function editBoard(post, { category, title, body, job }) {
+    const nextJob = job !== undefined
+      ? parseJobPayload(job)
+      : post.job !== undefined
+        ? parseJobPayload(post.job)
+        : undefined;
+    const effectiveCategory = nextJob ? jobCategoryForKind(nextJob.kind) : category;
+    if (!nextJob) {
+      requireValue(config.categories.includes(effectiveCategory), 'Enter a category, title and post');
+    }
+    requireValue(isNonEmptyText(title) && isNonEmptyText(body), 'Enter a category, title and post');
     requireValue(post.own && post.editable, 'Post cannot be edited');
     const reqKeys = requestKeys(post.post_id);
     let intro;
@@ -637,7 +663,8 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       // Keep the original attribution and deterministic keys: existing responses and intros remain usable.
       const payload = {
         ...(post.persona_pk ? { persona_pk: post.persona_pk } : {}),
-        category, title, body,
+        ...(nextJob ? { job: nextJob } : {}),
+        category: effectiveCategory, title, body,
         request_kem_pub: reqKeys.kemPub, request_sig_pub: reqKeys.sigPub,
         req_intro_kem_pub: intro.kemPub, req_intro_sig_pub: intro.sigPub,
       };

@@ -438,6 +438,11 @@ import { startStewards } from '../stewards/server.mjs';
   assert.deepEqual(parsed.theme, { mode: 'auto', accent: '#0b7a52', accentDark: '#48d597' });
   assert.deepEqual(parsed.branding, { imageAlt: minimal.communityName });
   assert.deepEqual(parsed.unlockMethods, ['password']);
+  assert.deepEqual(parsed.features, { jobs: false });
+  assert.deepEqual(parseCommunityConfig({ ...minimal, features: { jobs: true } }).features, { jobs: true });
+  for (const badFeatures of [null, [], { jobs: 'yes' }, { unknown: true }]) {
+    assert.throws(() => parseCommunityConfig({ ...minimal, features: badFeatures }));
+  }
   const full = parseCommunityConfig({ ...minimal, tagline: '  Connect here.  ', unlockMethods: ['passkey', 'password'],
     theme: { mode: 'dark', accent: '#A123BC', accentDark: '#c2d3e4' },
     branding: { favicon: './assets/mark.svg', image: './images/banner.jpeg', imageAlt: 'Community mark' },
@@ -1824,5 +1829,82 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     { kind: PasskeyFailureKind.PrfUnsupported, message: 'Missing WebAuthn PRF support' },
   );
   assert.equal(classifyPasskeyFailure({ errorMessage: 'Unexpected error' }).kind, PasskeyFailureKind.Other);
+}
+// Feature-flagged Jobs & Blind Talent Pool pure core + reveal packet.
+{
+  const {
+    Availability, ExperienceBand, filterJobCards, formatRevealPacket, JobCardKind,
+    JobStatus, JobVisibility, parseJobPayload, parseRevealPacket, parseSkills, WorkType,
+  } = await import('../sdk/jobs.mjs');
+
+  assert.deepEqual(parseSkills(' Python,  Polling , SQL , python '), ['python', 'polling', 'sql']);
+  assert.throws(() => parseSkills(''));
+  assert.throws(() => parseSkills(' , '));
+  assert.throws(() => parseSkills('x'.repeat(33)));
+  assert.throws(() => parseSkills(Array.from({ length: 13 }, (_, i) => 's' + i)));
+
+  const talentJob = parseJobPayload({
+    v: 1,
+    kind: JobCardKind.Talent,
+    track: 'Data & Tech',
+    experience: ExperienceBand.Senior,
+    work_type: WorkType.FullTime,
+    location: 'Remote (US)',
+    skills: ['python', 'polling'],
+    status: JobStatus.Open,
+    availability: Availability.Active,
+  });
+  assert.equal(talentJob.kind, JobCardKind.Talent);
+  assert.throws(() => parseJobPayload({ ...talentJob, track: 'Unknown' }));
+  assert.throws(() => parseJobPayload({ ...talentJob, status: JobStatus.Filled }));
+  assert.throws(() => parseJobPayload({ ...talentJob, compensation: '$150k' }));
+
+  const roleJob = parseJobPayload({
+    v: 1,
+    kind: JobCardKind.Role,
+    track: 'Legal',
+    experience: ExperienceBand.Mid,
+    work_type: WorkType.Contract,
+    location: 'Washington, DC',
+    skills: 'campaign finance, compliance',
+    status: JobStatus.Open,
+    compensation: '$130k',
+  });
+  assert.equal(roleJob.kind, JobCardKind.Role);
+  assert.equal(roleJob.compensation, '$130k');
+  assert.throws(() => parseJobPayload({ ...roleJob, availability: Availability.Active }));
+  assert.throws(() => parseJobPayload({ ...roleJob, status: JobStatus.Paused }));
+
+  const talentPost = { post_id: '01'.repeat(16), title: 'Senior Data Lead', body: 'Survey models', job: talentJob, author: null };
+  const pausedTalent = { post_id: '02'.repeat(16), title: 'Paused Analyst', body: 'SQL models', job: { ...talentJob, status: JobStatus.Paused }, author: null };
+  const rolePost = { post_id: '03'.repeat(16), title: 'Voting Rights Counsel', body: 'State litigation', job: roleJob, author: { handle: 'harbor-oak' } };
+  const regularPost = { post_id: '04'.repeat(16), title: 'General Thread', body: 'Hello' };
+
+  assert.equal(filterJobCards([talentPost, pausedTalent, rolePost, regularPost], { kind: JobCardKind.Talent }).length, 1);
+  assert.equal(filterJobCards([talentPost, pausedTalent, rolePost], {
+    kind: JobCardKind.Talent, visibility: JobVisibility.IncludeClosed,
+  }).length, 2);
+  assert.equal(filterJobCards([talentPost, rolePost], {
+    kind: JobCardKind.Talent, track: 'Data & Tech', query: 'polling remote',
+  }).length, 1);
+  assert.equal(filterJobCards([talentPost, rolePost], {
+    kind: JobCardKind.Talent, query: 'litigation',
+  }).length, 0);
+
+  assert.equal(formatRevealPacket({ contact: ' @alice on Signal ' }), '@alice on Signal');
+  assert.deepEqual(parseRevealPacket('@alice on Signal'), {
+    name: '', contact: '@alice on Signal', resume: '', structured: false,
+  });
+  const packetText = formatRevealPacket({
+    name: 'Jordan Smith',
+    contact: '@jordan.signal',
+    resume: '8 yrs campaign data engineering\nhttps://example.invalid/cv',
+  });
+  assert.deepEqual(parseRevealPacket(packetText), {
+    name: 'Jordan Smith',
+    contact: '@jordan.signal',
+    resume: '8 yrs campaign data engineering\nhttps://example.invalid/cv',
+    structured: true,
+  });
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

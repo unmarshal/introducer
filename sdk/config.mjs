@@ -49,7 +49,7 @@ function imagePath(raw, extensions, label) {
 
 export function parseCommunityConfig(raw) {
   object(raw, ['deploymentId', 'communityName', 'coordinatorUrl', 'directoryUrl', 'manifestFingerprint',
-    'categories', 'unlockMethods', 'onboardingMode', 'tagline', 'theme', 'branding'], 'community config');
+    'categories', 'unlockMethods', 'onboardingMode', 'tagline', 'theme', 'branding', 'features'], 'community config');
   requireValue(validDeployment(raw.deploymentId), 'Invalid deploymentId');
   const communityName = text(raw.communityName, 'communityName', 1, 160);
   coordinatorEndpoint(raw.coordinatorUrl, '/manifest');
@@ -70,6 +70,9 @@ export function parseCommunityConfig(raw) {
   const mode = theme.mode === undefined ? 'auto' : theme.mode;
   requireValue(['auto', 'dark', 'light'].includes(mode), 'Invalid theme mode');
   const branding = raw.branding === undefined ? {} : object(raw.branding, ['favicon', 'image', 'imageAlt'], 'branding');
+  const features = raw.features === undefined ? {} : object(raw.features, ['jobs'], 'features');
+  const jobs = features.jobs === undefined ? false : features.jobs;
+  requireValue(typeof jobs === 'boolean', 'Invalid features.jobs');
   return {
     deploymentId: raw.deploymentId, communityName,
     coordinatorUrl: raw.coordinatorUrl, directoryUrl,
@@ -85,5 +88,6 @@ export function parseCommunityConfig(raw) {
       ...(branding.image === undefined ? {} : { image: imagePath(branding.image, ['svg', 'png', 'jpg', 'jpeg', 'webp'], 'image') }),
       imageAlt: branding.imageAlt === undefined ? communityName : text(branding.imageAlt, 'imageAlt', 0, 120),
     },
+    features: { jobs },
   };
 }
