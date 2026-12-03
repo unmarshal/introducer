@@ -371,7 +371,7 @@ import { startStewards } from '../stewards/server.mjs';
   const original = structuredClone(minimal);
   const parsed = parseCommunityConfig(minimal);
   assert.deepEqual(minimal, original);
-  assert.deepEqual(parsed.theme, { mode: 'auto', accent: '#235a97', accentDark: '#6ea8e5' });
+  assert.deepEqual(parsed.theme, { mode: 'auto', accent: '#0b7a52', accentDark: '#48d597' });
   assert.deepEqual(parsed.branding, { imageAlt: minimal.communityName });
   assert.deepEqual(parsed.unlockMethods, ['password']);
   const full = parseCommunityConfig({ ...minimal, tagline: '  Connect here.  ', unlockMethods: ['passkey', 'password'],

@@ -34,8 +34,22 @@ let handleSalt;
 const locked = () => !entropy;
 const restoreButton = byId('restore').querySelector('button[type=submit]');
 function badge(text, warning = false) {
-  byId('badge').textContent = text;
-  byId('badge').classList.toggle('warn', warning);
+  const el = byId('badge');
+  el.textContent = text;
+  el.classList.toggle('warn', warning);
+  el.classList.toggle('neutral', !warning && (text === 'Locked' || text === 'Checking membership…' || text === 'Awaiting onboarding' || text === 'Waiting for an epoch'));
+}
+const THEME_COLORS = { dark: '#080f11', light: '#f4f7f8' };
+function resolveEffectiveTheme(attribute, prefersLight) {
+  if (attribute === 'dark' || attribute === 'light') return attribute;
+  return prefersLight ? 'light' : 'dark';
+}
+function syncThemeChrome(prefersLight) {
+  const effective = resolveEffectiveTheme(document.documentElement.dataset.theme, prefersLight);
+  const toggle = byId('theme-toggle');
+  if (toggle) toggle.textContent = effective === 'dark' ? 'Light' : 'Dark';
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', THEME_COLORS[effective]);
 }
 function storedWrap() {
   return localStorage.getItem(storageKey);
@@ -222,7 +236,7 @@ function renderHistory(results, active) {
     const checkpoint = node('small', result.count + ' sealed · Checkpoint ' + result.checkpointId.slice(0, 12), 'muted');
     checkpoint.title = result.checkpointId;
     details.append(node('strong', 'Epoch ' + result.epoch), checkpoint);
-    row.append(details, node('span', result.included ? 'Verified inclusion' : 'Leaf absent', 'badge'));
+    row.append(details, node('span', result.included ? 'Verified inclusion' : 'Leaf absent', result.included ? 'badge' : 'badge neutral'));
     return row;
   }));
 }
@@ -518,10 +532,28 @@ async function initialize() {
   captureInvitation();
   config = parseCommunityConfig(await api('', './community.json'));
   const root = document.documentElement;
-  if (config.theme.mode === 'auto') delete root.dataset.theme;
-  else root.dataset.theme = config.theme.mode;
+  const themeStorageKey = 'proxeny-theme:' + config.deploymentId;
+  let savedTheme = null;
+  try {
+    const raw = localStorage.getItem(themeStorageKey);
+    if (raw === 'dark' || raw === 'light') savedTheme = raw;
+  } catch { /* Ignore unavailable localStorage. */ }
+  const appliedMode = savedTheme ?? config.theme.mode;
+  if (appliedMode === 'auto') delete root.dataset.theme;
+  else root.dataset.theme = appliedMode;
   root.style.setProperty('--accent-light', config.theme.accent);
   root.style.setProperty('--accent-dark', config.theme.accentDark);
+  const lightMedia = window.matchMedia('(prefers-color-scheme: light)');
+  syncThemeChrome(lightMedia.matches);
+  lightMedia.addEventListener('change', event => syncThemeChrome(event.matches));
+  byId('theme-toggle')?.addEventListener('click', () => {
+    const current = resolveEffectiveTheme(root.dataset.theme, lightMedia.matches);
+    const next = current === 'dark' ? 'light' : 'dark';
+    root.dataset.theme = next;
+    try { localStorage.setItem(themeStorageKey, next); }
+    catch { /* Ignore unavailable localStorage. */ }
+    syncThemeChrome(lightMedia.matches);
+  });
   byId('tagline').textContent = config.tagline ?? '';
   byId('tagline').hidden = !config.tagline;
   if (config.branding.favicon) byId('community-favicon').href = config.branding.favicon;

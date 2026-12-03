@@ -35,14 +35,14 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
       font: getComputedStyle(document.querySelector('h1')).fontFamily,
       overflow: document.documentElement.scrollWidth > innerWidth,
     }));
-    assert.equal((await styles()).background, 'rgb(11, 12, 14)');
+    assert.equal((await styles()).background, 'rgb(8, 15, 17)');
     assert.equal((await styles()).accent, '#c5a0ee');
     assert(!/(?:^|,\s*)serif(?:,|$)/u.test((await styles()).font));
     await page.screenshot({ path: join(outputDir, 'pwa-dark.png'), fullPage: true });
     themeConfig = { ...themeConfig, theme: { ...themeConfig.theme, mode: 'light' } };
     await page.reload();
     await page.locator('#generate:enabled').waitFor();
-    assert.equal((await styles()).background, 'rgb(247, 246, 244)');
+    assert.equal((await styles()).background, 'rgb(244, 247, 248)');
     assert.equal((await styles()).accent, '#7045aa');
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
@@ -53,9 +53,14 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#generate:enabled').waitFor();
     assert.equal(await page.locator('html').getAttribute('data-theme'), null);
     assert.equal(await page.locator('#community-image').isVisible(), false);
-    assert.equal((await styles()).background, 'rgb(247, 246, 244)');
+    assert.equal((await styles()).background, 'rgb(244, 247, 248)');
     await page.emulateMedia({ colorScheme: 'dark' });
-    assert.equal((await styles()).background, 'rgb(11, 12, 14)');
+    assert.equal((await styles()).background, 'rgb(8, 15, 17)');
+    await page.locator('#theme-toggle').click();
+    assert.equal((await styles()).background, 'rgb(244, 247, 248)');
+    await page.locator('#theme-toggle').click();
+    assert.equal((await styles()).background, 'rgb(8, 15, 17)');
+    await page.evaluate(() => localStorage.clear());
     console.log('Chromium: explicit/automatic themes, custom accents, branding and mobile layout passed');
 
     // Observe real controls during delayed network responses, including locking mid-refresh.
@@ -131,8 +136,11 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.getByText('Posting as @cedar-harbor', { exact: true }).waitFor();
     await page.locator('#tab-board').click();
     assert.equal(await page.locator('#post-attribution').inputValue(), 'persona');
+    await page.locator('#toggle-compose').click();
     await page.locator('#post-attribution').selectOption('anonymous');
     assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
+    await page.locator('#close-compose').click();
+    assert.equal(await page.locator('#compose-panel').isVisible(), false);
     const peerPost = (await aliceClient.board()).find(post => !post.own);
     const card = page.locator('#board-posts article').filter({ hasText: peerPost.title });
     await card.waitFor();
@@ -388,11 +396,13 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#toggle-ignored').waitFor({ state: 'hidden' });
     await newcomer.locator('#tab-board').click();
     await newcomer.locator('#lock:enabled').waitFor();
+    await newcomer.locator('#toggle-compose').click();
     await newcomer.locator('#new-post select[name=category]').selectOption(config.categories[0]);
     await newcomer.locator('#new-post input[name=title]').fill('Persona UI post');
     await newcomer.locator('#new-post textarea').fill('Posted through the member controls.');
     await newcomer.locator('#new-post button[type=submit]').click();
     await newcomer.getByText('Post published.', { exact: true }).waitFor({ timeout: 60_000 });
+    assert.equal(await newcomer.locator('#compose-panel').isVisible(), false);
     assert.equal((await peerClient.board()).find(post => post.title === 'Persona UI post').author.handle, 'patient-kestrel');
 
     const ownCard = newcomer.locator('#board-posts article').filter({ hasText: 'Persona UI post' });
@@ -558,6 +568,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const adminSetup = await bobAdminClient.adminSetup();
     assert.equal(adminSetup.admins.length, 2);
     await page.locator('#tab-board').click();
+    await page.locator('#lock:enabled').waitFor();
     await adminCard.getByRole('button', { name: 'Hide', exact: true }).click();
     await adminCard.getByRole('button', { name: 'Confirm hide', exact: true }).click();
     await adminCard.waitFor({ state: 'detached' });

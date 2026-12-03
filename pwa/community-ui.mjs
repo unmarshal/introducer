@@ -572,11 +572,21 @@ export function communityUi(config, changeBusy, refreshMembership) {
   }
   function renderPersona() {
     byId('persona-card').hidden = !unlocked || !client;
+    const telemetryHandle = byId('telemetry-handle');
     const bar = byId('persona-bar');
     const attribution = byId('post-attribution');
     bar.replaceChildren();
     attribution.replaceChildren();
     const available = persona?.status === 'active' && persona.active_in_epoch;
+    if (telemetryHandle) {
+      if (!unlocked || !client) {
+        telemetryHandle.hidden = true;
+        telemetryHandle.textContent = '';
+      } else {
+        telemetryHandle.hidden = false;
+        telemetryHandle.textContent = available ? 'HANDLE @' + persona.handle : 'IDENTITY ANONYMOUS';
+      }
+    }
     if (available) {
       const option = node('option', 'Post as @' + persona.handle);
       option.value = 'persona';
@@ -826,22 +836,45 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return bubble;
   }
 
-  function renderRevealControls(host, { service, epoch, data, state, title, peerAuthor }) {
-    const requester = data.role === 'requester';
+  function revealStages(data, state) {
+    const requester = data?.role === 'requester';
     const own = requester ? 'req' : 'resp';
     const peer = requester ? 'resp' : 'req';
-    const deposited = state['has_' + own + '_deposit'];
-    const bothDeposited = deposited && state['has_' + peer + '_deposit'];
-    const progress = node('div', undefined, 'intro-progress');
-    for (const [label, value] of [
-      ['Your deposit', deposited], ['Their deposit', state['has_' + peer + '_deposit']],
-      ['Your acceptance', state[own + '_accepted']], ['Their acceptance', state[peer + '_accepted']],
-    ]) progress.append(node('span', label + (value ? ' ✓' : ' pending'), value ? 'badge' : 'badge warn'));
-    host.append(progress);
+    const ownDep = Boolean(state['has_' + own + '_deposit']);
+    const peerDep = Boolean(state['has_' + peer + '_deposit']);
+    const ownAcc = Boolean(state[own + '_accepted']);
+    const peerAcc = Boolean(state[peer + '_accepted']);
+    const committed = Boolean(state.committed);
+    const acked = Boolean(state[own + '_acked']);
+    const stages = [
+      { num: '01', name: 'Your deposit', done: ownDep, note: ownDep ? 'Deposited' : 'Pending' },
+      { num: '02', name: 'Their deposit', done: peerDep, note: peerDep ? 'Deposited' : 'Pending' },
+      { num: '03', name: 'Acceptance', done: committed, note: committed ? 'Both signed' : ownAcc ? 'Waiting peer' : peerAcc ? 'Peer signed' : 'Pending' },
+      { num: '04', name: 'Reveal & wipe', done: acked, note: acked ? 'Wiped' : committed ? 'Ready' : 'Locked' },
+    ];
+    const currentIndex = stages.findIndex(stage => !stage.done);
+    return { own, peer, ownDep, peerDep, ownAcc, peerAcc, committed, acked, stages, currentIndex };
+  }
+
+  function renderRevealControls(host, { service, epoch, data, state }) {
+    const requester = data.role === 'requester';
+    const { own, ownDep, peerDep, committed, acked, stages, currentIndex } = revealStages(data, state);
+    const bothDeposited = ownDep && peerDep;
+    const grid = node('div', undefined, 'stage-grid');
+    for (const [index, stage] of stages.entries()) {
+      const cell = node('div', undefined, 'stage-cell' + (stage.done ? ' is-done' : index === currentIndex ? ' is-current' : ''));
+      cell.append(
+        node('span', 'Stage ' + stage.num, 'stage-num'),
+        node('span', stage.name, 'stage-name'),
+        node('span', stage.note, 'stage-note'),
+      );
+      grid.append(cell);
+    }
+    host.append(grid);
     if (!requester && !state.has_req_deposit) {
       host.append(node('p', 'You can deposit your contact details now, or wait for the other member to deposit first.', 'hint'));
     }
-    if (!deposited && epoch === visibleEpoch && client) {
+    if (!ownDep && epoch === visibleEpoch && client) {
       const form = node('form', undefined, 'stack');
       const submit = node('button', 'Deposit encrypted contact');
       submit.type = 'submit';
@@ -851,18 +884,18 @@ export function communityUi(config, changeBusy, refreshMembership) {
         await service.deposit(data, contact.trim());
         await loadIntro();
       }, 'Depositing contact…', 'Contact deposited.');
-    } else if (!state.committed) {
+    } else if (!committed) {
       if (bothDeposited && !state[own + '_accepted']) {
         host.append(button('Accept introduction', () => void run(async () => {
           await service.accept(data, state);
           await loadIntro();
         }, 'Signing acceptance…', 'Acceptance recorded.')));
       } else {
-        const note = !deposited ? 'Deposits are closed for this epoch.' :
+        const note = !ownDep ? 'Deposits are closed for this epoch.' :
           bothDeposited ? 'Waiting for the other member to accept.' : 'Waiting for the other member to deposit.';
         host.append(node('p', note, 'hint'));
       }
-    } else if (state[own + '_acked']) {
+    } else if (acked) {
       host.append(node('p', 'Contact acknowledged and removed from the introduction.', 'hint'));
     } else {
       const actions = node('div', undefined, 'actions');
@@ -876,7 +909,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const acknowledge = button('Acknowledge and delete', () => void run(async () => {
         await service.ack(data);
         await loadIntro();
-      }, 'Deleting received package…', 'Contact package deleted.'));
+      }, 'Deleting received package…', 'Contact package deleted.'), 'danger compact');
       acknowledge.disabled = true;
       const reveal = button('Reveal contact', () => void run(async () => {
         revealedContact = await service.reveal(data, state);
@@ -950,6 +983,39 @@ export function communityUi(config, changeBusy, refreshMembership) {
     header.append(heading, headerActions);
     introDetail.append(header);
 
+    const revealSection = node('details', undefined, 'reveal-section');
+    revealSection.id = 'intro-reveal-section';
+    const hasActivity = Boolean(state.has_req_deposit || state.has_resp_deposit || state.committed);
+    revealSection.open = !isDirect || hasActivity;
+    const summary = node('summary');
+    const summaryLeft = node('span', undefined, 'reveal-summary-left');
+    const summaryLabel = state.committed ? 'Exchange real contact · Committed'
+      : hasActivity ? 'Exchange real contact · In progress'
+        : 'Exchange real contact (double opt-in)';
+    summaryLeft.append(node('span', summaryLabel));
+    if (data) {
+      const { stages, currentIndex } = revealStages(data, state);
+      const meter = node('span', undefined, 'meter');
+      meter.setAttribute('aria-hidden', 'true');
+      for (const [index, stage] of stages.entries()) {
+        const seg = node('i');
+        if (stage.done) seg.className = 'done';
+        else if (index === currentIndex && hasActivity) seg.className = 'active';
+        meter.append(seg);
+      }
+      summaryLeft.append(meter);
+    }
+    summary.append(summaryLeft);
+    revealSection.append(summary);
+    const revealBody = node('div', undefined, 'details-body');
+    if (data) {
+      renderRevealControls(revealBody, { service, epoch, data, state });
+    } else {
+      revealBody.append(node('p', 'Once ' + peerLabel + ' replies, you can start a double-opt-in contact exchange here.', 'hint'));
+    }
+    revealSection.append(revealBody);
+    introDetail.append(revealSection);
+
     const thread = node('div', undefined, 'chat-thread');
     thread.id = 'chat-messages';
     if (isDirect) {
@@ -994,23 +1060,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
     } else if (isDirect) {
       introDetail.append(node('p', 'Claim or activate a handle in Membership to reply in direct messages.', 'hint'));
     }
-
-    const revealSection = node('details', undefined, 'divider reveal-section');
-    revealSection.id = 'intro-reveal-section';
-    const hasActivity = Boolean(state.has_req_deposit || state.has_resp_deposit || state.committed);
-    revealSection.open = !isDirect || hasActivity;
-    const summaryLabel = state.committed ? 'Exchange real contact (double opt-in · Committed)'
-      : hasActivity ? 'Exchange real contact (double opt-in · In progress)'
-        : 'Exchange real contact (double opt-in)';
-    revealSection.append(node('summary', summaryLabel));
-    const revealBody = node('div', undefined, 'details-body');
-    if (data) {
-      renderRevealControls(revealBody, { service, epoch, data, state, title: current.title, peerAuthor });
-    } else {
-      revealBody.append(node('p', 'Once ' + peerLabel + ' replies, you can start a double-opt-in contact exchange here.', 'hint'));
-    }
-    revealSection.append(revealBody);
-    introDetail.append(revealSection);
   }
 
   async function loadPolls() {
@@ -1067,9 +1116,21 @@ export function communityUi(config, changeBusy, refreshMembership) {
   byId('refresh-board').addEventListener('click', () => void run(loadBoard, 'Refreshing board…'));
   byId('refresh-intro').addEventListener('click', () => void run(loadIntroductions, 'Refreshing introductions…'));
   byId('refresh-polls').addEventListener('click', () => void run(loadPolls, 'Refreshing tallies…'));
+  function toggleCompose(force) {
+    const panel = byId('compose-panel');
+    const toggle = byId('toggle-compose');
+    if (!panel || !toggle) return;
+    const open = force === undefined ? panel.hidden : force;
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) byId('new-post')?.elements?.title?.focus();
+  }
+  byId('toggle-compose')?.addEventListener('click', () => toggleCompose());
+  byId('close-compose')?.addEventListener('click', () => toggleCompose(false));
   onSubmit(byId('new-post'), async ({ category, title, body, attribution }) => {
     if (!client) throw new Error('Board access is unavailable');
     await client.postBoard({ category, title: title.trim(), body: body.trim(), attribution });
+    toggleCompose(false);
     await loadBoard();
   }, 'Generating post proof…', 'Post published.');
   onSubmit(byId('new-poll'), async ({ question, options }) => {
@@ -1149,8 +1210,15 @@ export function communityUi(config, changeBusy, refreshMembership) {
       clearPendingG();
       if (isTypingTarget(event.target)) {
         const composerHost = event.target.closest('.inline-composer');
+        const insideBoardCompose = Boolean(event.target.closest('#compose-panel'));
         event.target.blur();
         if (composerHost) composerHost.replaceChildren();
+        if (insideBoardCompose) toggleCompose(false);
+        return;
+      }
+      const compose = byId('compose-panel');
+      if (compose && !compose.hidden) {
+        toggleCompose(false);
         return;
       }
       const panel = byId('board-shortcuts');
@@ -1246,7 +1314,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       }
       case 'n':
         event.preventDefault();
-        byId('new-post')?.elements?.title?.focus();
+        toggleCompose(true);
         break;
       case 'R':
         event.preventDefault();
@@ -1310,6 +1378,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       cursorKey = undefined;
       pendingCursorAction = undefined;
       clearPendingG();
+      toggleCompose(false);
       toggleShortcuts(false);
       replies = [];
       pollVersion = '';
@@ -1370,6 +1439,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       cursorKey = undefined;
       pendingCursorAction = undefined;
       clearPendingG();
+      toggleCompose(false);
       toggleShortcuts(false);
       replies = [];
       pollVersion = '';

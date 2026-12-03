@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0b0c0e">
+  <meta name="theme-color" content="#080f11">
   <meta name="referrer" content="no-referrer">
   <title>Member · Proxeny</title>
   <link rel="stylesheet" href="./style.css">
@@ -12,242 +12,397 @@
   <script type="module" src="./member.js"></script>
 </head>
 <body>
-  <header class="site-header"><div class="shell masthead">
-    <span class="brand"><span class="mark" aria-hidden="true"></span>Proxeny</span>
-    <span class="site-role">Member</span>
-  </div></header>
-  <main class="shell">
-    <div class="hero">
-      <div><img id="community-image" class="brand-image" alt="" hidden><h1 id="community">Community membership</h1><p id="tagline" hidden></p><p>Your recovery phrase unlocks membership on this device.</p></div>
-      <span id="badge" class="badge" role="status">Locked</span>
-    </div>
-    <p id="message" class="notice" role="status" hidden></p>
-    <div class="member-bar">
+  <header class="site-header">
+    <div class="rail-inner">
+      <div class="brand">
+        <span class="mark" aria-hidden="true"></span>
+        <img id="community-image" class="brand-image" alt="" hidden>
+        <div class="brand-text">
+          <h1 id="community" class="brand-name">Community membership</h1>
+          <span class="brand-proto">Proxeny</span>
+        </div>
+      </div>
+
       <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
-        <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true">Membership</button>
-        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1">Board</button>
-        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1">Messages</button>
-        <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1">Polls</button>
-        <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden>Admin</button>
+        <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true"><span class="nav-num">1</span> Membership</button>
+        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Board</button>
+        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Messages</button>
+        <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Polls</button>
+        <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Admin</button>
       </nav>
-      <button id="lock" type="button" class="secondary compact" hidden>Lock</button>
+
+      <div class="rail-controls">
+        <button id="theme-toggle" type="button" class="ghost compact" aria-label="Toggle color theme">Light</button>
+        <button id="lock" type="button" class="ghost compact" hidden>Lock</button>
+      </div>
     </div>
+  </header>
+
+  <div class="telemetry">
+    <div class="telemetry-inner">
+      <div class="telemetry-group">
+        <span id="badge" class="badge neutral" role="status">Locked</span>
+        <span id="tagline" class="telemetry-tagline" hidden></span>
+      </div>
+      <div class="telemetry-group">
+        <span id="telemetry-handle" class="telemetry-handle" hidden></span>
+      </div>
+    </div>
+  </div>
+
+  <main class="shell">
+    <p id="message" class="notice" role="status" hidden></p>
     <p id="community-status" class="notice" role="status" hidden></p>
     <p id="admin-invite-banner" class="notice" role="status" hidden>Admin invitation detected — unlock your membership to activate admin access.</p>
-    <div class="layout" id="membership-panel" role="tabpanel" aria-labelledby="tab-membership">
-      <div class="feed">
-        <section class="card" id="access">
-          <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
-          <h2>Unlock membership</h2>
-          <form id="restore">
-            <label for="phrase">12-word recovery phrase</label>
-            <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
-            <div class="actions"><button type="submit" disabled>Restore phrase</button><button type="button" id="generate" class="secondary" disabled>Generate a phrase</button></div>
-          </form>
-          <div id="backup" hidden>
-            <p>Write down or copy these 12 words, then hide them and re-enter the phrase.</p>
-            <ol id="words" class="words"></ol>
-            <div class="actions">
-              <button id="copy-phrase" type="button" class="secondary">Copy phrase</button>
-              <button id="confirm" type="button">Hide words and confirm</button>
-            </div>
-          </div>
-          <form id="unlock" class="divider" hidden>
-            <label for="unlock-passphrase">Device passphrase</label>
-            <input type="password" id="unlock-passphrase" required autocomplete="current-password">
-            <div class="actions"><button type="submit" class="secondary">Unlock saved membership</button></div>
-          </form>
-        </section>
-        <section class="card" id="persona-card" hidden>
-          <h2>Community handle</h2>
-          <div id="persona-bar" class="stack" aria-live="polite"></div>
-        </section>
-        <section class="card" id="identity" hidden>
-          <h2>Directory identity</h2>
-          <div id="manual-onboarding">
-            <label for="auth-key">Onboarding public key</label>
-            <div class="input-action"><input id="auth-key" class="mono" readonly><button id="copy" type="button" class="secondary">Copy</button></div>
-            <p class="hint">For manual registration, share this public key with a registrar.</p>
-          </div>
-          <div class="field-row"><span class="muted">Directory pseudonym</span><code id="pseudonym">Awaiting registration</code></div>
-          <form id="save" class="divider">
-            <label for="save-passphrase">Save on this device <span class="muted">(optional)</span></label>
-            <input id="save-passphrase" type="password" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
-            <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
-          </form>
-        </section>
+
+    <!-- 01 // MEMBERSHIP -->
+    <div id="membership-panel" role="tabpanel" aria-labelledby="tab-membership">
+      <div class="view-head">
+        <div>
+          <span class="eyebrow">01 // Identity &amp; Epochs</span>
+          <h2>Membership</h2>
+        </div>
+        <div class="view-actions">
+          <span id="active-epoch" class="eyebrow"></span>
+        </div>
       </div>
-      <section class="card">
-        <div class="section-heading"><h2>Epoch history</h2><span id="active-epoch" class="muted"></span></div>
-        <p id="history-empty" class="hint">Unlock to verify signed checkpoints and check your inclusion.</p>
-        <ul id="history" class="history"></ul>
-        <div class="actions"><button type="button" id="renew" disabled>Enroll or renew</button></div>
-        <p id="pin-note" class="hint" hidden></p>
-      </section>
-    </div>
-    <div class="layout" id="board-panel" role="tabpanel" aria-labelledby="tab-board" hidden>
-      <section class="card community-feed">
-        <div class="section-heading">
-          <h2>Community board</h2>
-          <div class="section-actions">
-            <button id="toggle-shortcuts" type="button" class="secondary compact" aria-expanded="false" aria-controls="board-shortcuts" title="Keyboard shortcuts (?)">?</button>
-            <button id="refresh-board" type="button" class="secondary compact">Refresh</button>
-          </div>
-        </div>
-        <div id="board-shortcuts" class="shortcuts-panel muted" hidden>
-          <code>j</code>/<code>k</code> move · <code>o</code>/<code>Enter</code> toggle · <code>h</code> collapse · <code>r</code> reply · <code>e</code> edit · <code>n</code> new post · <code>gg</code>/<code>G</code> top/bottom · <code>R</code> refresh · <code>1</code>–<code>4</code> tabs · <code>Esc</code> close
-        </div>
-        <div id="category-filters" class="filters" aria-label="Filter by category"></div>
-        <div id="board-posts" class="board-outline" aria-label="Board discussions"></div>
-      </section>
-      <div class="feed">
-        <section class="card">
-          <h2>Post to board</h2>
-          <form id="new-post" class="stack">
-            <div>
-              <div class="field-header">
-                <label for="post-attribution">Attribution</label>
-                <button id="manage-handle" type="button" class="secondary compact">Manage handle</button>
+
+      <div class="panel-grid">
+        <div class="panel-stack">
+          <section class="card" id="access">
+            <div class="panel-head"><h3>Unlock membership</h3></div>
+            <div class="panel-body">
+              <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
+              <p class="hint">Your recovery phrase unlocks membership on this device.</p>
+              <form id="restore" class="stack">
+                <label for="phrase">12-word recovery phrase
+                  <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
+                </label>
+                <div class="actions">
+                  <button type="submit" disabled>Restore phrase</button>
+                  <button type="button" id="generate" class="secondary" disabled>Generate a phrase</button>
+                </div>
+              </form>
+              <div id="backup" hidden>
+                <p class="hint">Write down or copy these 12 words, then hide them and re-enter the phrase.</p>
+                <ol id="words" class="words"></ol>
+                <div class="actions">
+                  <button id="copy-phrase" type="button" class="secondary">Copy phrase</button>
+                  <button id="confirm" type="button">Hide words and confirm</button>
+                </div>
               </div>
-              <select name="attribution" id="post-attribution">
-                <option value="anonymous">Post anonymously</option>
-              </select>
+              <form id="unlock" class="stack divider" hidden>
+                <label for="unlock-passphrase">Device passphrase
+                  <input type="password" id="unlock-passphrase" required autocomplete="current-password">
+                </label>
+                <div class="actions"><button type="submit" class="secondary">Unlock saved membership</button></div>
+              </form>
             </div>
-            <label>Category <select name="category" required></select></label>
-            <label>Title <input name="title" maxlength="160" required></label>
-            <label>Post <textarea name="body" rows="4" required></textarea></label>
-            <button type="submit" disabled>Publish encrypted post</button>
-          </form>
-        </section>
+          </section>
+
+          <section class="card" id="persona-card" hidden>
+            <div class="panel-head"><h3>Community handle</h3></div>
+            <div class="panel-body">
+              <div id="persona-bar" class="stack" aria-live="polite"></div>
+            </div>
+          </section>
+
+          <section class="card" id="identity" hidden>
+            <div class="panel-head"><h3>Directory identity</h3></div>
+            <div class="panel-body">
+              <div id="manual-onboarding">
+                <label for="auth-key">Onboarding public key</label>
+                <div class="input-action">
+                  <input id="auth-key" class="mono" readonly>
+                  <button id="copy" type="button" class="secondary">Copy</button>
+                </div>
+                <p class="hint">For manual registration, share this public key with a registrar.</p>
+              </div>
+              <div class="field-row">
+                <span class="eyebrow">Directory pseudonym</span>
+                <code id="pseudonym">Awaiting registration</code>
+              </div>
+              <form id="save" class="stack divider">
+                <label for="save-passphrase">Save on this device (optional)
+                  <input type="password" id="save-passphrase" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
+                </label>
+                <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
+              </form>
+            </div>
+          </section>
+        </div>
+
         <section class="card">
-          <h2>Responses to your posts</h2>
-          <div id="board-responses" class="feed"></div>
+          <div class="panel-head"><h3>Epoch history</h3></div>
+          <div class="panel-body">
+            <p id="history-empty" class="hint">Unlock to verify signed checkpoints and check your inclusion.</p>
+            <ul id="history" class="history"></ul>
+            <div class="actions"><button type="button" id="renew" disabled>Enroll or renew</button></div>
+            <p id="pin-note" class="hint" hidden></p>
+          </div>
         </section>
       </div>
     </div>
-    <div class="layout" id="introductions-panel" role="tabpanel" aria-labelledby="tab-introductions" hidden>
-      <section class="card wide">
-        <div class="section-heading">
+
+    <!-- 02 // BOARD (Full-width outline, summoned composer) -->
+    <div id="board-panel" role="tabpanel" aria-labelledby="tab-board" hidden>
+      <div class="view-head">
+        <div>
+          <span class="eyebrow">02 // Encrypted Discussions</span>
+          <h2>Community board</h2>
+        </div>
+        <div class="view-actions">
+          <button id="toggle-compose" type="button" aria-expanded="false" aria-controls="compose-panel">+ New post</button>
+          <button id="manage-handle" type="button" class="ghost compact">Manage handle</button>
+          <button id="toggle-shortcuts" type="button" class="ghost compact" aria-expanded="false" aria-controls="board-shortcuts" title="Keyboard shortcuts (?)">? Keys</button>
+          <button id="refresh-board" type="button" class="ghost compact">Refresh</button>
+        </div>
+      </div>
+
+      <div class="board-stack">
+        <div id="board-shortcuts" class="shortcuts-drawer" hidden>
+          <code>j</code>/<code>k</code> move · <code>o</code>/<code>Enter</code> toggle · <code>h</code> collapse · <code>r</code> reply · <code>e</code> edit · <code>n</code> new post · <code>gg</code>/<code>G</code> top/bottom · <code>R</code> refresh · <code>1</code>–<code>5</code> tabs · <code>Esc</code> close
+        </div>
+
+        <section id="compose-panel" class="compose-panel" hidden>
+          <div class="panel-head">
+            <h3>New encrypted post</h3>
+            <button id="close-compose" type="button" class="ghost compact">Close</button>
+          </div>
+          <div class="panel-body">
+            <form id="new-post" class="stack">
+              <div class="compose-grid">
+                <label>Title <input name="title" maxlength="160" required placeholder="Clear, scannable subject line"></label>
+                <label>Category <select name="category" required></select></label>
+              </div>
+              <label for="post-attribution">Attribution
+                <select name="attribution" id="post-attribution">
+                  <option value="anonymous">Post anonymously</option>
+                </select>
+              </label>
+              <label>Post <textarea name="body" rows="4" required placeholder="Encrypted with the epoch board key before leaving this device…"></textarea></label>
+              <div class="actions">
+                <button type="submit" disabled>Publish encrypted post</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <div class="filter-bar">
+          <div id="category-filters" class="filters" aria-label="Filter by category"></div>
+        </div>
+
+        <section class="board-frame">
+          <div class="board-head" aria-hidden="true">
+            <span class="eyebrow">Subject</span>
+            <span class="eyebrow">Category · Author</span>
+          </div>
+          <div id="board-posts" class="board-outline" aria-label="Board discussions"></div>
+        </section>
+
+        <section class="card">
+          <div class="panel-head"><h3>Responses to your posts</h3></div>
+          <div class="panel-body">
+            <div id="board-responses" class="feed"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- 03 // MESSAGES (Precision split console) -->
+    <div id="introductions-panel" role="tabpanel" aria-labelledby="tab-introductions" hidden>
+      <div class="view-head">
+        <div>
+          <span class="eyebrow">03 // End-to-End Encrypted</span>
           <h2>Messages</h2>
-          <div class="section-actions">
-            <button id="toggle-ignored" type="button" class="secondary compact" hidden>Show ignored</button>
-            <button id="refresh-intro" type="button" class="secondary compact">Refresh</button>
-          </div>
         </div>
-        <div class="messages-split">
+        <div class="view-actions">
+          <button id="toggle-ignored" type="button" class="ghost compact" hidden>Show ignored</button>
+          <button id="refresh-intro" type="button" class="ghost compact">Refresh</button>
+        </div>
+      </div>
+
+      <div class="messages-shell">
+        <aside class="msg-rail">
+          <div class="rail-section-head">
+            <span class="eyebrow">Conversations</span>
+          </div>
           <ul id="intro-list" class="intro-list" aria-label="Conversations"></ul>
-          <div id="intro-detail" class="messages-detail"></div>
-        </div>
-      </section>
-      <section class="card wide" id="contacts-card">
-        <div class="section-heading">
-          <h2>Saved contacts</h2>
-          <span id="contacts-count" class="badge">0 contacts</span>
-        </div>
-        <p class="hint">Saved @handles for quick direct messages, encrypted on this device. Real-world contact details are never stored here.</p>
-        <div id="contacts-list" class="feed"></div>
-      </section>
+
+          <section class="saved-handles" id="contacts-card">
+            <div class="rail-section-head">
+              <span class="eyebrow">Saved contacts</span>
+              <span id="contacts-count" class="badge neutral">0 contacts</span>
+            </div>
+            <div id="contacts-list" class="feed"></div>
+            <p class="hint">Saved @handles for quick direct messages, encrypted on this device. Real-world contact details are never stored here.</p>
+          </section>
+        </aside>
+
+        <section id="intro-detail" class="messages-detail"></section>
+      </div>
     </div>
-    <div class="layout" id="polls-panel" role="tabpanel" aria-labelledby="tab-polls" hidden>
-      <section class="card community-feed">
-        <div class="section-heading"><h2>Community polls</h2><button id="refresh-polls" type="button" class="secondary compact">Refresh</button></div>
-        <div id="poll-list" class="feed"></div>
-      </section>
-      <section class="card">
-        <h2>New poll</h2>
-        <form id="new-poll" class="stack">
-          <label>Question <input name="question" required></label>
-          <label>Options <textarea name="options" rows="5" placeholder="One option per line" required></textarea></label>
-          <button type="submit" disabled>Publish encrypted poll</button>
-        </form>
-      </section>
-    </div>
-    <div class="layout" id="admin-panel" role="tabpanel" aria-labelledby="tab-admin" hidden>
-      <section class="card">
-        <div class="section-heading"><h2>Setup &amp; epoch controls</h2><button id="admin-refresh" type="button" class="secondary compact">Refresh</button></div>
-        <div class="field-row"><span>Deployment</span><code id="admin-deployment">—</code></div>
-        <div class="field-row"><span>Epoch</span><span id="admin-epoch" class="badge">Loading epoch</span></div>
-        <div class="field-row"><span>Active epoch pool</span><span id="admin-counts" class="muted">—</span></div>
-        <details><summary>Steward public key</summary><code id="admin-public-key" class="wrap">—</code></details>
-        <div class="actions">
-          <button id="admin-open" type="button">Open Next Epoch &amp; Sync Key to Coordinator</button>
-          <button id="admin-seal" type="button" class="secondary" disabled>Trigger Coordinator Seal</button>
+
+    <!-- 04 // POLLS -->
+    <div id="polls-panel" role="tabpanel" aria-labelledby="tab-polls" hidden>
+      <div class="view-head">
+        <div>
+          <span class="eyebrow">04 // Anonymous Tallies</span>
+          <h2>Community polls</h2>
         </div>
-        <div id="admin-epoch-confirm" class="actions inline-confirmation"></div>
-      </section>
-      <section class="card">
-        <h2>Onboarding registrar</h2>
-        <form id="admin-onboard" class="stack">
-          <label>Person reference <input name="person_ref" maxlength="256" required placeholder="e.g. Alice" autocomplete="off"></label>
-          <label>Member public key <input name="auth_pubkey" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste the member’s 64-character key"></label>
-          <button type="submit">Encrypt and register</button>
-        </form>
-      </section>
-      <section class="card wide" id="admin-invites-card">
-        <h2>Bearer invites &amp; QR cards</h2>
-        <form id="admin-mint-invites" class="admin-form-grid">
-          <label>Invite count <input name="count" type="number" min="1" max="200" value="20" required></label>
-          <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="8760" value="168" required></label>
-          <button type="submit">Mint invite batch</button>
-        </form>
-        <div id="admin-minted-batch" hidden>
-          <p class="hint">Raw codes are shown once and never stored on the server. Print or download before clearing or leaving this page. Each card admits one member.</p>
-          <div class="actions">
-            <button id="admin-print" type="button">Print QR sheet</button>
-            <button id="admin-download-invites" type="button" class="secondary">Download URLs (.txt)</button>
-            <button id="admin-clear-invites" type="button" class="secondary">Clear minted codes</button>
+        <div class="view-actions">
+          <button id="refresh-polls" type="button" class="ghost compact">Refresh</button>
+        </div>
+      </div>
+
+      <div class="panel-grid polls-grid">
+        <section class="card">
+          <div class="panel-head"><h3>Active polls</h3></div>
+          <div class="panel-body">
+            <div id="poll-list" class="feed"></div>
           </div>
-          <div id="admin-qr-cards" class="qr-cards"></div>
+        </section>
+
+        <section class="card">
+          <div class="panel-head"><h3>New poll</h3></div>
+          <div class="panel-body">
+            <form id="new-poll" class="stack">
+              <label>Question <input name="question" required></label>
+              <label>Options <textarea name="options" rows="5" placeholder="One option per line" required></textarea></label>
+              <button type="submit" disabled>Publish encrypted poll</button>
+            </form>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- 05 // ADMIN (Direct children kept flat for 3-column QR print CSS) -->
+    <div class="panel-grid" id="admin-panel" role="tabpanel" aria-labelledby="tab-admin" hidden>
+      <div class="view-head wide">
+        <div>
+          <span class="eyebrow">05 // Steward Console</span>
+          <h2>Administration</h2>
         </div>
-        <div id="admin-invite-confirm" class="actions inline-confirmation"></div>
-        <div class="table-scroll"><table>
-          <thead><tr><th scope="col">Batch</th><th scope="col">Expires</th><th scope="col">Open</th><th scope="col">Claimed</th><th scope="col">Revoked</th><th scope="col">Action</th></tr></thead>
-          <tbody id="admin-batches"></tbody>
-        </table></div>
-      </section>
+        <div class="view-actions">
+          <button id="admin-refresh" type="button" class="ghost compact">Refresh</button>
+        </div>
+      </div>
+
       <section class="card">
-        <h2>Admins</h2>
-        <div id="admin-members" class="feed"></div>
-        <div id="admin-member-confirm" class="actions inline-confirmation"></div>
-        <form id="admin-mint-grant" class="stack divider">
-          <label>Label (optional) <input name="label" maxlength="64" placeholder="e.g. Backup admin"></label>
-          <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="720" value="48" required></label>
-          <button type="submit">Mint Admin Promotion Link</button>
-        </form>
-        <div id="admin-promotion-result" class="stack divider" hidden>
-          <label>Promotion link <input id="admin-promotion-link" class="mono" readonly></label>
-          <div class="actions"><button id="admin-copy-link" type="button" class="secondary">Copy link</button></div>
+        <div class="panel-head"><h3>Setup &amp; epoch controls</h3></div>
+        <div class="panel-body">
+          <div class="field-row"><span class="eyebrow">Deployment</span><code id="admin-deployment">—</code></div>
+          <div class="field-row"><span class="eyebrow">Epoch</span><span id="admin-epoch" class="badge">Loading epoch</span></div>
+          <div class="field-row"><span class="eyebrow">Active epoch pool</span><span id="admin-counts" class="muted mono">—</span></div>
+          <details><summary>Steward public key</summary><code id="admin-public-key" class="wrap">—</code></details>
+          <div class="actions">
+            <button id="admin-open" type="button">Open Next Epoch &amp; Sync Key to Coordinator</button>
+            <button id="admin-seal" type="button" class="secondary" disabled>Trigger Coordinator Seal</button>
+          </div>
+          <div id="admin-epoch-confirm" class="actions inline-confirmation"></div>
         </div>
       </section>
+
       <section class="card">
-        <h2>Moderators</h2>
-        <p id="admin-mod-note" class="hint"></p>
-        <div id="admin-moderators" class="feed"></div>
-        <div id="admin-mod-confirm" class="actions inline-confirmation"></div>
-        <details class="divider"><summary>Hide by ID</summary>
-          <form id="admin-hide" class="stack details-body">
-            <label>Object type <select name="object_type"><option value="board_post">Board post</option><option value="board_comment">Board comment</option><option value="poll">Poll</option></select></label>
-            <label>Object ID <input name="object_id" class="mono" pattern="[0-9a-fA-F]{32}" minlength="32" maxlength="32" required spellcheck="false" autocomplete="off"></label>
-            <button type="submit" class="danger">Hide</button>
+        <div class="panel-head"><h3>Onboarding registrar</h3></div>
+        <div class="panel-body">
+          <form id="admin-onboard" class="stack">
+            <label>Person reference <input name="person_ref" maxlength="256" required placeholder="e.g. Alice" autocomplete="off"></label>
+            <label>Member public key <input name="auth_pubkey" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste the member’s 64-character key"></label>
+            <button type="submit">Encrypt and register</button>
           </form>
-        </details>
-      </section>
-      <section class="card wide">
-        <div class="section-heading"><h2>Standing Directory</h2><span id="admin-member-count" class="badge">0 members</span></div>
-        <div class="table-scroll"><table>
-          <thead><tr><th scope="col">Pseudonym</th><th scope="col">Public key</th><th scope="col">Standing</th><th scope="col">Issued epochs</th></tr></thead>
-          <tbody id="admin-directory"></tbody>
-        </table></div>
-      </section>
-      <section class="card wide">
-        <div class="section-heading"><h2>Steward quorum</h2><span class="badge" id="admin-quorum-count">Loading quorum</span></div>
-        <p class="hint" id="admin-quorum-hint">Loading steward policy…</p>
-        <fieldset id="admin-shares" class="shares"><legend class="sr-only">Demo steward shares</legend></fieldset>
-        <div class="actions">
-          <button type="button" id="admin-decrypt" disabled>Decrypt escrow records</button>
-          <button type="button" id="admin-clear" class="secondary" disabled>Clear decrypted records</button>
         </div>
-        <ul id="admin-revealed" class="history" aria-live="polite"></ul>
+      </section>
+
+      <section class="card wide" id="admin-invites-card">
+        <div class="panel-head"><h3>Bearer invites &amp; QR cards</h3></div>
+        <div class="panel-body">
+          <form id="admin-mint-invites" class="admin-form-grid">
+            <label>Invite count <input name="count" type="number" min="1" max="200" value="20" required></label>
+            <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="8760" value="168" required></label>
+            <button type="submit">Mint invite batch</button>
+          </form>
+          <div id="admin-minted-batch" hidden>
+            <p class="hint">Raw codes are shown once and never stored on the server. Print or download before clearing or leaving this page. Each card admits one member.</p>
+            <div class="actions">
+              <button id="admin-print" type="button">Print QR sheet</button>
+              <button id="admin-download-invites" type="button" class="secondary">Download URLs (.txt)</button>
+              <button id="admin-clear-invites" type="button" class="secondary">Clear minted codes</button>
+            </div>
+            <div id="admin-qr-cards" class="qr-cards"></div>
+          </div>
+          <div id="admin-invite-confirm" class="actions inline-confirmation"></div>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th scope="col">Batch</th><th scope="col">Expires</th><th scope="col">Open</th><th scope="col">Claimed</th><th scope="col">Revoked</th><th scope="col">Action</th></tr></thead>
+              <tbody id="admin-batches"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="panel-head"><h3>Admins</h3></div>
+        <div class="panel-body">
+          <div id="admin-members" class="feed"></div>
+          <div id="admin-member-confirm" class="actions inline-confirmation"></div>
+          <form id="admin-mint-grant" class="stack divider">
+            <label>Label (optional) <input name="label" maxlength="64" placeholder="e.g. Backup admin"></label>
+            <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="720" value="48" required></label>
+            <button type="submit">Mint Admin Promotion Link</button>
+          </form>
+          <div id="admin-promotion-result" class="stack divider" hidden>
+            <label>Promotion link <input id="admin-promotion-link" class="mono" readonly></label>
+            <div class="actions"><button id="admin-copy-link" type="button" class="secondary">Copy link</button></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="panel-head"><h3>Moderators</h3></div>
+        <div class="panel-body">
+          <p id="admin-mod-note" class="hint"></p>
+          <div id="admin-moderators" class="feed"></div>
+          <div id="admin-mod-confirm" class="actions inline-confirmation"></div>
+          <details class="divider"><summary>Hide by ID</summary>
+            <form id="admin-hide" class="stack details-body">
+              <label>Object type <select name="object_type"><option value="board_post">Board post</option><option value="board_comment">Board comment</option><option value="poll">Poll</option></select></label>
+              <label>Object ID <input name="object_id" class="mono" pattern="[0-9a-fA-F]{32}" minlength="32" maxlength="32" required spellcheck="false" autocomplete="off"></label>
+              <button type="submit" class="danger">Hide</button>
+            </form>
+          </details>
+        </div>
+      </section>
+
+      <section class="card wide">
+        <div class="panel-head">
+          <h3>Standing Directory</h3>
+          <span id="admin-member-count" class="badge neutral">0 members</span>
+        </div>
+        <div class="panel-body">
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th scope="col">Pseudonym</th><th scope="col">Public key</th><th scope="col">Standing</th><th scope="col">Issued epochs</th></tr></thead>
+              <tbody id="admin-directory"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="card wide">
+        <div class="panel-head">
+          <h3>Steward quorum</h3>
+          <span class="badge neutral" id="admin-quorum-count">Loading quorum</span>
+        </div>
+        <div class="panel-body">
+          <p class="hint" id="admin-quorum-hint">Loading steward policy…</p>
+          <fieldset id="admin-shares" class="shares"><legend class="sr-only">Demo steward shares</legend></fieldset>
+          <div class="actions">
+            <button type="button" id="admin-decrypt" disabled>Decrypt escrow records</button>
+            <button type="button" id="admin-clear" class="secondary" disabled>Clear decrypted records</button>
+          </div>
+          <ul id="admin-revealed" class="history" aria-live="polite"></ul>
+        </div>
       </section>
     </div>
   </main>
