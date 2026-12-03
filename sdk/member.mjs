@@ -82,6 +82,20 @@ export async function lookupMember(config, entropy, fetcher) {
     seed.fill(0);
   }
 }
+export function parseEpochKeysMap(raw, activeEpoch, activeBoardKey) {
+  const result = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
+      if (!/^[1-9]\d*$/u.test(key)) continue;
+      const num = Number(key);
+      if (!Number.isSafeInteger(num) || num > activeEpoch) continue;
+      if (!isHex(value, 32)) continue;
+      result[key] = value;
+    }
+  }
+  result[String(activeEpoch)] = activeBoardKey;
+  return result;
+}
 export async function issueMember(config, manifest, entropy, pseudonym, fetcher) {
   const { active_epoch: epoch, D } = manifest;
   const { spki, key_id } = manifest.epochs[epoch - 1];
@@ -91,19 +105,25 @@ export async function issueMember(config, manifest, entropy, pseudonym, fetcher)
   const { seed } = directoryIdentity(entropy, D);
   const auth_sig = signValue(seed, request);
   seed.fill(0);
-  const { blind_sig, board_key, handle_salt } = await api(config.directoryUrl, '/api/directory/issue', { request, auth_sig }, fetcher);
+  const { blind_sig, board_key, epoch_keys, handle_salt } = await api(config.directoryUrl, '/api/directory/issue', { request, auth_sig }, fetcher);
   requireValue(isHex(board_key, 32), 'Invalid epoch board key');
   requireValue(isHex(handle_salt, 32), 'Invalid handle salt');
   const token_sig = await unblindRenewal(blinded, blind_sig, key);
-  return { token_msg: blinded.token_msg, token_sig, board_key, handle_salt };
+  return {
+    token_msg: blinded.token_msg,
+    token_sig,
+    board_key,
+    epoch_keys: parseEpochKeysMap(epoch_keys, epoch, board_key),
+    handle_salt,
+  };
 }
 export async function enrollMember(config, manifest, entropy, pseudonym, fetcher) {
   const { active_epoch: epoch, D } = manifest;
-  const { token_msg, token_sig, board_key, handle_salt } = await issueMember(config, manifest, entropy, pseudonym, fetcher);
+  const { token_msg, token_sig, board_key, epoch_keys, handle_salt } = await issueMember(config, manifest, entropy, pseudonym, fetcher);
   const result = await api(coordinatorEndpoint(config.coordinatorUrl, '/redeem'), '', {
     epoch, token_msg, token_sig, commitment: membershipCommitment(entropy, D, epoch),
   }, fetcher);
-  return { ...result, board_key, handle_salt };
+  return { ...result, board_key, epoch_keys, handle_salt };
 }
 export async function checkMembership(config, manifest, entropy, epoch, pin, fetcher) {
   const snapshot = await api(coordinatorEndpoint(config.coordinatorUrl, '/epochs/' + epoch + '/snapshot'), '', undefined, fetcher);

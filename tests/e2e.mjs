@@ -786,7 +786,7 @@ try {
   communitySecrets.push(question, ...options);
   const { poll_id } = await aliceCommunity.createPoll(question, options);
   assert(await verifyProof(requests.get('/v1/polls').proof));
-  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, tallies: [0, 0], total_votes: 0 }]);
+  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, epoch: 1, archived: false, tallies: [0, 0], total_votes: 0 }]);
   await aliceCommunity.vote(poll_id, 0);
   const aliceVote = requests.get('/v1/polls/vote');
   assert(await verifyProof(aliceVote.proof));
@@ -801,7 +801,7 @@ try {
   assert.notEqual(aliceVote.proof.nullifier, bobVote.proof.nullifier);
   await assert.rejects(aliceCommunity.vote(poll_id, 1), expectHttp(409, /^Already spent$/u));
   assert.equal(requests.get('/v1/polls/vote').proof.nullifier, aliceVote.proof.nullifier);
-  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, tallies: [1, 1], total_votes: 2 }]);
+  assert.deepEqual(await bobCommunity.polls(), [{ poll_id, question, options, epoch: 1, archived: false, tallies: [1, 1], total_votes: 2 }]);
   assert.equal(coord.query('SELECT COUNT(*) AS n FROM votes').n, 2);
   privacy();
   console.log('Encrypted poll definitions, anonymous votes, stable per-poll nullifiers and live tallies passed');
@@ -1051,6 +1051,17 @@ try {
   for (const post of await coordinator('epochs/1/board')) {
     await steward('hide', { epoch: 1, object_type: 'board', object_id: post.post_id });
   }
+  // Seed one unhidden Epoch 1 post + comment and one Epoch 1 poll to verify multi-epoch rollover continuity.
+  const archivePostFields = { category: config.categories[0], title: 'Epoch 1 archive ladder loan', body: 'Step ladder available to borrow.' };
+  const archiveCommentBody = 'Epoch 1 comment preserved across rollover.';
+  const archivePollQuestion = 'Epoch 1 archive meetup day?';
+  const archivePollOptions = ['Saturday', 'Sunday'];
+  communitySecrets.push(...Object.values(archivePostFields), archiveCommentBody, archivePollQuestion, ...archivePollOptions);
+  const archivePostCreated = await alicePersonas.postBoard(archivePostFields);
+  const archivePostRow = (await alicePersonas.board()).find(post => post.post_id === archivePostCreated.post_id);
+  await alicePersonas.postComment(archivePostRow, { body: archiveCommentBody });
+  const archivePollCreated = await alicePersonas.createPoll(archivePollQuestion, archivePollOptions);
+  await alicePersonas.vote(archivePollCreated.poll_id, 0);
   console.log('Personas: encrypted claims, reserved handles, permanent burns, immediate rotation, mute and anonymous fallback passed');
 
   const escrow = (await steward('escrow')).find(blob => blob.blob_id === bob.escrow.blob_id);
@@ -1120,7 +1131,10 @@ try {
   const excluded = await checkMembership(config, epoch2, bob.entropy, 2, null, memberFetch);
   assert.equal(excluded.included, false);
   assert.equal(excluded.count, 2);
-  const boardKey2 = (await issueMember(config, epoch2, alice.entropy, alice.pseudonym_id, memberFetch)).board_key;
+  const issuedEpoch2 = await issueMember(config, epoch2, alice.entropy, alice.pseudonym_id, memberFetch);
+  const boardKey2 = issuedEpoch2.board_key;
+  assert.equal(issuedEpoch2.epoch_keys['1'], boardKey1);
+  assert.equal(issuedEpoch2.epoch_keys['2'], boardKey2);
   assert.notEqual(boardKey2, boardKey1);
   await assert.rejects(issueMember(config, epoch2, bob.entropy, bob.pseudonym_id, memberFetch), expectHttp(403, /^revoked$/u));
   await assert.rejects(aliceCommunity.editBoard(alicePost, postFields), expectHttp(409, /Epoch is not active/u));
@@ -1161,7 +1175,43 @@ try {
   const directoryRows = await steward('members');
   assert.deepEqual(directoryRows.find(person => person.pseudonym_id === bob.pseudonym_id).issued_epochs, [1]);
   assert.deepEqual(directoryRows.find(person => person.pseudonym_id === carol.pseudonym_id).issued_epochs, [1, 2]);
-  console.log('Epoch 2 cutover, pinned distinct RSA key, independent commitments and Bob’s exclusion passed');
+  const alice2Archive = communityClient(config, epoch2, alice.entropy, boardKey2, communityFetch,
+    { ...personaOptions, archiveKeys: issuedEpoch2.epoch_keys });
+  const archivePosts = await alice2Archive.board();
+  assert(archivePosts.some(post => post.epoch === 2 && !post.archived && post.title === nextPost.title));
+  const archivedEpoch1Post = archivePosts.find(post => post.post_id === archivePostCreated.post_id);
+  assert(archivedEpoch1Post && archivedEpoch1Post.epoch === 1 && archivedEpoch1Post.archived === true,
+    'Epoch 1 posts should roll over into multi-epoch board archive');
+  assert.equal(archivedEpoch1Post.editable, false);
+  assert.equal(archivedEpoch1Post.deletable, false);
+  const beforeCrossEpochComments = await alice2Archive.comments(archivedEpoch1Post);
+  assert.equal(beforeCrossEpochComments.length, 1);
+  assert.equal(beforeCrossEpochComments[0].body, archiveCommentBody);
+  assert.equal(beforeCrossEpochComments[0].epoch, 1);
+  const crossEpochReplyText = 'Cross-epoch follow-up reply in Epoch 2.';
+  communitySecrets.push(crossEpochReplyText);
+  await alice2Archive.postComment(archivedEpoch1Post, { body: crossEpochReplyText });
+  const afterCrossEpochComments = await alice2Archive.comments(archivedEpoch1Post);
+  assert.equal(afterCrossEpochComments.length, 2);
+  assert.equal(afterCrossEpochComments[0].epoch, 1);
+  assert.equal(afterCrossEpochComments[1].body, crossEpochReplyText);
+  assert.equal(afterCrossEpochComments[1].epoch, 2);
+  assert.equal(alice2Archive.postCommentCount(archivedEpoch1Post, await alice2Archive.commentCounts()), 2);
+  const archivePolls = await alice2Archive.polls();
+  const archivedEpoch1Poll = archivePolls.find(poll => poll.poll_id === archivePollCreated.poll_id);
+  assert(archivedEpoch1Poll && archivedEpoch1Poll.epoch === 1 && archivedEpoch1Poll.archived === true,
+    'Epoch 1 polls should roll over as closed archive');
+  assert.deepEqual(archivedEpoch1Poll.tallies, [1, 0]);
+  // Epoch 1 DM history with Bob rolls over into Epoch 2 even after Bob is excluded from Epoch 2.
+  const archiveDms = await alice2Archive.directMessages();
+  const rolledOverBobDm = archiveDms.find(thread => thread.peer.handle === 'slate-beacon');
+  assert(rolledOverBobDm, 'Epoch 1 DM history should roll over into Epoch 2');
+  assert.deepEqual(new Set(rolledOverBobDm.messages.map(m => `${m.epoch}:${m.own}:${m.text}`)),
+    new Set([`1:true:${dmText1}`, `1:false:${dmText2}`]));
+  assert.equal(rolledOverBobDm.intro.epoch, 1);
+  assert.equal((await alice2Archive.status(rolledOverBobDm.intro)).committed, 1);
+
+  console.log('Epoch 2 cutover, pinned distinct RSA key, multi-epoch archive/reply/poll/DM continuity, and Bob’s exclusion passed');
 
   await coord.close();
   services[1] = await startCoordinator({
@@ -1179,12 +1229,12 @@ try {
   const restoredCommunity = communityClient(config, epoch2, restored, restoredKey, communityFetch, personaOptions);
   assert.equal((await restoredCommunity.board())[0].own, true);
   assert.equal((await restoredCommunity.myPersona()).generation, 1);
-  for (const [object_type, object_id, route] of [
-    ['board_post', post_id, 'board'], ['poll', poll_id, 'polls'],
+  for (const [object_type, object_id, route, idField] of [
+    ['board_post', post_id, 'board', 'post_id'], ['poll', poll_id, 'polls', 'poll_id'],
   ]) {
     const hidden = await steward('hide', { epoch: 1, object_type, object_id });
     assert.equal(hidden.hidden, true);
-    assert.deepEqual(await coordinator('epochs/1/' + route), []);
+    assert(!(await coordinator('epochs/1/' + route)).some(row => row[idField] === object_id));
   }
   const invitedCommunity = communityClient(config, epoch2, carol.entropy, boardKey2, communityFetch, personaOptions);
   const invitedPost = { category: 'Mentorship', title: 'Invited member offering feedback', body: 'Bring a draft to discuss.' };

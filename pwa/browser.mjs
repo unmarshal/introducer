@@ -380,20 +380,28 @@ async function refresh(refreshMode) {
       if (persisted) refreshDelay = 60_000;
       badge(status);
       membershipMessage(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
-      if (!boardKeys.has(active) || !handleSalt) {
-        let key = boardKeys.get(active) ?? await awaitCurrent(cachedBoardKey(active, undefined, material));
-        handleSalt ??= await awaitCurrent(cachedHandleSalt(undefined, material));
-        if ((!key || !handleSalt) && member.standing === 'active') {
-          ({ board_key: key, handle_salt: handleSalt } = await awaitCurrent(issueMember(config, manifest, material, member.pseudonym_id)));
-          await awaitCurrent(cachedHandleSalt(handleSalt, material));
-          await awaitCurrent(cachedBoardKey(active, key, material));
+      for (let e = 1; e <= active; e++) {
+        if (!boardKeys.has(e)) {
+          const cached = await awaitCurrent(cachedBoardKey(e, undefined, material));
+          if (cached) boardKeys.set(e, cached);
         }
-        if (key) boardKeys.set(active, key);
+      }
+      handleSalt ??= await awaitCurrent(cachedHandleSalt(undefined, material));
+      const missingKey = Array.from({ length: active }, (_, index) => index + 1).some(e => !boardKeys.has(e));
+      if ((!boardKeys.has(active) || !handleSalt || missingKey) && member.standing === 'active') {
+        const issued = await awaitCurrent(issueMember(config, manifest, material, member.pseudonym_id));
+        handleSalt = issued.handle_salt;
+        await awaitCurrent(cachedHandleSalt(handleSalt, material));
+        for (const [epochStr, keyHex] of Object.entries(issued.epoch_keys)) {
+          const epochNum = Number(epochStr);
+          boardKeys.set(epochNum, keyHex);
+          await awaitCurrent(cachedBoardKey(epochNum, keyHex, material));
+        }
       }
       if (boardKeys.has(active) && communityEpoch !== active) {
         communityEpoch = active;
         const client = communityClient(config, manifest, entropy, boardKeys.get(active), undefined,
-          { handleSalt, membership: () => checkAndPin(manifest, active) });
+          { handleSalt, archiveKeys: boardKeys, membership: () => checkAndPin(manifest, active) });
         community.update(client, active);
       }
     } else if (member.standing === 'unregistered') {
@@ -408,10 +416,13 @@ async function refresh(refreshMode) {
         try {
           const result = await awaitCurrent(enrollMember(config, manifest, material, member.pseudonym_id));
           redemption = result.status;
-          boardKeys.set(active, result.board_key);
           handleSalt = result.handle_salt;
           await awaitCurrent(cachedHandleSalt(handleSalt, material));
-          await awaitCurrent(cachedBoardKey(active, result.board_key, material));
+          for (const [epochStr, keyHex] of Object.entries(result.epoch_keys)) {
+            const epochNum = Number(epochStr);
+            boardKeys.set(epochNum, keyHex);
+            await awaitCurrent(cachedBoardKey(epochNum, keyHex, material));
+          }
         }
         catch (error) {
           if (error instanceof ApiError && error.status === 403 && error.message === 'revoked') {
@@ -423,8 +434,9 @@ async function refresh(refreshMode) {
       }
       if (redemption !== 'accepted' && redemption !== 'already-enrolled') throw new Error('Redemption returned ' + redemption);
       redeemedEpoch = active;
+      refreshDelay = 5_000;
       badge('Awaiting seal · Epoch ' + active);
-      membershipMessage('Redemption received. Membership will appear after the next Coordinator seal.');
+      membershipMessage('Renewing membership for Epoch ' + active + ' automatically — waiting for the next Coordinator seal.');
     }
   } catch (error) {
     if (refreshTask !== task) return;

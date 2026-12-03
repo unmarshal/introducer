@@ -130,7 +130,9 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const second = (await peerClient.board()).find(post => post.title === 'Second exchange');
     await peerClient.respond(second, 'Second private preview');
     await page.locator('#tab-introductions').click();
-    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 2);
+    // Alice has 2 new Epoch 2 post responses plus her rolled-over Epoch 1 DM thread with @slate-beacon.
+    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 3);
+    await page.locator('#intro-list button').filter({ hasText: '@slate-beacon' }).waitFor();
     await page.locator('#intro-detail h3').waitFor();
     const secondIntro = page.locator('#intro-list button').filter({ hasText: 'Second private preview' });
     await secondIntro.click();
@@ -204,7 +206,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await card.locator('.post-toggle').click();
     await card.getByText('[deleted]', { exact: true }).waitFor();
     await card.getByRole('button', { name: 'Open introduction' }).click();
-    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 3);
+    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 4);
     await page.locator('#intro-detail h3').getByText(peerPost.title, { exact: true }).waitFor();
     const saved = await page.evaluate(() => Object.entries(sessionStorage).filter(([key]) => key.startsWith('proxeny-responses:')));
     assert.equal(saved.length, 1);
@@ -214,7 +216,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.reload();
     await page.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     assert.equal(await page.locator('#tab-introductions').getAttribute('aria-selected'), 'true');
-    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 3);
+    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 4);
     await page.locator('#intro-detail h3').waitFor();
     await page.locator('#intro-list button').filter({ hasText: 'Responder' }).click();
     await page.locator('#intro-detail h3').getByText(peerPost.title, { exact: true }).waitFor();
@@ -224,7 +226,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     });
     await page.reload();
     await page.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
-    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 3);
+    await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 4);
     console.log(engine + ': multiple incoming/outgoing introductions, switching, response gating and reload/vault persistence passed');
 
     await aliceClient.createPoll('Choose a workshop format', ['Pair review', 'Group review']);
@@ -658,9 +660,52 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
     await page.screenshot({ path: join(outputDir, 'admin-mobile.png'), fullPage: true });
-    console.log('Chromium: auth-key Admin tab, invites/QR printing, seal, inline Make mod, promotion link redemption, admin Hide and last-admin protection passed');
+    console.log(engine + ': auth-key Admin tab, invites/QR printing, seal, inline Make mod, promotion link redemption, admin Hide and last-admin protection passed');
+
+    // End-to-end zero-intervention Epoch 3 rollover in the browser:
+    // Admin opens Epoch 3 -> Carol auto-enrolls -> Admin seals -> Carol's @patient-kestrel auto-activates
+    // and prior-epoch Board posts, Polls, and DM history remain seamlessly intact & writable across epochs.
+    await page.setViewportSize({ width: 1100, height: 850 });
+    await page.locator('#admin-open').click();
+    await page.locator('#admin-epoch-confirm').getByRole('button', { name: /Open epoch 3|Confirm/u }).click();
+    await page.locator('#admin-epoch').getByText('Active epoch: 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.locator('#tab-membership').click();
+    await newcomer.locator('#renew').click();
+    await newcomer.getByText('Awaiting seal · Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await page.locator('#admin-seal').click();
+    await page.getByText('Epoch sealed.', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.locator('#renew').click();
+    await newcomer.getByText('Renewed in Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    // Existing @patient-kestrel handle activates automatically in Epoch 3 with zero clicks.
+    await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.locator('#tab-board').click();
+    const rolledEpoch1Card = newcomer.locator('#board-posts article').filter({ hasText: 'Epoch 1 archive ladder loan' });
+    await rolledEpoch1Card.waitFor();
+    assert.match(await rolledEpoch1Card.locator('.post-meta').textContent(), /Epoch 1/u);
+    const rolledEpoch2Card = newcomer.locator('#board-posts article').filter({ hasText: 'Invited member offering feedback' });
+    await rolledEpoch2Card.waitFor();
+    assert.match(await rolledEpoch2Card.locator('.post-meta').textContent(), /Epoch 2/u);
+    await newcomer.locator('#tab-polls').click();
+    const rolledEpoch1Poll = newcomer.locator('#poll-list article').filter({ hasText: 'Epoch 1 archive meetup day?' });
+    await rolledEpoch1Poll.waitFor();
+    assert.match(await rolledEpoch1Poll.textContent(), /Epoch 1 · Closed/u);
+    assert.equal(await rolledEpoch1Poll.locator('button').first().isDisabled(), true);
+    await newcomer.locator('#tab-introductions').click();
+    await newcomer.locator('#lock:enabled').waitFor();
+    const rolledDmBtn = newcomer.locator('#intro-list button').filter({ hasText: '@quiet-foundry' }).filter({ hasText: 'Direct' });
+    await rolledDmBtn.waitFor();
+    await rolledDmBtn.click();
+    await newcomer.locator('#chat-messages').getByText('Direct ping from quiet-foundry', { exact: true }).waitFor();
+    await newcomer.locator('#chat-messages').getByText('Reply from patient-kestrel', { exact: true }).waitFor();
+    // Send a new Epoch 3 DM in the same continuous thread even before @quiet-foundry enters Epoch 3.
+    await newcomer.locator('#chat-form textarea').fill('Still rolling smoothly into Epoch 3!');
+    await newcomer.locator('#chat-form button[type=submit]').click();
+    await newcomer.locator('#chat-messages').getByText('Still rolling smoothly into Epoch 3!', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.screenshot({ path: join(outputDir, 'epoch3-rollover-messages.png'), fullPage: true });
+    console.log(engine + ': seamless Epoch 3 rollover (auto-handle activation, rolled-over Board/Polls/DMs, cross-epoch DM send) passed');
+
     assert.deepEqual(errors, []);
-    console.log('Chromium: local moderation decryption, Hide and Hide by ID, clean three-column QR print layout passed');
+    console.log(engine + ': local moderation decryption, Hide and Hide by ID, clean three-column QR print layout passed');
   } finally { await browser.close(); }
 }
 

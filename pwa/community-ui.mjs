@@ -83,6 +83,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let responseStorageKey;
   let dmPeersKey;
   let responded = [];
+  const respondedEpochs = new Map();
   let dmPeers = [];
   let directThreads = [];
   let vault = emptyContactsVault();
@@ -104,6 +105,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let personasByHash = new Map();
   let moderatorHashes = new Set();
   let takenHandles = new Set();
+  const autoActivatedHandles = new Set();
   let rerollAttempt = 0;
   let replies = [];
   let pollVersion = '';
@@ -111,6 +113,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let messagesRefreshInFlight = false;
   let running = false;
   let reloadSelected = false;
+  let reloadIntro = false;
   let unlocked = false;
   let visibleEpoch;
   const voted = new Set();
@@ -203,7 +206,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
       changeBusy(false);
       if (reloadSelected) {
         reloadSelected = false;
+        reloadIntro = false;
         select(selected);
+      } else if (reloadIntro && selected === 'introductions') {
+        reloadIntro = false;
+        void run(loadIntro);
       }
     }
   }
@@ -265,8 +272,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return authorLabel(author) + (moderatorHashes.has(author?.persona_pk_hash) ? ' · Mod' : '');
   }
 
-  function moderationControls(footer, host, { objectType, objectId, author }) {
+  function moderationControls(footer, host, { objectType, objectId, author, objectEpoch = visibleEpoch }) {
     if (!canModerate()) return;
+    if (memberRole !== 'admin' && objectEpoch !== visibleEpoch) return;
     const active = client;
     const actor = persona;
     const refresh = objectType === 'poll' ? loadPolls : loadBoard;
@@ -281,7 +289,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     footer.append(button(objectType === 'poll' ? 'Hide poll' : 'Hide', () => confirm('hide',
       () => memberRole === 'admin'
-        ? admin.adminHide({ epoch: visibleEpoch, objectType, objectId })
+        ? admin.adminHide({ epoch: objectEpoch, objectType, objectId })
         : active.modHide(actor, { objectType, objectId })), 'secondary compact mod-control'));
     if (author?.status !== 'active') return;
     if (memberRole === 'admin') {
@@ -385,15 +393,17 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
   async function rememberRespondedPost(active, postId) {
     responded = parseRespondedPosts([...responded, postId]);
+    if (visibleEpoch) respondedEpochs.set(postId, visibleEpoch);
     if (responseStorageKey) {
       try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
       catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
     }
     if (visibleEpoch) {
       const key = String(visibleEpoch);
+      const epochResponded = parseRespondedPosts([...(vault.responded[key] ?? []), postId]);
       vault = {
         ...vault,
-        responded: { ...vault.responded, [key]: responded },
+        responded: { ...vault.responded, [key]: epochResponded },
       };
       await persistVaultQuietly(active);
     }
@@ -407,9 +417,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     if (visibleEpoch) {
       const key = String(visibleEpoch);
+      const epochPeers = parseDmPeers([...(vault.dmPeers[key] ?? []), peerHash]);
       vault = {
         ...vault,
-        dmPeers: { ...vault.dmPeers, [key]: dmPeers },
+        dmPeers: { ...vault.dmPeers, [key]: epochPeers },
       };
       void persistVaultQuietly(active);
     }
@@ -510,7 +521,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
           await active.deleteComment(comment);
           await loadBoard();
         }, 'reply')));
-        moderationControls(footer, host, { objectType: 'board_comment', objectId: comment.comment_id, author: comment.author });
+        moderationControls(footer, host, {
+          objectType: 'board_comment', objectId: comment.comment_id, author: comment.author,
+          objectEpoch: comment.epoch ?? visibleEpoch,
+        });
         row.append(footer, host);
       }
       rail.append(row);
@@ -552,13 +566,20 @@ export function communityUi(config, changeBusy, refreshMembership) {
       toggle.dataset.cursorKey = itemKey;
       toggle.setAttribute('aria-expanded', String(expanded));
       const title = node('span', undefined, 'post-subject');
-      title.append(node('strong', post.title), node('span', ' (' + (commentCounts[active.threadTag(post.post_id)] ?? 0) + ')', 'muted reply-count'));
-      toggle.append(title, node('span', post.category + ' · ' + moderatedAuthorLabel(post.author), 'post-meta muted'));
+      const count = active.postCommentCount ? active.postCommentCount(post, commentCounts) : (commentCounts[active.threadTag(post.post_id)] ?? 0);
+      title.append(node('strong', post.title), node('span', ' (' + count + ')', 'muted reply-count'));
+      const metaText = [
+        post.category,
+        moderatedAuthorLabel(post.author),
+        ...(post.archived ? ['Epoch ' + post.epoch] : []),
+      ].join(' · ');
+      toggle.append(title, node('span', metaText, 'post-meta muted'));
       card.append(toggle);
       if (expanded) {
         card.append(node('p', post.body, 'outline-body'));
         const footer = node('div', undefined, 'outline-footer');
         footer.append(node('small', [moderatedAuthorLabel(post.author), post.category,
+          ...(post.archived ? ['Epoch ' + post.epoch] : []),
           ...(post.revision > 0 ? ['Edited'] : []), ...(post.own ? ['Your post'] : [])].join(' · '), 'muted'));
         const host = node('div', undefined, 'inline-composer');
         footer.append(button('Reply', () => replyForm(post, null, host)),
@@ -572,7 +593,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
           await loadBoard();
         }, 'post')));
         if (!post.own && responded.includes(post.post_id)) footer.append(button('Open introduction', () => openIntro(post)));
-        moderationControls(footer, host, { objectType: 'board_post', objectId: post.post_id, author: post.author });
+        moderationControls(footer, host, {
+          objectType: 'board_post', objectId: post.post_id, author: post.author,
+          objectEpoch: post.epoch ?? visibleEpoch,
+        });
         card.append(footer, host);
         if (storageNotice) card.append(node('p', storageNotice, 'hint'));
         card.append(renderThread(post));
@@ -693,8 +717,24 @@ export function communityUi(config, changeBusy, refreshMembership) {
   async function loadPersonas() {
     const active = client;
     if (!active) { renderPersona(); return []; }
-    const personas = await active.personas();
-    const nextPersona = await active.myPersona(personas);
+    let personas = await active.personas();
+    let nextPersona = await active.myPersona(personas);
+    if (client !== active) return [];
+    // Seamlessly carry an existing active @handle into a newly opened epoch with zero clicks.
+    if (nextPersona.status === 'active' && !nextPersona.active_in_epoch && visibleEpoch) {
+      const activationKey = visibleEpoch + ':' + nextPersona.persona_pk_hash;
+      if (!autoActivatedHandles.has(activationKey)) {
+        autoActivatedHandles.add(activationKey);
+        try {
+          await active.activatePersona(nextPersona);
+          if (client !== active) return [];
+          personas = await active.personas();
+          nextPersona = await active.myPersona(personas);
+        } catch {
+          // Leave the manual Activate fallback button visible if auto-activation cannot complete.
+        }
+      }
+    }
     const moderators = await active.moderators().catch(() => []);
     if (client !== active) return [];
     moderatorHashes = new Set(moderators);
@@ -772,7 +812,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     await Promise.allSettled(activeEntries.map(async entry => {
       const data = entry.kind === ConversationKind.Direct
         ? entry.intro
-        : active.introduction(entry.post, entry.response);
+        : active.introduction(entry.post, entry.response, respondedEpochs.get(entry.post.post_id));
       if (!data) return;
       const state = await active.status(data).catch(error => {
         if (error.status !== 404) throw error;
@@ -795,10 +835,23 @@ export function communityUi(config, changeBusy, refreshMembership) {
     ]);
     if (client !== active) return;
     vault = loadedVault;
-    const epochKey = visibleEpoch ? String(visibleEpoch) : '';
-    if (epochKey) {
-      responded = parseRespondedPosts([...responded, ...(vault.responded[epochKey] ?? [])]);
-      dmPeers = parseDmPeers([...dmPeers, ...(vault.dmPeers[epochKey] ?? [])]);
+    if (visibleEpoch) {
+      const respondedEntries = Object.entries(vault.responded)
+        .map(([key, ids]) => [Number(key), ids])
+        .filter(([epochNum]) => epochNum <= visibleEpoch)
+        .sort((left, right) => left[0] - right[0]);
+      const vaultResponded = [];
+      for (const [epochNum, ids] of respondedEntries) {
+        for (const id of ids) {
+          vaultResponded.push(id);
+          respondedEpochs.set(id, epochNum);
+        }
+      }
+      const vaultPeers = Object.entries(vault.dmPeers)
+        .filter(([key]) => Number(key) <= visibleEpoch)
+        .flatMap(([, hashes]) => hashes);
+      responded = parseRespondedPosts([...responded, ...vaultResponded]);
+      dmPeers = parseDmPeers([...dmPeers, ...vaultPeers]);
     }
     const discoveryPeers = parseDmPeers([
       ...dmPeers,
@@ -895,12 +948,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const title = node('div', undefined, 'admin-row-meta');
       const handleLabel = live ? moderatedAuthorLabel(live) : '@' + item.handle;
       title.append(node('strong', handleLabel));
-      if (!live || !live.active_in_epoch) {
-        title.append(node('span', 'Not active this epoch', 'muted'));
+      if (!live || live.status !== 'active') {
+        title.append(node('span', !live ? 'Unknown' : live.status === 'burned' ? 'Retired' : 'Muted', 'muted'));
       }
       const actions = node('div', undefined, 'actions');
       const host = node('div', undefined, 'inline-composer');
-      const canMessage = Boolean(live && live.status === 'active' && live.active_in_epoch && !live.own);
+      const canMessage = Boolean(live && live.status === 'active' && !live.own);
       const messageBtn = button('Message', () => {
         const directId = directConversationId(item.persona_pk_hash);
         if (directThreads.some(thread => thread.id === directId)) {
@@ -934,8 +987,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const row = node('li');
       const unread = counts.unreadThreadIds.has(entry.id);
       const control = button('', () => {
-        if (running) return;
         selectedIntroId = entry.id;
+        if (running) {
+          reloadIntro = true;
+          return;
+        }
         void run(loadIntro);
       }, unread ? 'is-unread' : '');
       control.setAttribute('aria-pressed', entry.id === selectedIntroId);
@@ -1080,7 +1136,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     renderDmPeerRows(listHost, composeHost);
     if (selectedDmPeerHash) {
       const selectedPeer = personasByHash.get(selectedDmPeerHash);
-      if (selectedPeer && selectedPeer.status === 'active' && selectedPeer.active_in_epoch) {
+      if (selectedPeer && selectedPeer.status === 'active') {
         renderNewDmCompose(composeHost, selectedPeer);
       }
     }
@@ -1117,7 +1173,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return { own, peer, ownDep, peerDep, ownAcc, peerAcc, committed, acked, stages, currentIndex };
   }
 
-  function renderRevealControls(host, { service, epoch, data, state }) {
+  function renderRevealControls(host, { service, epoch, data, state, isDirect = false, peerLabel = 'the other member' }) {
     const requester = data.role === 'requester';
     const { own, ownDep, peerDep, committed, acked, stages, currentIndex } = revealStages(data, state);
     const bothDeposited = ownDep && peerDep;
@@ -1132,7 +1188,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       grid.append(cell);
     }
     host.append(grid);
-    if (!requester && !state.has_req_deposit) {
+    if (!requester && !state.has_req_deposit && epoch === visibleEpoch) {
       host.append(node('p', 'You can deposit your contact details now, or wait for the other member to deposit first.', 'hint'));
     }
     if (!ownDep && epoch === visibleEpoch && client) {
@@ -1152,8 +1208,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
           await loadIntro();
         }, 'Signing acceptance…', 'Acceptance recorded.')));
       } else {
-        const note = !ownDep ? 'Deposits are closed for this epoch.' :
-          bothDeposited ? 'Waiting for the other member to accept.' : 'Waiting for the other member to deposit.';
+        const note = !ownDep
+          ? (isDirect
+            ? 'Once ' + peerLabel + ' replies in Epoch ' + visibleEpoch + ', you can start a contact exchange here.'
+            : 'Deposits are closed for this epoch.')
+          : bothDeposited ? 'Waiting for the other member to accept.' : 'Waiting for the other member to deposit.';
         host.append(node('p', note, 'hint'));
       }
     } else if (acked) {
@@ -1200,7 +1259,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const peerAuthor = introPeerAuthor(current);
     const peerLabel = moderatedAuthorLabel(peerAuthor);
     const isDirect = current.kind === ConversationKind.Direct;
-    const data = isDirect ? current.intro : service.introduction(current.post, current.response);
+    const data = isDirect
+      ? current.intro
+      : service.introduction(current.post, current.response, respondedEpochs.get(current.post.post_id));
 
     let state = {};
     let chatMessages = [];
@@ -1222,9 +1283,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
     const header = node('div', undefined, 'chat-header');
     const heading = node('div');
+    const introEpoch = data?.epoch ?? current.response?.epoch ?? current.post?.epoch ?? epoch;
+    const introArchived = !isDirect && introEpoch < visibleEpoch;
     const subtitle = isDirect
       ? 'Direct message · With ' + peerLabel + ' · Epoch ' + epoch
-      : (current.role === 'requester' ? 'Requester' : 'Responder') + ' · With ' + peerLabel + ' · Epoch ' + epoch;
+      : (current.role === 'requester' ? 'Requester' : 'Responder') + ' · With ' + peerLabel + ' · Epoch ' + introEpoch
+        + (introArchived ? ' · Archived' : '');
     heading.append(node('h3', current.title), node('p', subtitle, 'muted'));
     const headerActions = node('div', undefined, 'actions');
     if (peerAuthor?.persona_pk_hash && !peerAuthor.own) {
@@ -1273,7 +1337,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     revealSection.append(summary);
     const revealBody = node('div', undefined, 'details-body');
     if (data) {
-      renderRevealControls(revealBody, { service, epoch, data, state });
+      renderRevealControls(revealBody, { service, epoch: data.epoch ?? epoch, data, state, isDirect, peerLabel });
     } else {
       revealBody.append(node('p', 'Once ' + peerLabel + ' replies, you can start a double-opt-in contact exchange here.', 'hint'));
     }
@@ -1300,7 +1364,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
     introDetail.append(thread);
 
     const canSendDirect = !isDirect || (persona?.status === 'active' && persona.active_in_epoch);
-    if (epoch === visibleEpoch && client && canSendDirect) {
+    const canSendInThread = isDirect ? canSendDirect : introEpoch === visibleEpoch;
+    if (epoch === visibleEpoch && client && canSendInThread) {
       const chatForm = node('form', undefined, 'stack chat-form');
       chatForm.id = 'chat-form';
       const field = formText('Encrypted message', 'text', 2);
@@ -1323,6 +1388,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
       }, 'Sending encrypted message…', 'Message sent.');
     } else if (isDirect) {
       introDetail.append(node('p', 'Claim or activate a handle in Membership to reply in direct messages.', 'hint'));
+    } else if (introArchived) {
+      introDetail.append(node('p', 'This post conversation is from Epoch ' + introEpoch + ' and is read-only. Start a Direct Message to keep chatting.', 'hint'));
     }
   }
 
@@ -1336,10 +1403,17 @@ export function communityUi(config, changeBusy, refreshMembership) {
     pollVersion = version;
     const cards = polls.map(poll => {
       const card = node('article', undefined, 'feed-item');
-      card.append(node('h3', poll.question), node('p', poll.total_votes + ' total votes', 'muted'));
+      const heading = node('div', undefined, 'admin-row-meta');
+      heading.append(node('h3', poll.question));
+      if (poll.archived) {
+        heading.append(node('span', 'Epoch ' + poll.epoch + ' · Closed', 'badge neutral'));
+      }
+      card.append(heading, node('p', poll.total_votes + ' total votes', 'muted'));
       const footer = node('div', undefined, 'outline-footer');
       const host = node('div', undefined, 'inline-composer');
-      moderationControls(footer, host, { objectType: 'poll', objectId: poll.poll_id });
+      moderationControls(footer, host, {
+        objectType: 'poll', objectId: poll.poll_id, objectEpoch: poll.epoch ?? visibleEpoch,
+      });
       card.append(footer, host);
       poll.options.forEach((option, index) => {
         const row = node('div', undefined, 'poll-option');
@@ -1356,7 +1430,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
           pollVersion = '';
           await loadPolls();
         }, 'Generating anonymous vote proof…', 'Vote counted.'));
-        vote.disabled = voted.has(poll.poll_id);
+        vote.disabled = Boolean(poll.archived) || voted.has(poll.poll_id);
         vote.setAttribute('aria-label', 'Vote for ' + option);
         const count = poll.tallies[index];
         const meter = node('progress');
@@ -1670,6 +1744,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       client = visibleEpoch = authPubkey = responseStorageKey = dmPeersKey = selectedIntroId = undefined;
       introductions = [];
       responded = [];
+      respondedEpochs.clear();
       dmPeers = [];
       directThreads = [];
       vault = emptyContactsVault();
@@ -1699,6 +1774,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       personasByHash = new Map();
       moderatorHashes = new Set();
       takenHandles = new Set();
+      autoActivatedHandles.clear();
       rerollAttempt = 0;
       renderPersona();
       renderContacts();
@@ -1716,12 +1792,14 @@ export function communityUi(config, changeBusy, refreshMembership) {
       personasByHash = new Map();
       moderatorHashes = new Set();
       takenHandles = new Set();
+      autoActivatedHandles.clear();
       rerollAttempt = 0;
       renderPersona();
       visibleEpoch = epoch;
       selectedIntroId = undefined;
       introductions = [];
       responded = [];
+      respondedEpochs.clear();
       dmPeers = [];
       directThreads = [];
       vault = emptyContactsVault();

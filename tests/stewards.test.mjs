@@ -552,11 +552,16 @@ import { startStewards } from '../stewards/server.mjs';
   ];
   assert.deepEqual(
     filterDirectMessagePeers(peers, '', new Set(['11'.repeat(32)])).map(p => p.handle),
-    ['zebra-oak', 'amber-pine'],
+    ['zebra-oak', 'amber-pine', 'old-maple'],
   );
   assert.deepEqual(
     filterDirectMessagePeers(peers, '  @PINE ', new Set()).map(p => p.handle),
     ['amber-pine'],
+  );
+  const { parseEpochKeysMap } = await import('../sdk/member.mjs');
+  assert.deepEqual(
+    parseEpochKeysMap({ '1': 'aa'.repeat(32), '2': 'bb'.repeat(32), '3': 'cc'.repeat(32), bad: 'dd'.repeat(32), '0': 'ee'.repeat(32) }, 2, 'ff'.repeat(32)),
+    { '1': 'aa'.repeat(32), '2': 'ff'.repeat(32) },
   );
 }
 {

@@ -179,12 +179,15 @@ export function computeActivityCounts({ replies = [], introductions = [], vault,
 export function filterDirectMessagePeers(personas, query = '', savedHashes = new Set()) {
   const normalized = String(query ?? '').trim().replace(/^@+/u, '').toLowerCase();
   const candidates = (personas ?? []).filter(item =>
-    item && item.status === 'active' && item.active_in_epoch && !item.own && typeof item.handle === 'string'
+    item && item.status === 'active' && !item.own && typeof item.handle === 'string'
     && (!normalized || item.handle.toLowerCase().includes(normalized)));
   return candidates.sort((a, b) => {
     const aSaved = savedHashes.has(a.persona_pk_hash) ? 0 : 1;
     const bSaved = savedHashes.has(b.persona_pk_hash) ? 0 : 1;
     if (aSaved !== bSaved) return aSaved - bSaved;
+    const aActive = a.active_in_epoch ? 0 : 1;
+    const bActive = b.active_in_epoch ? 0 : 1;
+    if (aActive !== bActive) return aActive - bActive;
     return a.handle.localeCompare(b.handle);
   });
 }

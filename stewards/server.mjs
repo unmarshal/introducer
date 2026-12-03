@@ -541,13 +541,15 @@ export async function startStewards({
         issuedCount,
       });
 
+      const epochKeyRows = db.prepare('SELECT epoch, board_key FROM epoch_keys WHERE epoch <= ? ORDER BY epoch').all(epoch);
+      const epoch_keys = Object.fromEntries(epochKeyRows.map(row => [String(row.epoch), row.board_key]));
       if (decision.action === 'retry') {
-        return { blind_sig: decision.blind_sig, board_key: decision.board_key, handle_salt: handleSalt };
+        return { blind_sig: decision.blind_sig, board_key: decision.board_key, epoch_keys, handle_salt: handleSalt };
       }
 
       const blind_sig = validated(() => blindSign(blinded, parseEpochKey(epochKey.spki), epochKey.private_key));
       db.prepare('INSERT INTO issuance_ledger VALUES (?, ?, ?, ?)').run(pseudonym, epoch, blindedHash, blind_sig);
-      return { blind_sig, board_key: decision.board_key, handle_salt: handleSalt };
+      return { blind_sig, board_key: decision.board_key, epoch_keys, handle_salt: handleSalt };
     });
   }
 
