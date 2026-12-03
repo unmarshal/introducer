@@ -950,6 +950,73 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await qrPage.locator('#telemetry-handle').getByText('HANDLE @civic-harbor', { exact: true }).waitFor();
     await qrPage.close();
 
+    // Hung passkey prompt (e.g. iOS Chrome password store cancelled) followed by Skip must NEVER freeze seal polling.
+    const stalledContext = await browser.newContext({
+      serviceWorkers: 'block',
+      viewport: { width: 390, height: 844 },
+    });
+    const stalledPage = await stalledContext.newPage();
+    stalledPage.on('pageerror', error => errors.push(error.message));
+    await stalledPage.addInitScript(() => {
+      Object.defineProperty(window, 'PublicKeyCredential', { configurable: true, value: function PublicKeyCredential() {} });
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: {
+          create: () => new Promise(() => {}),
+          get: () => new Promise(() => {}),
+        },
+      });
+    });
+    await stalledPage.goto(qrBatch.invites[1].url);
+    await stalledPage.locator('#onboarding-accept').click();
+    await stalledPage.locator('#onboarding-saved-check').check();
+    await stalledPage.locator('#onboarding-backup-continue').click();
+    await stalledPage.locator('#onboarding-step-unlock').waitFor({ state: 'visible' });
+    await stalledPage.locator('#onboarding-enable-passkey').click();
+    await stalledPage.locator('#onboarding-skip-unlock').click();
+    await stalledPage.locator('#onboarding-step-activating').waitFor({ state: 'visible' });
+    await stalledPage.waitForFunction(() => document.querySelector('#badge')?.textContent?.includes('Awaiting seal'), { timeout: 30_000 });
+    await aliceAdmin.adminSeal(3);
+    await stalledPage.locator('#onboarding-step-handle').waitFor({ state: 'visible', timeout: 30_000 });
+    await stalledPage.locator('#onboarding-claim-handle').click();
+    await stalledPage.locator('#board-panel').waitFor({ state: 'visible', timeout: 30_000 });
+    await stalledPage.locator('#lock:enabled').waitFor();
+    await stalledPage.close();
+    await stalledContext.close();
+
+    // Cancelled passkey rejection surfaces a clear message and opens the passphrase fallback.
+    const cancelBatch = await aliceAdmin.adminMintInvites({ count: 1, expires_in_hours: 24 });
+    const cancelContext = await browser.newContext({
+      serviceWorkers: 'block',
+      viewport: { width: 390, height: 844 },
+    });
+    const cancelPage = await cancelContext.newPage();
+    cancelPage.on('pageerror', error => errors.push(error.message));
+    await cancelPage.addInitScript(() => {
+      Object.defineProperty(window, 'PublicKeyCredential', { configurable: true, value: function PublicKeyCredential() {} });
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: {
+          create: async () => {
+            throw Object.assign(new Error('The operation either timed out or was not allowed.'), { name: 'NotAllowedError' });
+          },
+          get: async () => {
+            throw Object.assign(new Error('The operation either timed out or was not allowed.'), { name: 'NotAllowedError' });
+          },
+        },
+      });
+    });
+    await cancelPage.goto(cancelBatch.invites[0].url);
+    await cancelPage.locator('#onboarding-accept').click();
+    await cancelPage.locator('#onboarding-saved-check').check();
+    await cancelPage.locator('#onboarding-backup-continue').click();
+    await cancelPage.locator('#onboarding-enable-passkey').click();
+    await cancelPage.locator('#onboarding-passkey-error').waitFor({ state: 'visible' });
+    assert.match(await cancelPage.locator('#onboarding-passkey-error').textContent(), /cancelled/iu);
+    assert.equal(await cancelPage.locator('#onboarding-passphrase-details').evaluate(el => el.open), true);
+    await cancelPage.close();
+    await cancelContext.close();
+
     // Terminal bad invite code displays an error inside the wizard instead of hanging.
     const badInvitePage = await mobileContext.newPage();
     badInvitePage.on('pageerror', error => errors.push(error.message));

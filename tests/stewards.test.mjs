@@ -1764,8 +1764,9 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
 // Pure QR business-card onboarding & CSV print export helpers.
 {
   const {
-    detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel,
-    nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep, formatInviteCsv, recoveryKeyFilename,
+    classifyPasskeyFailure, detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel,
+    nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep, formatInviteCsv,
+    PasskeyFailureKind, recoveryKeyFilename,
   } = await import('../pwa/onboarding.mjs');
   const safariIos = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1';
   const chromeIos = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1';
@@ -1814,5 +1815,14 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   assert.equal(recoveryKeyFilename('!!!'), 'proxeny-recovery-key.txt');
   assert.equal(recoveryKeyFilename('  Civic Jobs & Mutual Aid Network 2026!!! '), 'civic-jobs-mutual-aid-network-2026-recovery-key.txt');
   assert.equal(recoveryKeyFilename('a'.repeat(50) + '---tail'), 'a'.repeat(40) + '-recovery-key.txt');
+
+  assert.equal(classifyPasskeyFailure({ stalled: true }).kind, PasskeyFailureKind.Stalled);
+  assert.equal(classifyPasskeyFailure({ errorName: 'NotAllowedError' }).kind, PasskeyFailureKind.Cancelled);
+  assert.equal(classifyPasskeyFailure({ errorName: 'AbortError' }).kind, PasskeyFailureKind.Cancelled);
+  assert.deepEqual(
+    classifyPasskeyFailure({ errorMessage: 'Missing WebAuthn PRF support' }),
+    { kind: PasskeyFailureKind.PrfUnsupported, message: 'Missing WebAuthn PRF support' },
+  );
+  assert.equal(classifyPasskeyFailure({ errorMessage: 'Unexpected error' }).kind, PasskeyFailureKind.Other);
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

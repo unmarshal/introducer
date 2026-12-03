@@ -14,8 +14,8 @@ import { openPins, readPin, savePin } from './pins.mjs';
 import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../sdk/config.mjs';
 import { communityUi } from './community-ui.mjs';
 import {
-  detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel, nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep,
-  recoveryKeyFilename,
+  classifyPasskeyFailure, detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel, nextStepAfterQuickUnlock,
+  onboardingProgress, OnboardingStep, recoveryKeyFilename,
 } from './onboarding.mjs';
 import {
   createLocalPasskeyWrap, isIosNonStandalone, parsePasskeyWrap, passkeyApiAvailable, unlockLocalPasskeyWrap,
@@ -31,6 +31,10 @@ let entropy;
 let confirmation;
 let busy = false;
 let communityBusy = false;
+let passkeyPromptGen = 0;
+let passkeyPromptActive = false;
+let passkeyPromptAbort;
+let activatingRetryTimer;
 let refreshTask;
 let refreshTimer;
 let pendingRefresh;
@@ -219,6 +223,31 @@ function clearWizardSecrets() {
   byId('onboarding-words')?.replaceChildren();
 }
 
+function clearActivatingRetry() {
+  clearTimeout(activatingRetryTimer);
+  activatingRetryTimer = undefined;
+  const retryBtn = byId('onboarding-retry-activate');
+  if (retryBtn) {
+    retryBtn.hidden = true;
+    retryBtn.disabled = false;
+    retryBtn.textContent = 'Check status now';
+  }
+}
+
+function cancelActivePasskeyPrompt() {
+  passkeyPromptGen += 1;
+  passkeyPromptActive = false;
+  passkeyPromptAbort?.();
+  passkeyPromptAbort = undefined;
+  const enableBtn = byId('onboarding-enable-passkey');
+  if (enableBtn) {
+    enableBtn.disabled = false;
+    enableBtn.textContent = 'Enable Face ID / Touch ID';
+  }
+  const saveBtn = byId('save-passkey');
+  if (saveBtn) saveBtn.disabled = false;
+}
+
 function showWizardError(text) {
   const box = byId('onboarding-error');
   if (!box) return;
@@ -296,6 +325,8 @@ function startOnboardingWizard() {
 }
 
 function exitOnboardingWizardToSignIn() {
+  cancelActivePasskeyPrompt();
+  clearActivatingRetry();
   wizardStep = OnboardingStep.Inactive;
   clearWizardSecrets();
   wizardClient = undefined;
@@ -345,6 +376,7 @@ function startWizardActivation() {
 
 async function enterHandleStep() {
   if (locked() || !wizardClient) return;
+  clearActivatingRetry();
   wizardStep = OnboardingStep.Handle;
   byId('onboarding-handle-error').hidden = true;
   byId('onboarding-handle-error').textContent = '';
@@ -393,10 +425,17 @@ function advanceAfterQuickUnlock() {
       void enterHandleStep();
       return;
     case OnboardingStep.Activating:
+      clearActivatingRetry();
       wizardStep = OnboardingStep.Activating;
       renderOnboardingWizard();
+      activatingRetryTimer = setTimeout(() => {
+        if (wizardStep !== OnboardingStep.Activating) return;
+        const retryBtn = byId('onboarding-retry-activate');
+        if (retryBtn) retryBtn.hidden = false;
+      }, 12_000);
       refreshDelay = 3_000;
       scheduleRefresh();
+      void refresh('background');
       return;
     default:
       throw new Error('Unexpected onboarding transition: ' + next);
@@ -404,6 +443,8 @@ function advanceAfterQuickUnlock() {
 }
 
 function finishOnboardingWizard() {
+  cancelActivePasskeyPrompt();
+  clearActivatingRetry();
   const readyClient = wizardClient;
   const readyEpoch = wizardEpoch;
   const authPubkey = byId('auth-key').value;
@@ -431,6 +472,8 @@ function finishOnboardingWizard() {
 
 function lock() {
   if (busy || communityBusy || locked()) return;
+  cancelActivePasskeyPrompt();
+  clearActivatingRetry();
   clearTimeout(refreshTimer);
   refreshTask = undefined;
   pendingRefresh = undefined;
@@ -594,9 +637,15 @@ function scheduleRefresh() {
 }
 async function refresh(refreshMode) {
   if (!['manual', 'background'].includes(refreshMode)) throw new Error('Invalid refresh mode');
-  if (locked() || busy) return;
+  if (locked()) return;
+  if (busy) {
+    if (refreshMode === 'manual') pendingRefresh = 'manual';
+    else scheduleRefresh();
+    return;
+  }
   if (refreshTask) {
     if (refreshMode === 'manual') pendingRefresh = 'manual';
+    else if (wizardStep === OnboardingStep.Activating) pendingRefresh ??= 'background';
     return;
   }
   clearTimeout(refreshTimer);
@@ -916,24 +965,89 @@ async function savePassphraseOnDevice(passphrase) {
   return material === entropy;
 }
 
+function awaitPasskeyPrompt(promise, gen) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let sawBackground = false;
+    let returnTimer;
+    const stallTimer = setTimeout(() => {
+      finishError(Object.assign(new Error('Passkey setup timed out'), { stalled: true }));
+    }, 45_000);
+
+    const cleanup = () => {
+      clearTimeout(returnTimer);
+      clearTimeout(stallTimer);
+      window.removeEventListener('blur', onBackground);
+      window.removeEventListener('focus', onForeground);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (passkeyPromptAbort === onCancel) passkeyPromptAbort = undefined;
+    };
+    const finishResolve = value => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const finishError = error => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onBackground = () => {
+      sawBackground = true;
+      clearTimeout(returnTimer);
+    };
+    const onForeground = () => {
+      if (!sawBackground || settled) return;
+      clearTimeout(returnTimer);
+      returnTimer = setTimeout(() => {
+        if (gen === passkeyPromptGen) {
+          finishError(Object.assign(new Error('Passkey setup stalled'), { stalled: true }));
+        }
+      }, 1500);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') onBackground();
+      else onForeground();
+    };
+    const onCancel = () => {
+      finishError(Object.assign(new Error('Passkey prompt superseded'), { name: 'AbortError', cancelledByUi: true }));
+    };
+
+    passkeyPromptAbort = onCancel;
+    window.addEventListener('blur', onBackground);
+    window.addEventListener('focus', onForeground);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    promise.then(finishResolve, finishError);
+  });
+}
+
+// Keep passkey WebAuthn prompts decoupled from global `busy` so a hung browser
+// credential dialog never stalls background seal polling or lock recovery.
 async function savePasskeyOnDevice() {
-  if (locked() || busy || !passkeyUnlockEnabled()) return false;
-  busy = true;
+  if (locked() || passkeyPromptActive || !passkeyUnlockEnabled()) return false;
+  const gen = ++passkeyPromptGen;
+  passkeyPromptActive = true;
   const material = entropy;
   try {
-    const record = await createLocalPasskeyWrap({ config, entropy: material });
-    if (material !== entropy) return false;
+    const record = await awaitPasskeyPrompt(createLocalPasskeyWrap({ config, entropy: material }), gen);
+    if (gen !== passkeyPromptGen || material !== entropy) return false;
     localStorage.setItem(passkeyStorageKey, JSON.stringify(record));
     keepOnDevice = true;
     requestPersistentStorage();
     saveTabSession(material, 'saved');
     await Promise.all([...boardKeys].map(([epoch, boardKey]) => cachedBoardKey(epoch, boardKey)));
     if (handleSalt) await cachedHandleSalt(handleSalt);
-    if (material !== entropy) return false;
+    if (gen !== passkeyPromptGen || material !== entropy) return false;
     renderPasskeyControls();
     return true;
   } finally {
-    busy = false;
+    if (gen === passkeyPromptGen) {
+      passkeyPromptActive = false;
+      passkeyPromptAbort = undefined;
+    }
   }
 }
 
@@ -952,7 +1066,7 @@ byId('save').addEventListener('submit', async event => {
   }
 });
 byId('save-passkey')?.addEventListener('click', async () => {
-  if (locked() || busy || !passkeyUnlockEnabled()) return;
+  if (locked() || passkeyPromptActive || !passkeyUnlockEnabled()) return;
   const btn = byId('save-passkey');
   btn.disabled = true;
   try {
@@ -960,9 +1074,16 @@ byId('save-passkey')?.addEventListener('click', async () => {
       message('Passkey saved on this device. You can unlock with Face ID or Touch ID next time.');
     }
   } catch (error) {
-    message(error.message || 'Could not save passkey on this device.', true);
+    if (!error?.cancelledByUi) {
+      const classified = classifyPasskeyFailure({
+        errorName: error?.name,
+        errorMessage: error?.message,
+        stalled: Boolean(error?.stalled),
+      });
+      message(classified.message, true);
+    }
   } finally {
-    btn.disabled = false;
+    if (!passkeyPromptActive) btn.disabled = false;
   }
 });
 byId('remove-passkey')?.addEventListener('click', () => {
@@ -1132,10 +1253,11 @@ byId('onboarding-backup-continue')?.addEventListener('click', () => {
   startWizardActivation();
 });
 byId('onboarding-enable-passkey')?.addEventListener('click', async () => {
-  if (locked() || busy || !passkeyUnlockEnabled()) return;
+  if (locked() || passkeyPromptActive || !passkeyUnlockEnabled()) return;
   const btn = byId('onboarding-enable-passkey');
   const errBox = byId('onboarding-passkey-error');
   btn.disabled = true;
+  btn.textContent = 'Waiting for Face ID…';
   errBox.hidden = true;
   errBox.textContent = '';
   try {
@@ -1143,18 +1265,29 @@ byId('onboarding-enable-passkey')?.addEventListener('click', async () => {
       advanceAfterQuickUnlock();
     }
   } catch (error) {
-    errBox.textContent = error.message || 'Could not save passkey on this device.';
-    errBox.hidden = false;
-    if (!byId('onboarding-passphrase-details').hidden) {
-      byId('onboarding-passphrase-details').open = true;
+    if (!error?.cancelledByUi) {
+      const classified = classifyPasskeyFailure({
+        errorName: error?.name,
+        errorMessage: error?.message,
+        stalled: Boolean(error?.stalled),
+      });
+      errBox.textContent = classified.message;
+      errBox.hidden = false;
+      if (!byId('onboarding-passphrase-details').hidden) {
+        byId('onboarding-passphrase-details').open = true;
+      }
     }
   } finally {
-    btn.disabled = false;
+    if (!passkeyPromptActive) {
+      btn.disabled = false;
+      btn.textContent = 'Enable Face ID / Touch ID';
+    }
   }
 });
 byId('onboarding-passphrase-form')?.addEventListener('submit', async event => {
   event.preventDefault();
   if (locked()) return;
+  cancelActivePasskeyPrompt();
   const input = byId('onboarding-passphrase');
   const passphrase = input.value;
   input.value = '';
@@ -1170,7 +1303,23 @@ byId('onboarding-passphrase-form')?.addEventListener('submit', async event => {
     errBox.hidden = false;
   }
 });
-byId('onboarding-skip-unlock')?.addEventListener('click', advanceAfterQuickUnlock);
+byId('onboarding-skip-unlock')?.addEventListener('click', () => {
+  cancelActivePasskeyPrompt();
+  advanceAfterQuickUnlock();
+});
+byId('onboarding-retry-activate')?.addEventListener('click', () => {
+  if (wizardStep !== OnboardingStep.Activating || locked()) return;
+  const btn = byId('onboarding-retry-activate');
+  btn.disabled = true;
+  btn.textContent = 'Checking…';
+  void refresh('background');
+  setTimeout(() => {
+    if (wizardStep === OnboardingStep.Activating) {
+      btn.disabled = false;
+      btn.textContent = 'Check status now';
+    }
+  }, 1000);
+});
 byId('onboarding-reroll-handle')?.addEventListener('click', () => {
   if (!wizardPersona) return;
   const input = byId('onboarding-handle-input');

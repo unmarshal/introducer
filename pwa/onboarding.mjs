@@ -21,6 +21,38 @@ export const InAppBrowserKind = Object.freeze({
   IosWebView: 'ios_webview',
 });
 
+export const PasskeyFailureKind = Object.freeze({
+  Cancelled: 'cancelled',
+  Stalled: 'stalled',
+  PrfUnsupported: 'prf_unsupported',
+  Other: 'other',
+});
+
+export function classifyPasskeyFailure({ errorName = '', errorMessage = '', stalled = false } = {}) {
+  if (stalled) {
+    return {
+      kind: PasskeyFailureKind.Stalled,
+      message: 'Passkey setup did not finish. Try again with Apple Passwords, use a device passphrase below, or skip for now.',
+    };
+  }
+  if (errorName === 'NotAllowedError' || errorName === 'AbortError') {
+    return {
+      kind: PasskeyFailureKind.Cancelled,
+      message: 'Face ID / passkey setup was cancelled. You can try again, use a device passphrase below, or skip for now.',
+    };
+  }
+  if (/WebAuthn PRF/iu.test(String(errorMessage))) {
+    return {
+      kind: PasskeyFailureKind.PrfUnsupported,
+      message: String(errorMessage),
+    };
+  }
+  return {
+    kind: PasskeyFailureKind.Other,
+    message: errorMessage || 'Could not save passkey on this device. Use a device passphrase below or skip for now.',
+  };
+}
+
 /**
  * Identify embedded social/messaging webviews (where WebAuthn PRF and persistent
  * storage are typically restricted) while returning `None` for real Safari,
