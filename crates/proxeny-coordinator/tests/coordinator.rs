@@ -294,6 +294,7 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
         .await?;
         assert_eq!(replay["error"], "Administrator nonce already used");
         let manifest = client(&service, "/v1/manifest", None, StatusCode::OK).await?;
+        assert_eq!(manifest["posting_policy"], "handle_required");
         let snapshot = client(&service, "/v1/epochs/1/snapshot", None, StatusCode::OK).await?;
         assert_eq!(snapshot["members"], json!([board["commitment"]]));
         assert_eq!(snapshot["checkpoint"], sealed["checkpoint"]);
@@ -323,6 +324,30 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
             StatusCode::FORBIDDEN,
         )
         .await?;
+        // Default community policy requires a handle; anonymous writes fail without burning the nullifier.
+        let blocked = client(
+            &service,
+            "/v1/board/posts",
+            Some(post.clone()),
+            StatusCode::FORBIDDEN,
+        )
+        .await?;
+        assert_eq!(
+            blocked["error"],
+            "A handle is required to post in this community"
+        );
+        let updated_policy = admin(
+            &service,
+            &steward,
+            "/v1/admin/policy",
+            json!({"posting_policy": "allow_anonymous"}),
+            4,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(updated_policy["posting_policy"], "allow_anonymous");
+        let manifest_after = client(&service, "/v1/manifest", None, StatusCode::OK).await?;
+        assert_eq!(manifest_after["posting_policy"], "allow_anonymous");
         let created = client(
             &service,
             "/v1/board/posts",
@@ -356,7 +381,7 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
             json!({
                 "epoch": 1, "object_type": "board_post", "object_id": id
             }),
-            4,
+            5,
             StatusCode::OK,
         )
         .await?;
@@ -964,6 +989,48 @@ fn persona_lifecycle_reserves_handles_and_rolls_back_rejected_proofs() -> Result
             .unwrap();
         assert_eq!(rotation["active_in_epoch"], 1);
         assert_eq!(rotation["status"], "active");
+
+        // M2: Epoch 1 read tokens must never enumerate personas first claimed in Epoch 2.
+        let epoch2_only = "99".repeat(32);
+        let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+        db.execute(
+            "INSERT INTO personas VALUES (?, ?, 'active', 'iv', 'cipher', 999)",
+            rusqlite::params![epoch2_only, "88".repeat(32)],
+        )?;
+        db.execute(
+            "INSERT INTO persona_epochs VALUES (2, ?)",
+            rusqlite::params![epoch2_only],
+        )?;
+        drop(db);
+        let epoch1_personas = community_read(
+            &service,
+            "/v1/epochs/1/personas",
+            &"ab".repeat(32),
+            StatusCode::OK,
+        )
+        .await?;
+        assert!(
+            !epoch1_personas
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["persona_pk_hash"] == epoch2_only),
+            "epoch 1 persona listing must not leak epoch 2 personas"
+        );
+        let epoch2_personas = community_read(
+            &service,
+            "/v1/epochs/2/personas",
+            &"cd".repeat(32),
+            StatusCode::OK,
+        )
+        .await?;
+        let e2_row = epoch2_personas
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["persona_pk_hash"] == epoch2_only)
+            .expect("epoch 2 persona visible in epoch 2");
+        assert_eq!(e2_row["active_in_epoch"], 1);
         Ok(())
     })
 }

@@ -139,6 +139,7 @@
                   <option value="anonymous">Post anonymously</option>
                 </select>
               </label>
+              <p id="post-policy-note" class="hint" hidden></p>
               <label>Post <textarea name="body" rows="4" required placeholder="Encrypted with the epoch board key before leaving this device…"></textarea></label>
               <div class="actions">
                 <button type="submit" disabled>Publish encrypted post</button>
@@ -339,6 +340,17 @@
             <button id="admin-seal" type="button" class="secondary" disabled>Trigger Coordinator Seal</button>
           </div>
           <div id="admin-epoch-confirm" class="actions inline-confirmation"></div>
+          <form id="admin-policy-form" class="stack divider">
+            <label for="admin-posting-policy">Posting policy
+              <select id="admin-posting-policy" name="posting_policy">
+                <option value="handle_required">Require handles for posts &amp; replies (default)</option>
+                <option value="allow_anonymous">Allow anonymous posts &amp; replies</option>
+              </select>
+            </label>
+            <div class="actions">
+              <button type="submit" class="secondary">Save posting policy</button>
+            </div>
+          </form>
         </div>
       </section>
 

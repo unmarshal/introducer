@@ -20,7 +20,7 @@ function emptyRow(columns, text) {
 }
 
 // DOM and network shell. All authority remains in signed server decisions.
-export function adminUi({ run, getAdmin, getCommunity, refreshMembership }) {
+export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPolicyChange = () => {} }) {
   let setup;
   let quorum;
   let mintedBatch;
@@ -169,6 +169,11 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership }) {
       : 'Trigger Coordinator Seal';
     sealButton.classList.toggle('secondary', awaiting === 0);
     sealButton.disabled = active === null;
+    const policySelect = byId('admin-posting-policy');
+    if (policySelect && document.activeElement !== policySelect) {
+      policySelect.value = setup.posting_policy ?? 'handle_required';
+    }
+    onPolicyChange(setup.posting_policy ?? 'handle_required');
   }
 
   function renderInvites(admin) {
@@ -316,6 +321,13 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership }) {
     const prompt = outOfSync ? 'Resync active epoch ' + epoch + ' key?' : 'Open epoch ' + epoch + '?';
     confirm(byId('admin-epoch-confirm'), prompt, () => getAdmin().adminOpenEpoch(epoch), 'Epoch ' + epoch + ' is active.');
   });
+
+  submit('admin-policy-form', async data => {
+    await getAdmin().adminUpdatePolicy(data.posting_policy);
+    onPolicyChange(data.posting_policy);
+    await load();
+    refreshMembership();
+  }, 'Updating posting policy…', 'Posting policy updated.');
 
   submit('admin-onboard', async (data, form) => {
     const person_ref = data.person_ref.trim();

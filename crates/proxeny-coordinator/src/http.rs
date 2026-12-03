@@ -165,6 +165,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/admin/hide", route(Hide))
         .route("/v1/admin/mute-persona", route(MutePersona))
         .route("/v1/admin/unmute-persona", route(UnmutePersona))
+        .route("/v1/admin/policy", route(UpdatePolicy))
         .route("/v1/personas/claim", route(ClaimPersona))
         .route("/v1/personas/activate", route(ActivatePersona))
         .route("/v1/personas/burn", route(BurnPersona))
@@ -196,6 +197,7 @@ enum Route {
     Hide,
     MutePersona,
     UnmutePersona,
+    UpdatePolicy,
     ClaimPersona,
     ActivatePersona,
     BurnPersona,
@@ -224,7 +226,8 @@ impl Route {
             | Self::Seal
             | Self::Hide
             | Self::MutePersona
-            | Self::UnmutePersona => Access::StewardWrite,
+            | Self::UnmutePersona
+            | Self::UpdatePolicy => Access::StewardWrite,
         }
     }
 }
@@ -353,6 +356,7 @@ fn handle_route(app: &App, route: Route, access: Access, request: &RequestData) 
         Route::Hide => community.hide(&request.json()?),
         Route::MutePersona => community.mute_persona(&request.json()?),
         Route::UnmutePersona => community.unmute_persona(&request.json()?),
+        Route::UpdatePolicy => community.update_policy(&request.json()?),
         Route::ClaimPersona => community
             .claim_persona(&request.json()?, now, |_| Ok(()))?
             .commit(),

@@ -2,14 +2,14 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{Value, json};
 
-use super::{Community, PendingWrite, enrollment, immediate, utc_date};
+use super::{Community, PendingWrite, enrollment, immediate, set_setting, utc_date};
 use proxeny_core::{
     Rejection,
     protocol::persona::{
         EpochPresence, MutePersonaRequest, PersonaActivation, PersonaBurn, PersonaBurnDecision,
         PersonaClaim, PersonaMuteDecision, PersonaStatus, PersonaUnmuteDecision,
-        decide_persona_activation, decide_persona_burn, decide_persona_mute, decide_persona_post,
-        decide_persona_unmute,
+        PostingPolicyRequest, decide_persona_activation, decide_persona_burn, decide_persona_mute,
+        decide_persona_post, decide_persona_unmute, decide_post_attribution,
     },
     protocol::{
         self, Deposit, Envelope, Intro, IntroAction, IntroParty, ReadTokenHeader, Role,
@@ -94,6 +94,8 @@ impl Community<'_> {
         } = EncryptedWrite::parse(kind, body, &self.identity.deployment, &period_at(now))?;
         let epoch = proof.epoch.get();
         self.proof_write(&proof, authorize, |tx, _, created| {
+            let policy = enrollment::posting_policy(tx)?;
+            decide_post_attribution(policy, kind, persona_pk_hash.as_deref())?;
             if let Some(hash) = &persona_pk_hash {
                 decide_persona_post(persona_status(tx, hash)?, persona_active(tx, epoch, hash)?)?;
             }
@@ -290,6 +292,14 @@ impl Community<'_> {
         Ok(json!({"persona_pk_hash": hash, "status": "active"}))
     }
 
+    pub fn update_policy(&mut self, body: &Value) -> Result<Value> {
+        let request = PostingPolicyRequest::parse(body)?;
+        let tx = immediate(self.db)?;
+        set_setting(&tx, "posting_policy", request.posting_policy.as_str())?;
+        tx.commit()?;
+        Ok(json!({"posting_policy": request.posting_policy.as_str()}))
+    }
+
     pub fn poll_vote(
         &mut self,
         body: &Value,
@@ -409,8 +419,10 @@ impl Community<'_> {
             ReadKind::Personas => read_objects(&tx, "SELECT json_object(
                 'persona_pk_hash', p.persona_pk_hash, 'handle_hash', handle_hash, 'status', status,
                 'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at,
-                'active_in_epoch', EXISTS(SELECT 1 FROM persona_epochs e WHERE e.epoch = ? AND e.persona_pk_hash = p.persona_pk_hash))
-                FROM personas p ORDER BY created_at ASC, persona_pk_hash ASC", [epoch])?,
+                'active_in_epoch', EXISTS(SELECT 1 FROM persona_epochs e WHERE e.epoch = ?1 AND e.persona_pk_hash = p.persona_pk_hash))
+                FROM personas p
+                WHERE EXISTS(SELECT 1 FROM persona_epochs e WHERE e.epoch <= ?1 AND e.persona_pk_hash = p.persona_pk_hash)
+                ORDER BY created_at ASC, persona_pk_hash ASC", [epoch])?,
             ReadKind::Mailbox => read_mailbox(&tx, epoch, tag)?,
             ReadKind::Polls => read_polls(&tx, epoch)?,
         };

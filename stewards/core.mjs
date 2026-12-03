@@ -197,6 +197,17 @@ export function parseMutePersonaRequest(body) {
   return { persona_pk_hash };
 }
 
+export const PostingPolicy = Object.freeze({
+  HandleRequired: 'handle_required',
+  AllowAnonymous: 'allow_anonymous',
+});
+
+export function parsePostingPolicyRequest(body) {
+  const { posting_policy } = fields(body, ['posting_policy']);
+  demand(Object.values(PostingPolicy).includes(posting_policy), 'Invalid posting policy');
+  return { posting_policy };
+}
+
 export const ModRole = Object.freeze({ Member: 'member', Moderator: 'moderator' });
 export const PersonaLifecycle = Object.freeze({ Active: 'active', Muted: 'muted', Burned: 'burned' });
 export const EpochActivity = Object.freeze({ ActiveInEpoch: 'active_in_epoch', InactiveInEpoch: 'inactive_in_epoch' });
@@ -238,16 +249,31 @@ export function parseModActor(persona) {
   };
 }
 
-export function decideModAction({ actorRole, actorStatus, actorEpochActivity, activeEpoch, requestEpoch }) {
+export const ModEpochScope = Object.freeze({ ActiveOnly: 'active_only', ActiveOrArchived: 'active_or_archived' });
+
+export function decideModAction(
+  { actorRole, actorStatus, actorEpochActivity, activeEpoch, requestEpoch },
+  epochScope = ModEpochScope.ActiveOnly,
+) {
   demand(actorRole === ModRole.Moderator, 'Moderator role required', 403);
   demand(actorStatus === PersonaLifecycle.Active, 'Moderator persona must be active', 403);
   demand(actorEpochActivity === EpochActivity.ActiveInEpoch, 'Moderator must be active in this epoch', 403);
   demand(validEpoch(activeEpoch), 'No active epoch', 403);
-  demand(requestEpoch === activeEpoch, 'Moderation requires the active epoch', 403);
+  demand(validEpoch(requestEpoch), 'Invalid epoch', 403);
+  switch (epochScope) {
+    case ModEpochScope.ActiveOnly:
+      demand(requestEpoch === activeEpoch, 'Moderation requires the active epoch', 403);
+      break;
+    case ModEpochScope.ActiveOrArchived:
+      demand(requestEpoch <= activeEpoch, 'Moderation cannot target a future epoch', 403);
+      break;
+    default:
+      throw new HttpError(500, 'Invalid moderation epoch scope');
+  }
 }
 
 export function decideModHide(state) {
-  decideModAction(state);
+  decideModAction(state, ModEpochScope.ActiveOrArchived);
   return { action: 'hide' };
 }
 

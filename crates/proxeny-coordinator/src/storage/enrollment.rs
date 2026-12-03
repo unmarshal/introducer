@@ -10,15 +10,23 @@ use proxeny_core::{
     protocol::{
         self, Enrollment, EpochActivation, EpochKeyAvailability, EpochRegistration,
         EpochRegistrationRequest, HistoryUpdate, Redemption, RedemptionInput, RedemptionRequest,
-        TokenSpend, WriteAccess,
+        TokenSpend, WriteAccess, persona::PostingPolicy,
     },
     tree::{self, Epoch},
 };
+
+pub fn posting_policy(db: &Connection) -> Result<PostingPolicy> {
+    match setting(db, "posting_policy")? {
+        None => Ok(PostingPolicy::default()),
+        Some(raw) => Ok(PostingPolicy::parse(&raw).context("stored posting_policy")?),
+    }
+}
 
 impl Community<'_> {
     pub fn manifest(&mut self) -> Result<Value> {
         let tx = self.db.transaction()?;
         let active = active(&tx)?;
+        let policy = posting_policy(&tx)?;
         let epochs = {
             let mut stmt = tx.prepare("SELECT * FROM epochs ORDER BY epoch")?;
             let rows = stmt.query_map([], read_epoch)?;
@@ -31,7 +39,7 @@ impl Community<'_> {
         );
         Ok(
             json!({"D": &self.identity.deployment, "K": &self.identity.public_key, "F": &self.identity.fingerprint,
-            "active_epoch": active, "epochs": epochs, "roster_signature": signature}),
+            "active_epoch": active, "posting_policy": policy.as_str(), "epochs": epochs, "roster_signature": signature}),
         )
     }
 

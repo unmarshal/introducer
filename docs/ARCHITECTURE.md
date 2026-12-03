@@ -44,7 +44,7 @@ The single-tenant binary exposes `/v1/health`, `/v1/manifest`, epoch snapshots, 
 
 Member writes allow only the configured Member origin. Administration allows only the configured Steward origin when an Origin header is present and always requires a signature. Server-to-server requests may omit Origin.
 
-The Steward service signs `/v1/admin/epochs`, `/v1/admin/seal` and `/v1/admin/hide` with a persisted Ed25519 key. The pure `signAdminRequest` helper accepts explicit timestamps, nonces and the exact serialized body. The existing signed array is:
+The Steward service signs `/v1/admin/epochs`, `/v1/admin/seal`, `/v1/admin/hide`, `/v1/admin/mute-persona`, `/v1/admin/unmute-persona` and `/v1/admin/policy` with a persisted Ed25519 key. The pure `signAdminRequest` helper accepts explicit timestamps, nonces and the exact serialized body. The existing signed array is:
 
 ```text
 ["proxeny-admin-v1", "steward:" + D, method, path, timestamp_string, nonce_hex, sha256(raw_body)]
@@ -58,7 +58,7 @@ Protocol domain tags, including `introducer-manifest-v1`, `introducer-identity-t
 
 Semaphore v4 depth-16 Groth16 membership proofs authorize board posts, encrypted responses, mailbox writes, introduction deposits and polls. The Rust core verifies proofs using `ark-groth16`; unique nullifier inserts and object writes occur in the same SQLite transaction. Clients perform category filtering and decrypt content locally.
 
-Contact packages become available only after both parties deposit and accept. Signed acknowledgements remove the corresponding retained ciphertext packages. Poll votes use a stable per-member, per-poll nullifier. The Coordinator can hide board posts and polls through signed administration requests.
+Contact packages become available only after both parties deposit and accept. Signed acknowledgements remove the corresponding retained ciphertext packages. Poll votes use a stable per-member, per-poll nullifier. The Coordinator can hide board posts, comments and polls through signed administration requests, and enforces each community's `posting_policy` (`handle_required` by default, or `allow_anonymous` opt-in via `/v1/admin/policy`) on board posts and comments while keeping polls anonymous. Persona reads (`GET /v1/epochs/{epoch}/personas`) are cohort-scoped to personas claimed in `<= epoch`.
 
 ## Implementation discipline
 

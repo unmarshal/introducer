@@ -12,7 +12,8 @@ import {
 } from '../sdk/http.mjs';
 import { blindSign, generateEpochKey, parseEpochKey } from '../sdk/rsa-server.mjs';
 import { decideClaim, parseMintInvitesRequest, parseRevokeBatchRequest, parseAutoSealInterval, requireInviteSlotsAvailable,
-  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest, parseMutePersonaRequest, summarizeEpochSeal } from './core.mjs';
+  decideIssuance, decideLookup, decideOnboard, decideOpenEpoch, parseHideRequest, parseMutePersonaRequest,
+  PostingPolicy, parsePostingPolicyRequest, summarizeEpochSeal } from './core.mjs';
 import { ModRole, PersonaLifecycle, parseModActor, parseModHideRequest, parseModMuteRequest,
   parseModeratorGrant, decideModHide, decideModMute, decideModMuteTarget, decideModUnmuteTarget, requireModTimestamp } from './core.mjs';
 import { modHideSigValue, modMuteSigValue, modUnmuteSigValue } from '../sdk/persona.mjs';
@@ -380,7 +381,11 @@ export async function startStewards({
         activeMembersCount: db.prepare("SELECT COUNT(*) AS n FROM members WHERE standing = 'active'").get().n,
       });
     }
-    return { active_epoch: remote.active_epoch, epoch_counts };
+    return {
+      active_epoch: remote.active_epoch,
+      epoch_counts,
+      posting_policy: remote.posting_policy ?? PostingPolicy.HandleRequired,
+    };
   }
 
   async function handleCommunityAdmin(path, payload, authorize) {
@@ -447,6 +452,7 @@ export async function startStewards({
       case '/api/admin/hide': return callCoordinator('/admin/hide', parseHideRequest(payload));
       case '/api/admin/mute-persona': return callCoordinator('/admin/mute-persona', parseMutePersonaRequest(payload));
       case '/api/admin/unmute-persona': return callCoordinator('/admin/unmute-persona', parseMutePersonaRequest(payload));
+      case '/api/admin/policy': return callCoordinator('/admin/policy', parsePostingPolicyRequest(payload));
       case '/api/admin/grants/mint': return handleMintAdminGrant(payload);
       case '/api/admin/admins/revoke': return revokeAdmin(db, parseRevokeAdminPayload(payload).pseudonym_id);
       default: throw new HttpError(404, 'Unknown admin route');

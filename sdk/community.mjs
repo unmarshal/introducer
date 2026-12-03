@@ -387,15 +387,16 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     }
   }
 
-  async function modHide(persona, { objectType, objectId }) {
+  async function modHide(persona, { objectType, objectId, objectEpoch = epoch }) {
     requireValue(config.directoryUrl, 'Community server is not configured');
+    requireValue(validEpoch(objectEpoch) && objectEpoch <= epoch, 'Invalid moderation epoch');
     const key = ownPersonaKey(persona);
     try {
       const timestamp = Math.floor(Date.now() / 1000);
       const nonce = hex(randomBytes(16));
-      const signature = signValue(key.seed, modHideSigValue(D, epoch, objectType, objectId, timestamp, nonce));
+      const signature = signValue(key.seed, modHideSigValue(D, objectEpoch, objectType, objectId, timestamp, nonce));
       return await api(config.directoryUrl, '/api/mod/hide', {
-        epoch, object_type: objectType, object_id: objectId, persona_pk: key.persona_pk, timestamp, nonce, signature,
+        epoch: objectEpoch, object_type: objectType, object_id: objectId, persona_pk: key.persona_pk, timestamp, nonce, signature,
       }, fetcher);
     } finally { key.seed.fill(0); }
   }

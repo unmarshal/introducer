@@ -598,9 +598,14 @@ try {
   const readToken1 = deriveReadToken(D, 1, boardKey1);
   const coordinator = (route, body) => api(coord.url, '/v1/' + route, body, memberFetch,
     body === undefined ? { 'X-Proxeny-Read-Token': readToken1 } : {});
+  assert.equal(epoch1.posting_policy, 'handle_required');
   assert.deepEqual(await aliceCommunity.mailbox(), []);
   const postFields = { category: 'Mentorship', title: 'Portfolio critique circle', body: 'Trade feedback on three draft case studies.' };
   communitySecrets.push(...Object.values(postFields));
+  await assert.rejects(aliceCommunity.postBoard(postFields), expectHttp(403, /handle is required/u));
+  assert.equal(coord.query('SELECT COUNT(*) AS n FROM nullifiers').n, 0);
+  assert.deepEqual(await steward('policy', { posting_policy: 'allow_anonymous' }), { posting_policy: 'allow_anonymous' });
+  assert.equal((await getManifest(config, memberFetch)).posting_policy, 'allow_anonymous');
   const { post_id } = await aliceCommunity.postBoard(postFields);
   const postRequest = requests.get('/v1/board/posts');
   assert(await verifyProof(postRequest.proof));
@@ -1066,6 +1071,12 @@ try {
     { attribution: { mode: 'persona', persona: { ...carolPersona, status: 'muted' } } }), /not active/u);
   assert.equal(coord.query('SELECT count(*) AS n FROM nullifiers').n, beforeMuteRejection);
   const anonymousPost = await carolPersonas.postBoard({ ...postFields, attribution: 'anonymous' });
+  await steward('policy', { posting_policy: 'handle_required' });
+  await assert.rejects(
+    carolPersonas.postBoard({ ...postFields, attribution: 'anonymous' }),
+    expectHttp(403, /handle is required/u),
+  );
+  await steward('policy', { posting_policy: 'allow_anonymous' });
   const carolRows = await carolPersonas.board();
   assert.equal(carolRows.find(post => post.post_id === anonymousPost.post_id).author, null);
   assert.equal(carolRows.find(post => post.post_id === carolPost.post_id).author.status, 'muted');
@@ -1095,6 +1106,13 @@ try {
   const archivePostCreated = await alicePersonas.postBoard(archivePostFields);
   const archivePostRow = (await alicePersonas.board()).find(post => post.post_id === archivePostCreated.post_id);
   await alicePersonas.postComment(archivePostRow, { body: archiveCommentBody });
+  const archiveAnonFields = {
+    category: config.categories[0],
+    title: 'Epoch 1 anonymous archive post',
+    body: 'Archived anonymous post for moderator hiding.',
+  };
+  communitySecrets.push(...Object.values(archiveAnonFields));
+  await bobPersonas.postBoard({ ...archiveAnonFields, attribution: 'anonymous' });
   const archivePollCreated = await alicePersonas.createPoll(archivePollQuestion, archivePollOptions);
   await alicePersonas.vote(archivePollCreated.poll_id, 0);
   console.log('Personas: encrypted claims, reserved handles, permanent burns, immediate rotation, mute and anonymous fallback passed');

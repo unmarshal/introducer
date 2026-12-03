@@ -8,6 +8,10 @@ import {
 export const PROFILE = 'epoch-derived-v1';
 export const MAX_LEAVES = 5000;
 export const FIELD = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+export const PostingPolicy = Object.freeze({
+  HandleRequired: 'handle_required',
+  AllowAnonymous: 'allow_anonymous',
+});
 
 const MAX_ENTRIES = 10000;
 const hashNode = (left, right) => poseidon2([left, right]);
@@ -53,6 +57,10 @@ export function trustManifest(config, manifest) {
     requireValue(isHex(fingerprint, 32) && hashValue(epochManifest(D, K, epoch)) === fingerprint, 'Invalid epoch manifest');
   }
 
+  requireValue(
+    manifest.posting_policy === undefined || Object.values(PostingPolicy).includes(manifest.posting_policy),
+    'Invalid Coordinator posting policy',
+  );
   requireValue(verifyValue(K, rosterPayload(F, active_epoch, epochs), roster_signature), 'Invalid epoch roster signature');
   return manifest;
 }

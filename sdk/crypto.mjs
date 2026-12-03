@@ -114,7 +114,7 @@ export function signAdminRequest(seed, { deploymentId, method, path, timestamp, 
   requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
   requireValue(method === 'POST', 'Invalid administrator method');
   requireValue(typeof path === 'string', 'Invalid administrator path');
-  const adminPath = path.match(/^\/v1(?:\/c\/((?:[a-zA-Z0-9._~-]|%[0-9a-fA-F]{2})+))?\/admin\/(?:epochs|seal|hide|mute-persona|unmute-persona)$/u);
+  const adminPath = path.match(/^\/v1(?:\/c\/((?:[a-zA-Z0-9._~-]|%[0-9a-fA-F]{2})+))?\/admin\/(?:epochs|seal|hide|mute-persona|unmute-persona|policy)$/u);
   requireValue(adminPath, 'Invalid administrator path');
   if (adminPath[1] !== undefined) {
     let decodedDeployment;

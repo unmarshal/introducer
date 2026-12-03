@@ -1,4 +1,5 @@
 import { adminUi } from './admin-ui.mjs';
+import { PostingPolicy } from '../sdk/history.mjs';
 import { ConversationKind, emptyContactsVault } from '../sdk/messages.mjs';
 import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
 import { byId, node } from '../sdk/ui.mjs';
@@ -76,7 +77,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let userNavigated = false;
   let memberRole = 'member';
   let admin;
-  const adminPanel = adminUi({ run, getAdmin: () => admin, getCommunity: () => client, refreshMembership });
+  const adminPanel = adminUi({
+    run,
+    getAdmin: () => admin,
+    getCommunity: () => client,
+    refreshMembership,
+    onPolicyChange: nextPolicy => applyPostingPolicy(nextPolicy),
+  });
   let client;
   let introductions = [];
   let selectedIntroId;
@@ -117,6 +124,18 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let reloadIntro = false;
   let unlocked = false;
   let visibleEpoch;
+  let postingPolicy = PostingPolicy.HandleRequired;
+  const allowsAnonymousPosts = () => postingPolicy === PostingPolicy.AllowAnonymous;
+  const hasActivePersona = () => Boolean(persona?.status === 'active' && persona.active_in_epoch);
+  const canPostWithPolicy = () => Boolean(client) && (allowsAnonymousPosts() || hasActivePersona());
+  function applyPostingPolicy(nextPolicy) {
+    const normalized = nextPolicy === PostingPolicy.AllowAnonymous
+      ? PostingPolicy.AllowAnonymous
+      : PostingPolicy.HandleRequired;
+    if (postingPolicy === normalized) return;
+    postingPolicy = normalized;
+    renderPersona();
+  }
   const voted = new Set();
   const filters = new Set(config.categories);
   const tabs = sections.map(section => byId('tab-' + section));
@@ -257,6 +276,18 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
   function replyForm(post, parent, host) {
     const active = client;
+    if (!canPostWithPolicy()) {
+      const box = node('div', undefined, 'stack reply-form');
+      const notice = persona?.status === 'muted'
+        ? 'Your handle @' + persona.handle + ' is muted. You cannot reply while muted.'
+        : 'A handle is required to reply in this community. Claim or activate one in Membership.';
+      box.append(node('p', notice, 'hint'));
+      if (persona?.status !== 'muted') {
+        box.append(button('Manage handle', () => select('membership', true)));
+      }
+      composer(host, box);
+      return;
+    }
     const form = node('form', undefined, 'stack reply-form');
     const attribution = node('label', 'Attribution');
     const select = byId('post-attribution').cloneNode(true);
@@ -273,6 +304,25 @@ export function communityUi(config, changeBusy, refreshMembership) {
     composer(host, form);
   }
 
+  function responseAttributionSelect() {
+    const select = node('select');
+    select.name = 'attribution';
+    const available = hasActivePersona();
+    if (available) {
+      const option = node('option', 'Respond as @' + persona.handle);
+      option.value = 'persona';
+      option.defaultSelected = true;
+      select.append(option);
+    }
+    if (!available || allowsAnonymousPosts()) {
+      const anonymous = node('option', 'Respond anonymously');
+      anonymous.value = 'anonymous';
+      anonymous.defaultSelected = !available;
+      select.append(anonymous);
+    }
+    return select;
+  }
+
   function canModerate() {
     if (memberRole === 'admin') return true;
     return persona?.status === 'active' && persona.active_in_epoch
@@ -285,7 +335,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
   function moderationControls(footer, host, { objectType, objectId, author, objectEpoch = visibleEpoch }) {
     if (!canModerate()) return;
-    if (memberRole !== 'admin' && objectEpoch !== visibleEpoch) return;
     const active = client;
     const actor = persona;
     const refresh = objectType === 'poll' ? loadPolls : loadBoard;
@@ -301,7 +350,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     footer.append(button(objectType === 'poll' ? 'Hide poll' : 'Hide', () => confirm('hide',
       () => memberRole === 'admin'
         ? admin.adminHide({ epoch: objectEpoch, objectType, objectId })
-        : active.modHide(actor, { objectType, objectId })), 'secondary compact mod-control'));
+        : active.modHide(actor, { objectType, objectId, objectEpoch })), 'secondary compact mod-control'));
     if (!author || (author.status !== 'active' && author.status !== 'muted')) return;
     const isSelf = Boolean(author.own || (actor && author.persona_pk_hash === actor.persona_pk_hash));
     if (memberRole === 'admin') {
@@ -393,13 +442,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const active = client;
     const form = node('form', undefined, 'stack private-response-form');
     const attributionLabel = node('label', 'Attribution');
-    const select = byId('post-attribution').cloneNode(true);
-    select.removeAttribute('id');
-    select.name = 'attribution';
-    for (const option of select.options) {
-      option.textContent = option.textContent.replace(/^Post /u, 'Respond ');
-    }
-    attributionLabel.append(select);
+    attributionLabel.append(responseAttributionSelect());
     const textField = formText('Response', 'text');
     textField.querySelector('textarea').maxLength = 400;
     const submit = node('button', 'Send encrypted response');
@@ -514,13 +557,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     modeLabel.append(modeSelect);
 
     const attributionLabel = node('label', 'Attribution');
-    const attrSelect = byId('post-attribution').cloneNode(true);
-    attrSelect.removeAttribute('id');
-    attrSelect.name = 'attribution';
-    for (const option of attrSelect.options) {
-      option.textContent = option.textContent.replace(/^Post /u, 'Respond ');
-    }
-    attributionLabel.append(attrSelect);
+    attributionLabel.append(responseAttributionSelect());
     attributionLabel.hidden = true;
 
     const textField = formText('Message', 'text', 2);
@@ -747,14 +784,18 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const attribution = byId('post-attribution');
     bar.replaceChildren();
     attribution.replaceChildren();
-    const available = persona?.status === 'active' && persona.active_in_epoch;
+    const available = hasActivePersona();
     if (telemetryHandle) {
       if (!unlocked || !client) {
         telemetryHandle.hidden = true;
         telemetryHandle.textContent = '';
       } else {
         telemetryHandle.hidden = false;
-        telemetryHandle.textContent = available ? 'HANDLE @' + persona.handle : 'IDENTITY ANONYMOUS';
+        telemetryHandle.textContent = available
+          ? 'HANDLE @' + persona.handle
+          : persona?.status === 'muted'
+            ? 'HANDLE @' + persona.handle + ' (MUTED)'
+            : allowsAnonymousPosts() ? 'IDENTITY ANONYMOUS' : 'HANDLE REQUIRED';
       }
     }
     if (available) {
@@ -763,10 +804,27 @@ export function communityUi(config, changeBusy, refreshMembership) {
       option.defaultSelected = true;
       attribution.append(option);
     }
-    const anonymous = node('option', 'Post anonymously');
-    anonymous.value = 'anonymous';
-    anonymous.defaultSelected = !available;
-    attribution.append(anonymous);
+    if (allowsAnonymousPosts()) {
+      const anonymous = node('option', 'Post anonymously');
+      anonymous.value = 'anonymous';
+      anonymous.defaultSelected = !available;
+      attribution.append(anonymous);
+    }
+    const attributionLabel = attribution.closest('label');
+    if (attributionLabel) attributionLabel.hidden = attribution.options.length === 0;
+    const policyNote = byId('post-policy-note');
+    if (policyNote) {
+      if (client && !available && !allowsAnonymousPosts()) {
+        policyNote.textContent = persona?.status === 'muted'
+          ? 'Your handle @' + persona.handle + ' is muted. You cannot post while muted.'
+          : 'A handle is required to post in this community. Claim or activate one in Membership.';
+        policyNote.hidden = false;
+      } else {
+        policyNote.textContent = '';
+        policyNote.hidden = true;
+      }
+    }
+    enable('new-post', canPostWithPolicy());
     if (!client || !persona) return;
 
     const active = client;
@@ -1838,6 +1896,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
         select(selected);
       }
     },
+    setPostingPolicy(nextPolicy) {
+      applyPostingPolicy(nextPolicy);
+    },
     selectIfIdle(section) {
       if (!unlocked || userNavigated) return;
       select(section);
@@ -1853,6 +1914,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     lock() {
       memberRole = 'member';
       admin = undefined;
+      postingPolicy = PostingPolicy.HandleRequired;
       byId('tab-admin').hidden = true;
       adminPanel.clear();
       unlocked = false;
@@ -1954,7 +2016,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       replies = [];
       pollVersion = '';
       voted.clear();
-      enable('new-post', Boolean(client));
+      enable('new-post', canPostWithPolicy());
       enable('new-poll', Boolean(client));
       if (!client) select(selected);
       else if (unlocked) {

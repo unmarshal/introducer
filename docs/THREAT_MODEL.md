@@ -30,7 +30,8 @@ The local demo stores all five disposable steward shares in one data directory. 
 ## Residual risks
 
 - Revocation stops new issuance. It does not retract existing blind tokens or immediately invalidate an already sealed current-epoch membership. Cutover excludes a revoked member only if they have not already obtained the next epoch's token.
-- Anonymous misconduct cannot be attributed to a person from a stock Semaphore proof. Content hiding and per-credential budgets do not establish unique personhood.
+- Persona listing (`GET /v1/epochs/{epoch}/personas`) is scoped to personas first claimed in `<= epoch`, preventing past-epoch read tokens from enumerating handles claimed in future epochs. For personas that already existed in `<= epoch`, the returned `status` field (`active` / `muted` / `burned`) reflects current lifecycle state rather than a historical snapshot.
+- By default, communities enforce `posting_policy = "handle_required"` at the Coordinator so board posts and comments carry a valid active persona signature (preventing muted personas from bypassing mutes anonymously), while polls remain anonymous. Communities that opt into `allow_anonymous` accept that anonymous misconduct cannot be muted or attributed to a person from a stock Semaphore proof; content hiding and per-credential budgets do not establish unique personhood.
 - Direct network connections expose IP addresses and request timing. Blind signing alone does not hide these observations.
 - A pinned Coordinator signature authenticates a history but does not prove that all members received the same history.
 - Contact disclosure depends on correct transactional execution and can be retained by recipients after release.

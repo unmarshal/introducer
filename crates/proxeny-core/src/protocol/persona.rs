@@ -290,6 +290,59 @@ impl MutePersonaRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PostingPolicy {
+    #[default]
+    HandleRequired,
+    AllowAnonymous,
+}
+
+impl PostingPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandleRequired => "handle_required",
+            Self::AllowAnonymous => "allow_anonymous",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, Rejection> {
+        match raw {
+            "handle_required" => Ok(Self::HandleRequired),
+            "allow_anonymous" => Ok(Self::AllowAnonymous),
+            _ => Err(Rejection::bad("Invalid posting policy")),
+        }
+    }
+}
+
+pub struct PostingPolicyRequest {
+    pub posting_policy: PostingPolicy,
+}
+
+impl PostingPolicyRequest {
+    pub fn parse(body: &Value) -> Result<Self, Rejection> {
+        protocol::fields(body, &["posting_policy"], &[])?;
+        let raw = protocol::text(&body["posting_policy"], "Invalid posting policy")?;
+        Ok(Self {
+            posting_policy: PostingPolicy::parse(raw)?,
+        })
+    }
+}
+
+pub const fn decide_post_attribution(
+    policy: PostingPolicy,
+    kind: super::community::ObjectKind,
+    persona_pk_hash: Option<&str>,
+) -> Result<(), Rejection> {
+    use super::community::ObjectKind;
+
+    match (policy, kind, persona_pk_hash) {
+        (PostingPolicy::HandleRequired, ObjectKind::Board | ObjectKind::Comment, None) => Err(
+            Rejection::new(403, "A handle is required to post in this community"),
+        ),
+        _ => Ok(()),
+    }
+}
+
 const fn require_active(status: Option<PersonaStatus>) -> Result<(), Rejection> {
     match status {
         None => Err(Rejection::new(404, "Persona not found")),
@@ -706,6 +759,73 @@ mod tests {
         // The same metadata is never accepted on other encrypted object kinds.
         for kind in [ObjectKind::Response, ObjectKind::Mailbox, ObjectKind::Poll] {
             assert!(EncryptedWrite::parse(kind, &signed, "test", "2026-01-01").is_err());
+        }
+    }
+
+    #[test]
+    fn posting_policy_defaults_to_handle_required_for_board_and_comments_only() {
+        assert_eq!(PostingPolicy::default(), PostingPolicy::HandleRequired);
+        assert_eq!(
+            PostingPolicyRequest::parse(&json!({"posting_policy": "handle_required"}))
+                .unwrap()
+                .posting_policy,
+            PostingPolicy::HandleRequired
+        );
+        assert_eq!(
+            PostingPolicyRequest::parse(&json!({"posting_policy": "allow_anonymous"}))
+                .unwrap()
+                .posting_policy,
+            PostingPolicy::AllowAnonymous
+        );
+        assert!(PostingPolicyRequest::parse(&json!({"posting_policy": "open"})).is_err());
+        assert!(
+            PostingPolicyRequest::parse(&json!({"posting_policy": "handle_required", "extra": 1}))
+                .is_err()
+        );
+
+        assert_eq!(
+            decide_post_attribution(PostingPolicy::HandleRequired, ObjectKind::Board, None),
+            Err(Rejection::new(
+                403,
+                "A handle is required to post in this community"
+            ))
+        );
+        assert_eq!(
+            decide_post_attribution(PostingPolicy::HandleRequired, ObjectKind::Comment, None),
+            Err(Rejection::new(
+                403,
+                "A handle is required to post in this community"
+            ))
+        );
+        assert_eq!(
+            decide_post_attribution(PostingPolicy::HandleRequired, ObjectKind::Board, Some("aa")),
+            Ok(())
+        );
+        assert_eq!(
+            decide_post_attribution(
+                PostingPolicy::HandleRequired,
+                ObjectKind::Comment,
+                Some("aa")
+            ),
+            Ok(())
+        );
+        for kind in [ObjectKind::Poll, ObjectKind::Response, ObjectKind::Mailbox] {
+            assert_eq!(
+                decide_post_attribution(PostingPolicy::HandleRequired, kind, None),
+                Ok(())
+            );
+        }
+        for kind in [
+            ObjectKind::Board,
+            ObjectKind::Comment,
+            ObjectKind::Poll,
+            ObjectKind::Response,
+            ObjectKind::Mailbox,
+        ] {
+            assert_eq!(
+                decide_post_attribution(PostingPolicy::AllowAnonymous, kind, None),
+                Ok(())
+            );
         }
     }
 }

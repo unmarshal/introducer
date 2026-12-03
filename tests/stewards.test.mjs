@@ -1172,6 +1172,9 @@ console.log('Existing directory invite-schema migration passed');
   for (const status of ['muted', 'burned']) assert.throws(() => decideModMuteTarget({ status }), { status: 409 });
   const target = { actorPkHash: 'aa'.repeat(32), targetPkHash: 'bb'.repeat(32), targetRole: ModRole.Member };
   assert.deepEqual(decideModHide(state), { action: 'hide' });
+  assert.deepEqual(decideModHide({ ...state, activeEpoch: 2, requestEpoch: 1 }), { action: 'hide' });
+  assert.throws(() => decideModHide({ ...state, activeEpoch: 2, requestEpoch: 3 }), { status: 403 });
+  assert.throws(() => decideModMute({ ...state, activeEpoch: 2, requestEpoch: 1, ...target }), { status: 403 });
   assert.deepEqual(decideModMute({ ...state, ...target }), { action: 'mute' });
   for (const actorRole of Object.values(ModRole)) {
     for (const actorStatus of Object.values(PersonaLifecycle)) {

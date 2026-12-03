@@ -330,6 +330,7 @@ async function refresh(refreshMode) {
   refreshDelay = 10_000;
   try {
     const manifest = await awaitCurrent(getManifest(config));
+    community.setPostingPolicy(manifest.posting_policy ?? 'handle_required');
     const rosterPinned = await awaitCurrent(pinRoster(manifest));
     const active = manifest.active_epoch;
     if (communityEpoch !== active) {

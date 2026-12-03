@@ -326,6 +326,13 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await targetCard.locator(':scope > .inline-composer').getByRole('button', { name: 'Confirm hide', exact: true }).click();
     await targetCard.waitFor({ state: 'detached' });
     assert(!(await aliceClient.board()).some(row => row.post_id === targetPost.post_id));
+    // Active Epoch-2 moderator can also see and use Hide on archived Epoch-1 anonymous posts.
+    const archivedAnonCard = page.locator('#board-posts article').filter({ hasText: 'Epoch 1 anonymous archive post' });
+    await archivedAnonCard.locator('.post-toggle').click();
+    await archivedAnonCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Hide', exact: true }).click();
+    await archivedAnonCard.locator(':scope > .inline-composer').getByRole('button', { name: 'Confirm hide', exact: true }).click();
+    await archivedAnonCard.waitFor({ state: 'detached' });
+    assert(!(await aliceClient.board()).some(row => row.title === 'Epoch 1 anonymous archive post'));
     await page.locator('#tab-polls').click();
     const targetPollCard = page.locator('#poll-list article').filter({ hasText: 'Inline poll moderation' });
     await targetPollCard.getByRole('button', { name: 'Hide poll', exact: true }).click();
@@ -715,7 +722,25 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await bobPage.locator('#renew').click();
     await bobPage.locator('#tab-admin').waitFor({ state: 'hidden' });
     await page.locator('#tab-admin').click();
+    await page.locator('#lock:enabled').waitFor();
     await page.locator('#admin-members button:disabled').waitFor();
+    // Admin can switch community posting policy back to handle_required from Setup & epoch controls.
+    assert.equal(await page.locator('#admin-posting-policy').inputValue(), 'allow_anonymous');
+    await page.locator('#admin-posting-policy').selectOption('handle_required');
+    await page.locator('#admin-policy-form button[type=submit]').click();
+    await page.getByText('Posting policy updated.', { exact: true }).waitFor();
+    assert.equal(await page.locator('#admin-posting-policy').inputValue(), 'handle_required');
+    await page.waitForFunction(() => document.querySelectorAll('#post-attribution option').length === 1);
+    await page.locator('#tab-board').click();
+    assert.deepEqual(
+      await page.locator('#post-attribution option').evaluateAll(options => options.map(opt => opt.value)),
+      ['persona'],
+    );
+    await assert.rejects(
+      aliceClient.postBoard({ category: config.categories[0], title: 'Blocked anon post', body: 'Should be rejected.', attribution: 'anonymous' }),
+      { status: 403 },
+    );
+    await page.locator('#tab-admin').click();
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
     await page.screenshot({ path: join(outputDir, 'admin-mobile.png'), fullPage: true });
@@ -748,7 +773,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const rolledEpoch1Poll = newcomer.locator('#poll-list article').filter({ hasText: 'Epoch 1 archive meetup day?' });
     await rolledEpoch1Poll.waitFor();
     assert.match(await rolledEpoch1Poll.textContent(), /Epoch 1 · Closed/u);
-    assert.equal(await rolledEpoch1Poll.locator('button').first().isDisabled(), true);
+    assert.equal(await rolledEpoch1Poll.locator('.poll-option button').first().isDisabled(), true);
+    await rolledEpoch1Poll.getByRole('button', { name: 'Hide poll', exact: true }).waitFor();
     await newcomer.locator('#tab-introductions').click();
     await newcomer.locator('#lock:enabled').waitFor();
     const rolledDmBtn = newcomer.locator('#intro-list button').filter({ hasText: '@quiet-foundry' }).filter({ hasText: 'Direct' });
