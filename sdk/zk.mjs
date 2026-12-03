@@ -8,6 +8,7 @@ export const RATE_LIMITS = Object.freeze({
   respond: { scope: 'respond', slots: 8 },
   enter: { scope: 'enter', slots: 8 },
   poll_create: { scope: 'poll_create', slots: 8 },
+  post: { scope: 'post', slots: 8 },
   comment: { scope: 'comment', slots: 30 },
 });
 export const slotLimits = Object.freeze(Object.fromEntries(Object.entries(RATE_LIMITS).map(([kind, policy]) => [kind, policy.slots])));

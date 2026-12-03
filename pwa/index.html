@@ -26,7 +26,7 @@
       <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
         <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true">Membership</button>
         <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1">Board</button>
-        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1">Introductions</button>
+        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1">Messages</button>
         <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1">Polls</button>
         <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden>Admin</button>
       </nav>
@@ -127,9 +127,25 @@
     </div>
     <div class="layout" id="introductions-panel" role="tabpanel" aria-labelledby="tab-introductions" hidden>
       <section class="card wide">
-        <div class="section-heading"><h2>Introductions</h2><button id="refresh-intro" type="button" class="secondary compact">Refresh</button></div>
-        <ul id="intro-list" class="intro-list" aria-label="Introductions"></ul>
-        <div id="intro-detail"></div>
+        <div class="section-heading">
+          <h2>Messages</h2>
+          <div class="section-actions">
+            <button id="toggle-ignored" type="button" class="secondary compact" hidden>Show ignored</button>
+            <button id="refresh-intro" type="button" class="secondary compact">Refresh</button>
+          </div>
+        </div>
+        <div class="messages-split">
+          <ul id="intro-list" class="intro-list" aria-label="Conversations"></ul>
+          <div id="intro-detail" class="messages-detail"></div>
+        </div>
+      </section>
+      <section class="card wide" id="contacts-card">
+        <div class="section-heading">
+          <h2>Saved contacts</h2>
+          <span id="contacts-count" class="badge">0 contacts</span>
+        </div>
+        <p class="hint">Stored encrypted on this device with your recovery phrase. Never sent to any server.</p>
+        <div id="contacts-list" class="feed"></div>
       </section>
     </div>
     <div class="layout" id="polls-panel" role="tabpanel" aria-labelledby="tab-polls" hidden>

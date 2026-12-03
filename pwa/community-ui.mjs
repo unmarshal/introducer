@@ -1,7 +1,11 @@
 import { adminUi } from './admin-ui.mjs';
+import { ConversationKind } from '../sdk/messages.mjs';
 import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
 import { byId, node } from '../sdk/ui.mjs';
-import { buildIntroductionList, introductionId, parseRespondedPosts, respondedStorageKey, selectIntroduction } from './intro-list.mjs';
+import {
+  buildIntroductionList, directConversationId, dmPeersStorageKey, introductionId,
+  parseDmPeers, parseRespondedPosts, respondedStorageKey, selectIntroduction,
+} from './intro-list.mjs';
 
 function authorLabel(author) {
   if (!author) return 'Anonymous';
@@ -76,7 +80,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let selectedIntroId;
   let authPubkey;
   let responseStorageKey;
+  let dmPeersKey;
   let responded = [];
+  let dmPeers = [];
+  let directThreads = [];
+  let vault = { contacts: [], ignored: [] };
+  let showIgnored = false;
   let storageNotice = '';
   let posts = [];
   let commentCounts = {};
@@ -88,6 +97,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let pendingG = false;
   let pendingGTimer;
   let persona;
+  let personasByHash = new Map();
   let moderatorHashes = new Set();
   let takenHandles = new Set();
   let rerollAttempt = 0;
@@ -366,7 +376,47 @@ export function communityUi(config, changeBusy, refreshMembership) {
         catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
       }
       await loadBoard();
-    }, 'Generating response proof…', 'Response sent. You can now open an introduction to exchange contact details.');
+    }, 'Generating response proof…', 'Response sent. You can now open Messages to chat or exchange contact details.');
+    composer(host, form);
+  }
+
+  function rememberDmPeer(peerHash) {
+    dmPeers = parseDmPeers([...dmPeers, peerHash]);
+    if (!dmPeersKey) return;
+    try { sessionStorage.setItem(dmPeersKey, JSON.stringify(dmPeers)); }
+    catch { /* Unavailable sessionStorage still keeps the thread for the current view. */ }
+  }
+
+  function directMessageForm(author, host) {
+    if (host.querySelector('.direct-message-form')) {
+      host.replaceChildren();
+      return;
+    }
+    const active = client;
+    const peerPersona = personasByHash.get(author?.persona_pk_hash);
+    if (!active || !peerPersona) return;
+    if (!(persona?.status === 'active' && persona.active_in_epoch)) {
+      const box = node('div', undefined, 'stack direct-message-form');
+      box.append(
+        node('p', 'Claim or activate a handle in Membership first to send direct messages.', 'hint'),
+        button('Manage handle', () => select('membership', true)),
+      );
+      composer(host, box);
+      return;
+    }
+    const form = node('form', undefined, 'stack direct-message-form');
+    const textField = formText('Direct message to @' + author.handle, 'text', 2);
+    textField.querySelector('textarea').maxLength = 1200;
+    const submit = node('button', 'Send encrypted DM');
+    submit.type = 'submit';
+    form.append(textField, submit);
+    onSubmit(form, async ({ text }) => {
+      await active.sendDirectMessage(peerPersona, text.trim());
+      if (client !== active) return;
+      rememberDmPeer(peerPersona.persona_pk_hash);
+      selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
+      select('introductions', true);
+    }, 'Sending encrypted direct message…', 'Direct message sent.');
     composer(host, form);
   }
 
@@ -424,6 +474,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
         const footer = node('div', undefined, 'outline-footer');
         const host = node('div', undefined, 'inline-composer');
         footer.append(button('Reply', () => replyForm(post, comment, host)));
+        if (comment.author?.status === 'active' && !comment.author.own) {
+          footer.append(button('Message @' + comment.author.handle, () => directMessageForm(comment.author, host)));
+        }
         if (comment.editable) footer.append(button('Edit', () => editCommentForm(post, comment, host)));
         if (comment.deletable) footer.append(button('Delete', () => deleteConfirmation(host, async () => {
           await active.deleteComment(comment);
@@ -482,6 +535,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
         const host = node('div', undefined, 'inline-composer');
         footer.append(button('Reply', () => replyForm(post, null, host)),
           button('Private response', () => privateResponseForm(post, host)));
+        if (post.author?.status === 'active' && !post.author.own) {
+          footer.append(button('Message @' + post.author.handle, () => directMessageForm(post.author, host)));
+        }
         if (post.editable) footer.append(button('Edit post', () => editPostForm(post, host)));
         if (post.deletable) footer.append(button('Delete post', () => deleteConfirmation(host, async () => {
           await active.deleteBoard(post);
@@ -599,6 +655,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (client !== active) return [];
     moderatorHashes = new Set(moderators);
     takenHandles = new Set(personas.map(item => item.handle));
+    personasByHash = new Map(personas.map(item => [item.persona_pk_hash, item]));
     persona = nextPersona;
     if (persona.status === 'unclaimed') {
       persona = personas.findLast(item => item.own && item.status === 'muted') ?? persona;
@@ -613,14 +670,17 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
   async function loadBoard() {
     const active = client;
-    if (!active) { renderPersona(); return renderBoard(); }
+    if (!active) { renderPersona(); renderContacts(); return renderBoard(); }
     const personas = await loadPersonas();
     if (client !== active) return;
     const current = await active.board(personas);
-    const [received, counts, loadedThreads] = await Promise.all([
-      active.responses(current, personas), active.commentCounts(),
+    const [received, counts, loadedThreads, dms, loadedVault] = await Promise.all([
+      active.responses(current, personas),
+      active.commentCounts(),
       Promise.all(current.filter(post => expandedPosts.has(post.post_id)).map(async post =>
         [post.post_id, await active.comments(post, personas)])),
+      active.directMessages(personas, dmPeers),
+      active.loadLocalVault(),
     ]);
     if (client !== active) return;
     posts = current;
@@ -628,21 +688,107 @@ export function communityUi(config, changeBusy, refreshMembership) {
     threads.clear();
     for (const [id, comments] of loadedThreads) threads.set(id, comments);
     replies = received;
+    directThreads = dms;
+    vault = loadedVault;
     renderBoard();
+    renderContacts();
     updateIntroductions();
   }
+
+  function visibleIntroductions() {
+    return showIgnored ? introductions : introductions.filter(entry => !entry.ignored);
+  }
+
   function updateIntroductions() {
-    introductions = buildIntroductionList(posts, replies, responded);
-    selectedIntroId = selectIntroduction(introductions, selectedIntroId)?.id;
+    introductions = buildIntroductionList(posts, replies, responded, directThreads, vault.ignored);
+    const ignoredCount = introductions.filter(entry => entry.ignored).length;
+    const toggle = byId('toggle-ignored');
+    toggle.hidden = ignoredCount === 0;
+    toggle.textContent = showIgnored ? 'Hide ignored' : 'Show ignored (' + ignoredCount + ')';
+    const visible = visibleIntroductions();
+    selectedIntroId = selectIntroduction(visible, selectedIntroId)?.id;
     renderIntroductions();
   }
 
   function introPeerAuthor(entry) {
+    if (entry.kind === ConversationKind.Direct) return entry.peer;
     return entry.role === 'requester' ? entry.response.author : entry.post.author;
   }
 
+  async function toggleIgnoreConversation(conversationId) {
+    const active = client;
+    if (!active) return;
+    const nextIgnored = vault.ignored.includes(conversationId)
+      ? vault.ignored.filter(id => id !== conversationId)
+      : [...vault.ignored, conversationId];
+    vault = { ...vault, ignored: nextIgnored };
+    await active.saveLocalVault(vault);
+    updateIntroductions();
+    await loadIntro();
+  }
+
+  async function saveContactToVault(record) {
+    const active = client;
+    if (!active) return;
+    const filtered = vault.contacts.filter(item => item.id !== record.id);
+    vault = { ...vault, contacts: [record, ...filtered] };
+    await active.saveLocalVault(vault);
+    renderContacts();
+  }
+
+  async function removeContactFromVault(contactId) {
+    const active = client;
+    if (!active) return;
+    vault = { ...vault, contacts: vault.contacts.filter(item => item.id !== contactId) };
+    await active.saveLocalVault(vault);
+    renderContacts();
+  }
+
+  function renderContacts() {
+    const list = byId('contacts-list');
+    const count = vault.contacts.length;
+    byId('contacts-count').textContent = count + (count === 1 ? ' contact' : ' contacts');
+    if (!count) {
+      list.replaceChildren(node('p', 'No saved contacts yet. Reveal a double-opt-in introduction to save a peer’s contact details locally.', 'hint'));
+      return;
+    }
+    list.replaceChildren(...vault.contacts.map(item => {
+      const card = node('article', undefined, 'contact-card');
+      const head = node('div', undefined, 'contact-card-head');
+      const title = node('div');
+      const contextParts = [
+        item.sourceTitle && item.sourceTitle !== '@' + item.handle ? item.sourceTitle : '',
+        item.epoch ? 'Epoch ' + item.epoch : '',
+      ].filter(Boolean);
+      title.append(
+        node('strong', item.handle ? '@' + item.handle : 'Anonymous'),
+        node('span', contextParts.length ? ' · ' + contextParts.join(' · ') : '', 'muted'),
+      );
+      const actions = node('div', undefined, 'actions');
+      const confirmHost = node('div', undefined, 'actions inline-confirmation');
+      actions.append(
+        button('Copy', () => void run(async () => {
+          await navigator.clipboard.writeText(item.contact);
+        }, '', 'Contact copied.')),
+        button('Remove', () => {
+          confirmHost.replaceChildren(
+            node('span', 'Remove this saved contact?'),
+            button('Confirm remove', () => void run(() => removeContactFromVault(item.id), 'Removing contact…', 'Contact removed.'), 'danger compact'),
+            button('Cancel', () => confirmHost.replaceChildren()),
+          );
+        }, 'danger compact'),
+      );
+      head.append(title, actions);
+      card.append(head, node('p', item.contact, 'contact-value'));
+      if (item.note) card.append(node('small', item.note, 'muted'));
+      card.append(confirmHost);
+      return card;
+    }));
+  }
+
   function renderIntroductions() {
-    byId('intro-list').replaceChildren(...introductions.map(entry => {
+    const visible = visibleIntroductions();
+    byId('intro-list').replaceChildren(...visible.map(entry => {
       const row = node('li');
       const control = button('', () => {
         if (running) return;
@@ -650,37 +796,29 @@ export function communityUi(config, changeBusy, refreshMembership) {
         void run(loadIntro);
       });
       control.setAttribute('aria-pressed', entry.id === selectedIntroId);
-      control.append(node('strong', entry.title), node('small',
-        (entry.role === 'requester' ? 'Requester' : 'Responder') + ' · With '
-        + moderatedAuthorLabel(introPeerAuthor(entry)) + ' · ' + entry.preview.slice(0, 160)));
+      const subtitle = entry.kind === ConversationKind.Direct
+        ? 'Direct' + (entry.ignored ? ' · Ignored' : '') + ' · ' + entry.preview.slice(0, 140)
+        : (entry.role === 'requester' ? 'Requester' : 'Responder')
+          + (entry.ignored ? ' · Ignored' : '')
+          + ' · With ' + moderatedAuthorLabel(introPeerAuthor(entry)) + ' · ' + entry.preview.slice(0, 140);
+      control.append(node('strong', entry.title), node('small', subtitle));
       row.append(control);
       return row;
     }));
   }
+
   async function loadIntroductions() {
     await loadBoard();
     await loadIntro();
   }
-  async function loadIntro() {
-    const current = selectIntroduction(introductions, selectedIntroId);
-    selectedIntroId = current?.id;
-    renderIntroductions();
-    introDetail.replaceChildren();
-    if (!current) {
-      introDetail.append(node('p', 'Introductions appear when you receive a private response or send one on another member’s post.', 'hint'));
-      return;
-    }
-    const service = client;
-    const epoch = visibleEpoch;
-    const { title, post, response } = current;
-    const data = service.introduction(post, response);
-    let state;
-    try { state = await service.status(data); }
-    catch (error) {
-      if (error.status !== 404) throw error;
-      state = {};
-    }
-    if (client !== service || selectedIntroId !== current.id || visibleEpoch !== epoch) return;
+
+  function renderChatBubble(label, text, own) {
+    const bubble = node('div', undefined, 'chat-bubble' + (own ? ' is-own' : ''));
+    bubble.append(node('span', label, 'chat-meta'), node('p', text));
+    return bubble;
+  }
+
+  function renderRevealControls(host, { service, epoch, data, state, title, peerAuthor }) {
     const requester = data.role === 'requester';
     const own = requester ? 'req' : 'resp';
     const peer = requester ? 'resp' : 'req';
@@ -691,56 +829,179 @@ export function communityUi(config, changeBusy, refreshMembership) {
       ['Your deposit', deposited], ['Their deposit', state['has_' + peer + '_deposit']],
       ['Your acceptance', state[own + '_accepted']], ['Their acceptance', state[peer + '_accepted']],
     ]) progress.append(node('span', label + (value ? ' ✓' : ' pending'), value ? 'badge' : 'badge warn'));
-    introDetail.append(
-      node('h3', title),
-      node('p', (requester ? 'Requester' : 'Responder') + ' · With '
-        + moderatedAuthorLabel(introPeerAuthor(current)) + ' · Epoch ' + epoch, 'muted'),
-      progress,
-    );
+    host.append(progress);
     if (!requester && !state.has_req_deposit) {
-      introDetail.append(node('p', 'Your response has been sent. You can deposit your contact details now, or wait for the requester to deposit first.', 'hint'));
+      host.append(node('p', 'You can deposit your contact details now, or wait for the other member to deposit first.', 'hint'));
     }
     if (!deposited && epoch === visibleEpoch && client) {
       const form = node('form', undefined, 'stack');
       const submit = node('button', 'Deposit encrypted contact');
       submit.type = 'submit';
       form.append(formText('Contact details to share', 'contact'), submit);
-      introDetail.append(form);
+      host.append(form);
       onSubmit(form, async ({ contact }) => {
         await service.deposit(data, contact.trim());
         await loadIntro();
       }, 'Depositing contact…', 'Contact deposited.');
     } else if (!state.committed) {
       if (bothDeposited && !state[own + '_accepted']) {
-        introDetail.append(button('Accept introduction', () => void run(async () => {
+        host.append(button('Accept introduction', () => void run(async () => {
           await service.accept(data, state);
           await loadIntro();
         }, 'Signing acceptance…', 'Acceptance recorded.')));
       } else {
         const note = !deposited ? 'Deposits are closed for this epoch.' :
           bothDeposited ? 'Waiting for the other member to accept.' : 'Waiting for the other member to deposit.';
-        introDetail.append(node('p', note, 'hint'));
+        host.append(node('p', note, 'hint'));
       }
     } else if (state[own + '_acked']) {
-      introDetail.append(node('p', 'Contact acknowledged and removed from the introduction.', 'hint'));
+      host.append(node('p', 'Contact acknowledged and removed from the introduction.', 'hint'));
     } else {
       const actions = node('div', undefined, 'actions');
       const value = node('p', undefined, 'contact-value');
       value.hidden = true;
+      let revealedContact = '';
+      const saveContact = button('Save to Contacts', () => void run(async () => {
+        await saveContactToVault({
+          id: data.hid,
+          handle: peerAuthor?.handle ?? '',
+          contact: revealedContact,
+          sourceTitle: title,
+          epoch,
+          savedAt: Math.floor(Date.now() / 1000),
+        });
+        saveContact.textContent = 'Saved ✓';
+        saveContact.disabled = true;
+      }, 'Saving contact locally…', 'Saved to local encrypted Contacts.'));
+      saveContact.hidden = true;
       const acknowledge = button('Acknowledge and delete', () => void run(async () => {
         await service.ack(data);
         await loadIntro();
       }, 'Deleting received package…', 'Contact package deleted.'));
       acknowledge.disabled = true;
       const reveal = button('Reveal contact', () => void run(async () => {
-        value.textContent = await service.reveal(data, state);
+        revealedContact = await service.reveal(data, state);
+        value.textContent = revealedContact;
         value.hidden = false;
         reveal.hidden = true;
+        saveContact.hidden = false;
+        saveContact.disabled = false;
         acknowledge.disabled = false;
       }));
-      actions.append(reveal, acknowledge);
-      introDetail.append(node('p', 'Both members accepted.', 'hint'), actions, value);
+      actions.append(reveal, saveContact, acknowledge);
+      host.append(node('p', 'Both members accepted.', 'hint'), actions, value);
     }
+  }
+
+  async function loadIntro() {
+    const visible = visibleIntroductions();
+    const current = selectIntroduction(visible, selectedIntroId);
+    selectedIntroId = current?.id;
+    renderIntroductions();
+    introDetail.replaceChildren();
+    if (!current) {
+      introDetail.append(node('p', 'Conversations appear when you send or receive a private response, or message a @handle directly from the board.', 'hint'));
+      return;
+    }
+    const service = client;
+    const epoch = visibleEpoch;
+    const peerAuthor = introPeerAuthor(current);
+    const peerLabel = moderatedAuthorLabel(peerAuthor);
+    const isDirect = current.kind === ConversationKind.Direct;
+    const data = isDirect ? current.intro : service.introduction(current.post, current.response);
+
+    let state = {};
+    let chatMessages = [];
+    if (data) {
+      const [statusResult, introMsgs] = await Promise.all([
+        service.status(data).catch(error => {
+          if (error.status !== 404) throw error;
+          return {};
+        }),
+        isDirect ? Promise.resolve([]) : service.introMessages(data),
+      ]);
+      state = statusResult;
+      chatMessages = introMsgs;
+    }
+    if (client !== service || selectedIntroId !== current.id || visibleEpoch !== epoch) return;
+
+    const header = node('div', undefined, 'chat-header');
+    const heading = node('div');
+    const subtitle = isDirect
+      ? 'Direct message · With ' + peerLabel + ' · Epoch ' + epoch
+      : (current.role === 'requester' ? 'Requester' : 'Responder') + ' · With ' + peerLabel + ' · Epoch ' + epoch;
+    heading.append(node('h3', current.title), node('p', subtitle, 'muted'));
+    header.append(
+      heading,
+      button(current.ignored ? 'Restore' : 'Ignore', () => void run(
+        () => toggleIgnoreConversation(current.id),
+        'Updating conversation…',
+        current.ignored ? 'Conversation restored.' : 'Conversation ignored.',
+      )),
+    );
+    introDetail.append(header);
+
+    const thread = node('div', undefined, 'chat-thread');
+    thread.id = 'chat-messages';
+    if (isDirect) {
+      for (const msg of current.messages) {
+        const senderLabel = msg.own ? 'You (@' + msg.sender.handle + ')' : moderatedAuthorLabel(msg.sender);
+        thread.append(renderChatBubble(senderLabel, msg.text, msg.own));
+      }
+    } else {
+      if (current.role === 'requester') {
+        thread.append(renderChatBubble(peerLabel + ' · Initial response', current.response.text, false));
+      } else {
+        thread.append(node('p', 'Your private response opened this conversation. You can chat here before exchanging real-world contact details.', 'hint'));
+      }
+      for (const msg of chatMessages) {
+        thread.append(renderChatBubble(msg.own ? 'You' : peerLabel, msg.text, msg.own));
+      }
+    }
+    introDetail.append(thread);
+
+    const canSendDirect = !isDirect || (persona?.status === 'active' && persona.active_in_epoch);
+    if (epoch === visibleEpoch && client && canSendDirect) {
+      const chatForm = node('form', undefined, 'stack chat-form');
+      chatForm.id = 'chat-form';
+      const field = formText('Encrypted message', 'text', 2);
+      const area = field.querySelector('textarea');
+      area.maxLength = 1200;
+      area.placeholder = 'Write an encrypted message (up to 8 per day)…';
+      const sendBtn = node('button', 'Send message');
+      sendBtn.type = 'submit';
+      chatForm.append(field, sendBtn);
+      introDetail.append(chatForm);
+      onSubmit(chatForm, async ({ text }) => {
+        if (isDirect) {
+          await service.sendDirectMessage(current.peer, text.trim());
+          rememberDmPeer(current.peer.persona_pk_hash);
+          await loadIntroductions();
+        } else {
+          await service.sendIntroMessage(data, text.trim());
+          await loadIntro();
+        }
+      }, 'Sending encrypted message…', 'Message sent.');
+    } else if (isDirect) {
+      introDetail.append(node('p', 'Claim or activate a handle in Membership to reply in direct messages.', 'hint'));
+    }
+
+    const revealSection = node('details', undefined, 'divider reveal-section');
+    revealSection.id = 'intro-reveal-section';
+    const hasActivity = Boolean(state.has_req_deposit || state.has_resp_deposit || state.committed);
+    revealSection.open = !isDirect || hasActivity;
+    const summaryLabel = state.committed ? 'Exchange real contact (double opt-in · Committed)'
+      : hasActivity ? 'Exchange real contact (double opt-in · In progress)'
+        : 'Exchange real contact (double opt-in)';
+    revealSection.append(node('summary', summaryLabel));
+    const revealBody = node('div', undefined, 'details-body');
+    if (data) {
+      renderRevealControls(revealBody, { service, epoch, data, state, title: current.title, peerAuthor });
+    } else {
+      revealBody.append(node('p', 'Once ' + peerLabel + ' replies, you can start a double-opt-in contact exchange here.', 'hint'));
+    }
+    revealSection.append(revealBody);
+    introDetail.append(revealSection);
   }
 
   async function loadPolls() {
@@ -789,6 +1050,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
       active ? 'No polls yet.' : 'Sealed membership and the epoch key unlock polls.', 'hint')]));
   }
 
+  byId('toggle-ignored').addEventListener('click', () => {
+    showIgnored = !showIgnored;
+    updateIntroductions();
+    void run(loadIntro);
+  });
   byId('refresh-board').addEventListener('click', () => void run(loadBoard, 'Refreshing board…'));
   byId('refresh-intro').addEventListener('click', () => void run(loadIntroductions, 'Refreshing introductions…'));
   byId('refresh-polls').addEventListener('click', () => void run(loadPolls, 'Refreshing tallies…'));
@@ -1019,9 +1285,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
       unlocked = false;
       try { sessionStorage.removeItem(tabStorageKey); }
       catch { /* Ignore unavailable sessionStorage. */ }
-      client = visibleEpoch = authPubkey = responseStorageKey = selectedIntroId = undefined;
+      client = visibleEpoch = authPubkey = responseStorageKey = dmPeersKey = selectedIntroId = undefined;
       introductions = [];
       responded = [];
+      dmPeers = [];
+      directThreads = [];
+      vault = { contacts: [], ignored: [] };
+      showIgnored = false;
       storageNotice = '';
       posts = [];
       commentCounts = {};
@@ -1039,10 +1309,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
       enable('new-post', false);
       enable('new-poll', false);
       persona = undefined;
+      personasByHash = new Map();
       moderatorHashes = new Set();
       takenHandles = new Set();
       rerollAttempt = 0;
       renderPersona();
+      renderContacts();
+      byId('toggle-ignored').hidden = true;
       for (const id of ['board-posts', 'board-responses', 'intro-list', 'intro-detail', 'poll-list']) byId(id).replaceChildren();
       select('membership');
       byId('member-tabs').hidden = true;
@@ -1052,6 +1325,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       if (client === next && visibleEpoch === epoch) return;
       client = next;
       persona = undefined;
+      personasByHash = new Map();
       moderatorHashes = new Set();
       takenHandles = new Set();
       rerollAttempt = 0;
@@ -1060,14 +1334,24 @@ export function communityUi(config, changeBusy, refreshMembership) {
       selectedIntroId = undefined;
       introductions = [];
       responded = [];
+      dmPeers = [];
+      directThreads = [];
+      vault = { contacts: [], ignored: [] };
+      showIgnored = false;
       storageNotice = '';
       responseStorageKey = undefined;
+      dmPeersKey = undefined;
       byId('intro-list').replaceChildren();
       introDetail.replaceChildren();
+      byId('toggle-ignored').hidden = true;
+      renderContacts();
       if (client) {
         responseStorageKey = respondedStorageKey(config.deploymentId, epoch, authPubkey);
+        dmPeersKey = dmPeersStorageKey(config.deploymentId, epoch, authPubkey);
         try { responded = parseRespondedPosts(JSON.parse(sessionStorage.getItem(responseStorageKey) ?? '[]')); }
         catch { storageNotice = 'Saved response references are unavailable in this browser.'; }
+        try { dmPeers = parseDmPeers(JSON.parse(sessionStorage.getItem(dmPeersKey) ?? '[]')); }
+        catch { dmPeers = []; }
       }
       posts = [];
       commentCounts = {};

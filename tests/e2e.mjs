@@ -21,6 +21,7 @@ import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
 import { api, adminCall, adminClient, claimAdminGrant, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import { commentPayloadDigest, paddedSizes } from '../sdk/community-format.mjs';
+import { dmInboxTag, mailboxAad, mailboxPayloadDigest, personaKemPublicKey } from '../sdk/messages.mjs';
 import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPeriod, verifyProof, voteMessage } from '../sdk/zk.mjs';
 
 assert.equal(process.versions.node.split('.')[0], '24', 'Use Node 24');
@@ -726,6 +727,15 @@ try {
   const requester = aliceCommunity.introduction(alicePost, response);
   const responder = bobCommunity.introduction(bobPost);
   assert.equal(requester.hid, responder.hid);
+  const introMsg1 = 'Before we exchange emails, does Wednesday afternoon work?';
+  const introMsg2 = 'Wednesday 3pm works great, ready to swap contacts.';
+  communitySecrets.push(introMsg1, introMsg2);
+  await aliceCommunity.sendIntroMessage(requester, introMsg1);
+  await bobCommunity.sendIntroMessage(responder, introMsg2);
+  const aliceIntroMsgs = await aliceCommunity.introMessages(requester);
+  const bobIntroMsgs = await bobCommunity.introMessages(responder);
+  assert.deepEqual(aliceIntroMsgs.map(m => [m.own, m.text]), [[true, introMsg1], [false, introMsg2]]);
+  assert.deepEqual(bobIntroMsgs.map(m => [m.own, m.text]), [[false, introMsg1], [true, introMsg2]]);
   const contacts = ['alice@example.com', 'bob@example.com'];
   communitySecrets.push(...contacts);
   const noPackages = async (expected) => {
@@ -918,6 +928,64 @@ try {
   });
   const verifiedAnonReply = receivedPersonaReplies.find(item => item.response_id === carolAnonReply.response_id);
   assert.equal(verifiedAnonReply.author, null);
+
+  // Direct @handle DMs: encrypted inbox discovery, deterministic sent recovery, forged DM rejection, and blind double-opt-in reveal.
+  const dmText1 = 'Hey slate-beacon, want to compare design notes privately?';
+  const dmText2 = 'Sure cedar-harbor, let us swap Signal handles.';
+  const forgedDmText = 'Impersonated DM pretending to be cedar-harbor.';
+  const dmContacts = ['cedar@signal.example', 'slate@signal.example'];
+  communitySecrets.push(dmText1, dmText2, forgedDmText, ...dmContacts);
+  await alicePersonas.sendDirectMessage(bobPersona, dmText1);
+  // Carol forges a DM into Bob's inbox impersonating Alice's handle; Bob must drop it fail-closed.
+  {
+    const forgedId = hex(randomBytes(16));
+    const bobTag = dmInboxTag(D, 1, bobPersona.persona_pk_hash);
+    const ephem = randomBytes(32);
+    const ephem_pub = hex(x25519.getPublicKey(ephem));
+    const aad = mailboxAad(D, 1, forgedId, bobTag, ephem_pub);
+    const shared = x25519.getSharedSecret(ephem, unhex(personaKemPublicKey(bobPersona.persona_pk), 32));
+    const boxKey = derive(shared, aad, 32);
+    const forgedPayload = {
+      kind: 'direct', msg_id: forgedId,
+      sender_persona_pk: rotatedPersona.persona_pk,
+      recipient_persona_pk_hash: bobPersona.persona_pk_hash,
+      intro_kem_pub: hex(x25519.getPublicKey(randomBytes(32))),
+      intro_sig_pub: publicKey(randomBytes(32)),
+      text: forgedDmText,
+      sender_sig: '22'.repeat(64),
+    };
+    const forgedBox = { ephem_pub, ...(await encryptPadded(boxKey, forgedPayload, paddedSizes.mailbox, aad)) };
+    const forgedProof = await proveMembership(carol.entropy, D, 1,
+      (await checkMembership(config, epoch1, carol.entropy, 1, null, communityFetch)).members,
+      messageHash(D, 1, 'post', mailboxPayloadDigest(forgedId, bobTag, forgedBox)),
+      scopeHash(D, 1, 'post', utcPeriod(), 4));
+    await coordinator('mailbox', {
+      epoch: 1, period: utcPeriod(), slot: 4, msg_id: forgedId, tag_hex: bobTag, ...forgedBox, proof: forgedProof,
+    });
+  }
+  const bobDmsBeforeReply = await bobPersonas.directMessages();
+  assert.equal(bobDmsBeforeReply.length, 1);
+  assert.equal(bobDmsBeforeReply[0].peer.handle, 'cedar-harbor');
+  assert.deepEqual(bobDmsBeforeReply[0].messages.map(m => [m.own, m.text]), [[false, dmText1]]);
+  await bobPersonas.sendDirectMessage(rotatedPersona, dmText2);
+  // Alice recovers both her own sent DM and Bob's reply purely from her recovery phrase (no peerHashes cache).
+  const [aliceDmThread] = await alicePersonas.directMessages();
+  const [bobDmThread] = await bobPersonas.directMessages();
+  assert.deepEqual(aliceDmThread.messages.map(m => [m.own, m.text]), [[true, dmText1], [false, dmText2]]);
+  assert.deepEqual(bobDmThread.messages.map(m => [m.own, m.text]), [[false, dmText1], [true, dmText2]]);
+  assert.equal(aliceDmThread.intro.hid, bobDmThread.intro.hid);
+  assert.notEqual(aliceDmThread.intro.req_sig_pub, rotatedPersona.persona_pk);
+  assert.notEqual(aliceDmThread.intro.resp_sig_pub, bobPersona.persona_pk);
+  await alicePersonas.deposit(aliceDmThread.intro, dmContacts[0]);
+  await bobPersonas.deposit(bobDmThread.intro, dmContacts[1]);
+  const dmBothDeposited = await alicePersonas.status(aliceDmThread.intro);
+  await alicePersonas.accept(aliceDmThread.intro, dmBothDeposited);
+  await bobPersonas.accept(bobDmThread.intro, dmBothDeposited);
+  const dmCommitted = await alicePersonas.status(aliceDmThread.intro);
+  assert.equal(await alicePersonas.reveal(aliceDmThread.intro, dmCommitted), dmContacts[1]);
+  assert.equal(await bobPersonas.reveal(bobDmThread.intro, dmCommitted), dmContacts[0]);
+  await alicePersonas.ack(aliceDmThread.intro);
+  await bobPersonas.ack(bobDmThread.intro);
   const carolPost = await carolPersonas.postBoard(postFields);
   const contentWithPersonas = await steward('content');
   assert.equal(contentWithPersonas.handle_salt, handleSalt);

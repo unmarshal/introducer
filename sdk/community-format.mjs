@@ -3,7 +3,7 @@ import { canonical, derive, hashValue, hex, isHex, publicKey, requireValue, unhe
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 
-export const paddedSizes = Object.freeze({ persona: 256, comment: 2048, board: 4096, response: 1024, contact: 1024, poll: 2048 });
+export const paddedSizes = Object.freeze({ persona: 256, comment: 2048, mailbox: 2048, board: 4096, response: 1024, contact: 1024, poll: 2048 });
 
 export const packageHash = ({ ephem_pub, iv_hex, ciphertext_hex }) =>
   hashValue(['intro-pkg-v1', ephem_pub, iv_hex, ciphertext_hex]);

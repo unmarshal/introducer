@@ -12,6 +12,11 @@ import {
   personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
   ResponseAttributionState, responsePersonaSigValue, verifyResponsePersona,
 } from '../sdk/persona.mjs';
+import {
+  ConversationKind, MessageVerificationState, introChatTag, introMessageSigValue,
+  dmInboxTag, dmPairId, dmMessageSigValue, personaKemPublicKey, personaKemSecretKey,
+  verifyIntroMessage, verifyDirectMessage, parseContactsVault,
+} from '../sdk/messages.mjs';
 import { buildCommentTree } from '../pwa/community-ui.mjs';
 import * as boardFormats from '../sdk/community-format.mjs';
 import { modHideSigValue, modMuteSigValue } from '../sdk/index.mjs';
@@ -147,6 +152,71 @@ import { startStewards } from '../stewards/server.mjs';
   assert.deepEqual(verifyResponsePersona('sample', 1, attributedResponse, authors).state, ResponseAttributionState.Invalid);
   const inactiveAuthors = new Map([[key.persona_pk_hash, { ...authors.get(key.persona_pk_hash), active_in_epoch: false }]]);
   assert.deepEqual(verifyResponsePersona('sample', 2, attributedResponse, inactiveAuthors).state, ResponseAttributionState.Invalid);
+
+  // Pairwise intro messages, direct persona messages, and local encrypted vault parsing fail closed.
+  const reqSigSeed = new Uint8Array(32).fill(11);
+  const respSigSeed = new Uint8Array(32).fill(12);
+  const introFixture = {
+    hid: 'aa'.repeat(32), role: 'requester',
+    req_sig_pub: publicKey(reqSigSeed), resp_sig_pub: publicKey(respSigSeed),
+  };
+  const msgRow = { msg_id: '55'.repeat(16), created_at: 1700000000 };
+  const validIntroMsg = {
+    kind: ConversationKind.PostIntro, hid: introFixture.hid, msg_id: msgRow.msg_id,
+    role: 'responder', text: 'What time works?',
+    sender_sig: signValue(respSigSeed, introMessageSigValue('sample', 2, introFixture.hid, msgRow.msg_id, 'responder', 'What time works?')),
+  };
+  assert.equal(verifyIntroMessage('sample', 2, introFixture, msgRow, validIntroMsg).state, MessageVerificationState.Verified);
+  for (const bad of [
+    { ...validIntroMsg, role: 'requester' },
+    { ...validIntroMsg, text: 'Tampered' },
+    { ...validIntroMsg, hid: 'bb'.repeat(32) },
+    { ...validIntroMsg, msg_id: '66'.repeat(16) },
+    { ...validIntroMsg, sender_sig: '00'.repeat(64) },
+  ]) {
+    assert.equal(verifyIntroMessage('sample', 2, introFixture, msgRow, bad).state, MessageVerificationState.Invalid);
+  }
+  assert.equal(verifyIntroMessage('sample', 1, introFixture, msgRow, validIntroMsg).state, MessageVerificationState.Invalid);
+  assert.equal(introChatTag('sample', 2, introFixture.hid).length, 64);
+
+  assert.deepEqual(dmPairId('sample', 2, key.persona_pk_hash, attackerKey.persona_pk_hash),
+    dmPairId('sample', 2, attackerKey.persona_pk_hash, key.persona_pk_hash));
+  assert.equal(dmInboxTag('sample', 2, key.persona_pk_hash).length, 64);
+  assert.equal(personaKemSecretKey(key.seed).length, 32);
+  const dmKemPub = personaKemPublicKey(key.persona_pk);
+  const dmSigPub = publicKey(reqSigSeed);
+  const validDm = {
+    kind: ConversationKind.Direct, msg_id: msgRow.msg_id,
+    sender_persona_pk: key.persona_pk, recipient_persona_pk_hash: attackerKey.persona_pk_hash,
+    intro_kem_pub: dmKemPub, intro_sig_pub: dmSigPub, text: 'Direct hello.',
+    sender_sig: signValue(key.seed, dmMessageSigValue(
+      'sample', 2, msgRow.msg_id, key.persona_pk, attackerKey.persona_pk_hash, dmKemPub, dmSigPub, 'Direct hello.',
+    )),
+  };
+  assert.equal(verifyDirectMessage('sample', 2, attackerKey.persona_pk_hash, msgRow, validDm, authors).state,
+    MessageVerificationState.Verified);
+  for (const bad of [
+    { ...validDm, text: 'Forged' },
+    { ...validDm, intro_kem_pub: '00'.repeat(32) },
+    { ...validDm, intro_sig_pub: publicKey(respSigSeed) },
+    { ...validDm, recipient_persona_pk_hash: key.persona_pk_hash },
+    { ...validDm, sender_sig: signValue(attackerKey.seed, dmMessageSigValue(
+      'sample', 2, msgRow.msg_id, key.persona_pk, attackerKey.persona_pk_hash, dmKemPub, dmSigPub, 'Direct hello.',
+    )) },
+  ]) {
+    assert.equal(verifyDirectMessage('sample', 2, attackerKey.persona_pk_hash, msgRow, bad, authors).state,
+      MessageVerificationState.Invalid);
+  }
+  assert.equal(verifyDirectMessage('sample', 2, attackerKey.persona_pk_hash, msgRow, validDm, inactiveAuthors).state,
+    MessageVerificationState.Invalid);
+  assert.deepEqual(parseContactsVault({
+    contacts: [{ id: '1', handle: 'cedar-harbor', contact: '  alice@example.com  ', note: 'mentor', epoch: 2, savedAt: 10 },
+      { id: '1', contact: 'duplicate' }, { id: '2', contact: '   ' }],
+    ignored: ['direct:aa', 'direct:aa', 123, ''],
+  }), {
+    contacts: [{ id: '1', handle: 'cedar-harbor', contact: 'alice@example.com', note: 'mentor', sourceTitle: '', epoch: 2, savedAt: 10 }],
+    ignored: ['direct:aa'],
+  });
 }
 
 // Wire domains must remain identical to the Rust verifier, including decimal strings.

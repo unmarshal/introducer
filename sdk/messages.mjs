@@ -1,0 +1,208 @@
+import { ed25519 } from '@noble/curves/ed25519.js';
+import {
+  derive, digest, hashValue, hex, isHex, requireValue, unhex, utf8ToBytes,
+  validDeployment, validEpoch, validPublicKey, verifyValue,
+} from './crypto.mjs';
+
+export const ConversationKind = Object.freeze({
+  PostIntro: 'post_intro',
+  Direct: 'direct',
+});
+
+export const MessageVerificationState = Object.freeze({
+  Verified: 'verified',
+  Invalid: 'invalid',
+});
+
+const isNonEmptyText = value => typeof value === 'string' && value.trim().length > 0;
+const isValidKemPub = value => isHex(value, 32) && value !== '00'.repeat(32);
+
+// Matches crates/proxeny-core/src/protocol/community.rs (`ObjectKind::Mailbox`).
+export const mailboxPayloadDigest = (msgId, tagHex, box) => hashValue([
+  'intro-mailbox-v1', msgId, tagHex, box.ephem_pub, box.iv_hex, box.ciphertext_hex,
+]);
+
+export const mailboxAad = (D, epoch, msgId, tagHex, ephemPub) => [
+  'proxeny-mailbox-v1', D, String(epoch), msgId, tagHex, ephemPub,
+];
+
+export function introChatTag(D, epoch, hid) {
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(hid, 32), 'Invalid introduction ID');
+  return hashValue(['proxeny-intro-chat-tag-v1', D, String(epoch), hid]);
+}
+
+export const introMessageSigValue = (D, epoch, hid, msgId, role, text) => [
+  'proxeny-intro-msg-v1', D, String(epoch), hid, msgId, role, digest(utf8ToBytes(text)),
+];
+
+export function deriveIntroMessageKey(sharedSecret, D, epoch, tagHex, msgId, ephemPub) {
+  return derive(sharedSecret, ['proxeny-intro-msg-key-v1', D, String(epoch), tagHex, msgId, ephemPub], 32);
+}
+
+export function dmInboxTag(D, epoch, recipientPersonaPkHash) {
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(recipientPersonaPkHash, 32), 'Invalid recipient persona hash');
+  return hashValue(['proxeny-dm-inbox-v1', D, String(epoch), recipientPersonaPkHash]);
+}
+
+export function dmPairId(D, epoch, pkHashA, pkHashB) {
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(pkHashA, 32) && isHex(pkHashB, 32), 'Invalid persona hash');
+  requireValue(pkHashA !== pkHashB, 'Cannot open a direct thread with yourself');
+  const [first, second] = pkHashA < pkHashB ? [pkHashA, pkHashB] : [pkHashB, pkHashA];
+  return {
+    pairId: hashValue(['proxeny-dm-intro-v1', D, String(epoch), first, second]).slice(0, 32),
+    first,
+    second,
+  };
+}
+
+export const dmMessageSigValue = (
+  D, epoch, msgId, senderPersonaPk, recipientPersonaPkHash, introKemPub, introSigPub, text,
+) => [
+  'proxeny-dm-msg-v1', D, String(epoch), msgId, senderPersonaPk,
+  recipientPersonaPkHash, introKemPub, introSigPub, digest(utf8ToBytes(text)),
+];
+
+export function personaKemPublicKey(personaPk) {
+  requireValue(validPublicKey(personaPk), 'Invalid persona public key');
+  return hex(ed25519.utils.toMontgomery(unhex(personaPk, 32)));
+}
+
+export function personaKemSecretKey(personaSeed) {
+  requireValue(personaSeed instanceof Uint8Array && personaSeed.length === 32, 'Invalid persona seed');
+  return ed25519.utils.toMontgomerySecret(personaSeed);
+}
+
+// Deterministic per-message X25519 scalar lets the sender re-derive and decrypt sent DMs on any device.
+export function deriveDmEphemeral(senderPersonaSeed, D, epoch, recipientPersonaPkHash, msgId) {
+  requireValue(senderPersonaSeed instanceof Uint8Array && senderPersonaSeed.length === 32, 'Invalid persona seed');
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(recipientPersonaPkHash, 32), 'Invalid recipient persona hash');
+  requireValue(isHex(msgId, 16), 'Invalid message ID');
+  return derive(senderPersonaSeed, ['proxeny-dm-ephem-v1', D, String(epoch), recipientPersonaPkHash, msgId], 32);
+}
+
+// Fail closed on any role mismatch, forged signature, or cross-thread transplant.
+export function verifyIntroMessage(D, epoch, intro, row, payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  if (payload.kind !== ConversationKind.PostIntro || payload.hid !== intro.hid || payload.msg_id !== row.msg_id) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  if (payload.role !== 'requester' && payload.role !== 'responder') {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  if (!isNonEmptyText(payload.text) || !isHex(payload.sender_sig, 64)) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  const expectedSigPub = payload.role === 'requester' ? intro.req_sig_pub : intro.resp_sig_pub;
+  const signed = introMessageSigValue(D, epoch, intro.hid, row.msg_id, payload.role, payload.text);
+  if (!verifyValue(expectedSigPub, signed, payload.sender_sig)) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  return {
+    state: MessageVerificationState.Verified,
+    message: {
+      msg_id: row.msg_id,
+      kind: ConversationKind.PostIntro,
+      hid: intro.hid,
+      role: payload.role,
+      own: payload.role === intro.role,
+      text: payload.text,
+      created_at: row.created_at,
+    },
+  };
+}
+
+// Fail closed unless sender_persona_pk is active in this epoch and signed all message and intro key fields.
+export function verifyDirectMessage(D, epoch, expectedRecipientHash, row, payload, authorsByHash) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  if (payload.kind !== ConversationKind.Direct || payload.msg_id !== row.msg_id) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  if (payload.recipient_persona_pk_hash !== expectedRecipientHash) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  if (!isNonEmptyText(payload.text) || !validPublicKey(payload.sender_persona_pk)
+    || !isValidKemPub(payload.intro_kem_pub) || !validPublicKey(payload.intro_sig_pub)
+    || !isHex(payload.sender_sig, 64)) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  const senderHash = digest(unhex(payload.sender_persona_pk, 32));
+  if (senderHash === expectedRecipientHash) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  const sender = authorsByHash.get(senderHash);
+  if (!sender || !sender.active_in_epoch || sender.persona_pk !== payload.sender_persona_pk) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  const signed = dmMessageSigValue(
+    D, epoch, row.msg_id, payload.sender_persona_pk, expectedRecipientHash,
+    payload.intro_kem_pub, payload.intro_sig_pub, payload.text,
+  );
+  if (!verifyValue(payload.sender_persona_pk, signed, payload.sender_sig)) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
+  return {
+    state: MessageVerificationState.Verified,
+    message: {
+      msg_id: row.msg_id,
+      kind: ConversationKind.Direct,
+      sender: {
+        handle: sender.handle,
+        status: sender.status,
+        persona_pk_hash: sender.persona_pk_hash,
+        own: sender.own,
+      },
+      recipient_persona_pk_hash: expectedRecipientHash,
+      intro_kem_pub: payload.intro_kem_pub,
+      intro_sig_pub: payload.intro_sig_pub,
+      text: payload.text,
+      created_at: row.created_at,
+    },
+  };
+}
+
+export function contactsVaultStorageKey(deploymentId, authPubkey) {
+  requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
+  requireValue(validPublicKey(authPubkey), 'Invalid member key');
+  return 'proxeny-vault:' + hashValue(['proxeny-local-contacts-v1', deploymentId, authPubkey]);
+}
+
+export function parseContactsVault(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { contacts: [], ignored: [] };
+  }
+  const contacts = [];
+  const seenIds = new Set();
+  if (Array.isArray(raw.contacts)) {
+    for (const item of raw.contacts) {
+      if (!item || typeof item !== 'object') continue;
+      if (typeof item.id !== 'string' || !item.id || seenIds.has(item.id)) continue;
+      if (!isNonEmptyText(item.contact)) continue;
+      seenIds.add(item.id);
+      contacts.push({
+        id: item.id,
+        handle: typeof item.handle === 'string' ? item.handle : '',
+        contact: item.contact.trim(),
+        note: typeof item.note === 'string' ? item.note.trim().slice(0, 240) : '',
+        sourceTitle: typeof item.sourceTitle === 'string' ? item.sourceTitle.slice(0, 160) : '',
+        epoch: Number.isSafeInteger(item.epoch) && item.epoch > 0 ? item.epoch : null,
+        savedAt: Number.isSafeInteger(item.savedAt) && item.savedAt > 0 ? item.savedAt : 0,
+      });
+    }
+  }
+  const ignored = Array.isArray(raw.ignored)
+    ? [...new Set(raw.ignored.filter(id => typeof id === 'string' && id.length > 0 && id.length <= 128))]
+    : [];
+  return { contacts, ignored };
+}

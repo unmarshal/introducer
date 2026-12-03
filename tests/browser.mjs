@@ -334,7 +334,56 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await kestrelReplyCard.getByRole('button', { name: 'Open introduction', exact: true }).click();
     await page.locator('#intro-detail').getByText(/Requester · With @patient-kestrel · Epoch 2/u).waitFor();
     await page.locator('#intro-list button').filter({ hasText: 'With @patient-kestrel' }).waitFor();
+    // Pre-reveal encrypted chat inside a post conversation.
+    await page.locator('#chat-form textarea').fill('Does Thursday evening work for a quick chat?');
+    await page.locator('#chat-form button[type=submit]').click();
+    await page.locator('#chat-messages').getByText('Does Thursday evening work for a quick chat?', { exact: true }).waitFor({ timeout: 60_000 });
+    // Direct @handle DM + double-opt-in reveal + local encrypted Contacts vault + Ignore/Restore.
+    const kestrelPersona = (await peerClient.personas()).find(item => item.handle === 'patient-kestrel');
+    const quietPersona = (await aliceClient.personas()).find(item => item.handle === 'quiet-foundry');
+    assert(kestrelPersona && quietPersona);
+    await aliceClient.sendDirectMessage(kestrelPersona, 'Direct ping from quiet-foundry');
+    await peerClient.sendDirectMessage(quietPersona, 'Reply from patient-kestrel');
+    await page.locator('#tab-introductions').click();
+    const dmBtn = page.locator('#intro-list button').filter({ hasText: '@patient-kestrel' }).filter({ hasText: 'Direct' });
+    await dmBtn.waitFor();
+    await dmBtn.click();
+    await page.locator('#chat-messages').getByText('Direct ping from quiet-foundry', { exact: true }).waitFor();
+    await page.locator('#chat-messages').getByText('Reply from patient-kestrel', { exact: true }).waitFor();
+    const [dmThreadPeer] = await peerClient.directMessages();
+    const [dmThreadAlice] = await aliceClient.directMessages();
+    assert(dmThreadPeer.intro && dmThreadAlice.intro);
+    await peerClient.deposit(dmThreadPeer.intro, 'kestrel@signal.example');
+    await aliceClient.deposit(dmThreadAlice.intro, 'foundry@signal.example');
+    const dmState = await peerClient.status(dmThreadPeer.intro);
+    await peerClient.accept(dmThreadPeer.intro, dmState);
+    await aliceClient.accept(dmThreadAlice.intro, dmState);
+    await page.locator('#refresh-intro:enabled').click();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Reveal contact', exact: true }).waitFor();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Reveal contact', exact: true }).click();
+    await page.locator('#intro-detail .contact-value').getByText('kestrel@signal.example', { exact: true }).waitFor();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Save to Contacts', exact: true }).click();
+    await page.locator('#contacts-list').getByText('kestrel@signal.example', { exact: true }).waitFor();
+    await page.locator('#contacts-count').getByText('1 contact', { exact: true }).waitFor();
+    // Verify saved contact is encrypted in localStorage (no plaintext email or handle).
+    const vaultRaw = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('proxeny-vault:')));
+    assert.equal(vaultRaw.length, 1);
+    assert(!vaultRaw[0][1].includes('kestrel@signal.example'));
+    assert(!vaultRaw[0][1].includes('patient-kestrel'));
+    await page.screenshot({ path: join(outputDir, 'messages-desktop.png'), fullPage: true });
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal((await styles()).overflow, false);
+    await page.screenshot({ path: join(outputDir, 'messages-mobile.png'), fullPage: true });
+    await page.setViewportSize({ width: 1100, height: 850 });
+    // Ignore and restore conversation cleanly.
+    await page.locator('#intro-detail').getByRole('button', { name: 'Ignore', exact: true }).click();
+    await page.locator('#toggle-ignored').getByText('Show ignored (1)', { exact: true }).waitFor();
+    await page.locator('#toggle-ignored').click();
+    await page.locator('#intro-list button').filter({ hasText: 'Ignored' }).click();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Restore', exact: true }).click();
+    await page.locator('#toggle-ignored').waitFor({ state: 'hidden' });
     await newcomer.locator('#tab-board').click();
+    await newcomer.locator('#lock:enabled').waitFor();
     await newcomer.locator('#new-post select[name=category]').selectOption(config.categories[0]);
     await newcomer.locator('#new-post input[name=title]').fill('Persona UI post');
     await newcomer.locator('#new-post textarea').fill('Posted through the member controls.');
@@ -429,7 +478,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.waitForFunction(() => document.querySelectorAll('#admin-qr-cards .qr-card').length === 6);
     assert.equal(await page.locator('#admin-download-invites').isVisible(), true);
     assert.equal(await page.locator('#admin-clear-invites').isVisible(), true);
-    assert.equal(await page.locator('#admin-batches button', { hasText: 'Revoke unused' }).count() >= 1, true);
+    await page.locator('#admin-batches button', { hasText: 'Revoke unused' }).first().waitFor();
     const inviteUrl = await page.locator('#admin-qr-cards small').first().textContent();
     assert.equal(await page.locator('#admin-qr-cards svg').count(), 6);
     await page.emulateMedia({ media: 'print' });

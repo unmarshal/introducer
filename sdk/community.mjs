@@ -1,6 +1,6 @@
 import { x25519 } from '@noble/curves/ed25519.js';
 import {
-  canonical, derive, digest, hashValue, hex, isHex, publicKey, randomBytes, requireValue, signValue, unhex, validDeployment, validEpoch, validPublicKey,
+  canonical, derive, digest, directoryIdentity, hashValue, hex, isHex, publicKey, randomBytes, requireValue, signValue, unhex, validDeployment, validEpoch, validPublicKey,
 } from './crypto.mjs';
 import {
   MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
@@ -8,6 +8,13 @@ import {
   personaBurnSigValue, parsePersonaRecord, modHideSigValue, modMuteSigValue,
   ResponseAttributionState, responsePersonaSigValue, verifyResponsePersona,
 } from './persona.mjs';
+import {
+  ConversationKind, MessageVerificationState, mailboxPayloadDigest, mailboxAad,
+  introChatTag, introMessageSigValue, deriveIntroMessageKey,
+  dmInboxTag, dmPairId, dmMessageSigValue, personaKemPublicKey, personaKemSecretKey,
+  deriveDmEphemeral, verifyIntroMessage, verifyDirectMessage,
+  contactsVaultStorageKey, parseContactsVault,
+} from './messages.mjs';
 import { api, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
   deriveThreadTag, commentEditKeyPair, commentPayload, parseCommentPayload, commentPayloadDigest,
@@ -677,7 +684,11 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     return results;
   }
 
-  // --- Fair double-opt-in introductions ---
+  // --- Fair double-opt-in introductions & E2EE messaging ---
+
+  const introKeysFor = intro => intro.kind === ConversationKind.Direct
+    ? deriveRoleKeys(entropy, D, epoch, 'dm-intro', intro.pair_id, intro.role)
+    : introKeys(intro.post_id, intro.role);
 
   function introduction(post, response) {
     const role = response ? 'requester' : 'responder';
@@ -692,6 +703,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
 
     const hid = hashValue(domainTag('intro-hid-v1', post_id, req_intro_kem_pub, req_sig_pub, respKemPub, resp_sig_pub));
     return {
+      kind: ConversationKind.PostIntro,
       hid,
       role,
       post_id,
@@ -701,13 +713,38 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     };
   }
 
+  function directIntroduction(ownPersona, peerPersona, peerIntroKeys) {
+    requireValue(ownPersona?.own && validPublicKey(ownPersona.persona_pk), 'Own persona is required');
+    requireValue(peerPersona && validPublicKey(peerPersona.persona_pk), 'Peer persona is required');
+    requireValue(isValidKemPub(peerIntroKeys?.intro_kem_pub) && validPublicKey(peerIntroKeys?.intro_sig_pub),
+      'Peer must reply once before exchanging contact details');
+    const { pairId, first } = dmPairId(D, epoch, ownPersona.persona_pk_hash, peerPersona.persona_pk_hash);
+    const role = ownPersona.persona_pk_hash === first ? 'requester' : 'responder';
+    const ownKeys = deriveRoleKeys(entropy, D, epoch, 'dm-intro', pairId, role);
+    const reqKemPub = role === 'requester' ? ownKeys.kemPub : peerIntroKeys.intro_kem_pub;
+    const req_sig_pub = role === 'requester' ? ownKeys.sigPub : peerIntroKeys.intro_sig_pub;
+    const respKemPub = role === 'responder' ? ownKeys.kemPub : peerIntroKeys.intro_kem_pub;
+    const resp_sig_pub = role === 'responder' ? ownKeys.sigPub : peerIntroKeys.intro_sig_pub;
+    zeroizeKeys(ownKeys);
+    const hid = hashValue(domainTag('intro-hid-v1', pairId, reqKemPub, req_sig_pub, respKemPub, resp_sig_pub));
+    return {
+      kind: ConversationKind.Direct,
+      hid,
+      role,
+      pair_id: pairId,
+      req_sig_pub,
+      resp_sig_pub,
+      peerKemPub: peerIntroKeys.intro_kem_pub,
+    };
+  }
+
   async function deposit(intro, contact) {
     requireValue(isNonEmptyText(contact), 'Enter the contact details you want to share');
-    const { hid, role, req_sig_pub, resp_sig_pub, peerKemPub, post_id } = intro;
+    const { hid, role, req_sig_pub, resp_sig_pub, peerKemPub } = intro;
     const box = await sealBox(peerKemPub, { contact }, paddedSizes.contact, introContext(hid, role));
     const pkg_hash = packageHash(box);
 
-    const keys = introKeys(post_id, role);
+    const keys = introKeysFor(intro);
     const signature = signValue(keys.sig, depositValue(D, epoch, hid, role, keys.sigPub, pkg_hash));
     zeroizeKeys(keys);
 
@@ -719,14 +756,15 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   function signIntroAction(intro, action, payload) {
-    const { hid, role, post_id } = intro;
-    const keys = introKeys(post_id, role);
+    const { hid, role } = intro;
+    const keys = introKeysFor(intro);
     const signature = signValue(keys.sig, payload);
     zeroizeKeys(keys);
     return callCoordinator('/intros/' + action, { epoch, hid, role, signature });
   }
 
-  async function reveal({ hid, role, post_id }, status) {
+  async function reveal(intro, status) {
+    const { hid, role } = intro;
     const fromRequester = role === 'responder';
     const pkg = fromRequester ? status.req_package : status.resp_package;
     const expectedHash = fromRequester ? status.req_pkg_hash : status.resp_pkg_hash;
@@ -735,7 +773,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       'A committed contact package is unavailable',
     );
 
-    const keys = introKeys(post_id, role);
+    const keys = introKeysFor(intro);
     try {
       const peerRole = fromRequester ? 'requester' : 'responder';
       const value = await openBox(keys.kem, pkg, paddedSizes.contact, introContext(hid, peerRole));
@@ -744,6 +782,277 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     } finally {
       zeroizeKeys(keys);
     }
+  }
+
+  // --- Pairwise E2EE mailbox messages ---
+
+  function mailbox(tag) {
+    if (tag !== undefined) requireValue(isHex(tag, 32), 'Invalid mailbox tag');
+    return readCoordinator(epochPrefix + 'mailbox' + (tag === undefined ? '' : '?tag=' + tag));
+  }
+
+  async function sendIntroMessage(intro, text) {
+    requireValue(isNonEmptyText(text), 'Enter a message');
+    const cleanText = text.trim();
+    const tag_hex = introChatTag(D, epoch, intro.hid);
+    const msg_id = hex(randomBytes(16));
+    const ephem = randomBytes(32);
+    const keys = introKeysFor(intro);
+    let shared;
+    let msgKey;
+    try {
+      const ephem_pub = hex(x25519.getPublicKey(ephem));
+      shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
+      msgKey = deriveIntroMessageKey(shared, D, epoch, tag_hex, msg_id, ephem_pub);
+      const sender_sig = signValue(keys.sig, introMessageSigValue(D, epoch, intro.hid, msg_id, intro.role, cleanText));
+      const payload = { kind: ConversationKind.PostIntro, hid: intro.hid, msg_id, role: intro.role, text: cleanText, sender_sig };
+      const aad = mailboxAad(D, epoch, msg_id, tag_hex, ephem_pub);
+      const encrypted = await encryptPadded(msgKey, payload, paddedSizes.mailbox, aad);
+      const box = { ephem_pub, ...encrypted };
+      return await submitRateLimited('/mailbox', { msg_id, tag_hex, ...box }, 'post', mailboxPayloadDigest(msg_id, tag_hex, box));
+    } finally {
+      ephem.fill(0);
+      zeroizeKeys(keys);
+      shared?.fill(0);
+      msgKey?.fill(0);
+    }
+  }
+
+  async function introMessages(intro) {
+    const tag_hex = introChatTag(D, epoch, intro.hid);
+    const rows = await mailbox(tag_hex);
+    const keys = introKeysFor(intro);
+    let shared;
+    const messages = [];
+    try {
+      shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
+      for (const row of rows) {
+        if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
+        const msgKey = deriveIntroMessageKey(shared, D, epoch, tag_hex, row.msg_id, row.ephem_pub);
+        try {
+          const aad = mailboxAad(D, epoch, row.msg_id, tag_hex, row.ephem_pub);
+          const payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+          const verified = verifyIntroMessage(D, epoch, intro, row, payload);
+          if (verified.state === MessageVerificationState.Verified) messages.push(verified.message);
+        } catch {
+          // Drop undecryptable or forged mailbox rows fail-closed.
+        } finally {
+          msgKey.fill(0);
+        }
+      }
+    } finally {
+      zeroizeKeys(keys);
+      shared?.fill(0);
+    }
+    return messages.sort((left, right) => left.created_at - right.created_at || left.msg_id.localeCompare(right.msg_id));
+  }
+
+  async function sendDirectMessage(recipientPersona, text) {
+    requireValue(isNonEmptyText(text), 'Enter a message');
+    requireValue(recipientPersona && validPublicKey(recipientPersona.persona_pk) && recipientPersona.active_in_epoch,
+      'Recipient persona is not active in this epoch');
+    const ownPersona = await resolveAttribution('persona');
+    requireValue(ownPersona.status === 'active' && ownPersona.active_in_epoch, 'Active handle required for direct messages');
+    requireValue(ownPersona.persona_pk_hash !== recipientPersona.persona_pk_hash, 'Cannot message your own handle');
+
+    const cleanText = text.trim();
+    const { pairId, first } = dmPairId(D, epoch, ownPersona.persona_pk_hash, recipientPersona.persona_pk_hash);
+    const role = ownPersona.persona_pk_hash === first ? 'requester' : 'responder';
+    const dmIntro = deriveRoleKeys(entropy, D, epoch, 'dm-intro', pairId, role);
+    const intro_kem_pub = dmIntro.kemPub;
+    const intro_sig_pub = dmIntro.sigPub;
+    zeroizeKeys(dmIntro);
+
+    const msg_id = hex(randomBytes(16));
+    const tag_hex = dmInboxTag(D, epoch, recipientPersona.persona_pk_hash);
+    const key = ownPersonaKey(ownPersona);
+    let ephem;
+    let msgKey;
+    try {
+      ephem = deriveDmEphemeral(key.seed, D, epoch, recipientPersona.persona_pk_hash, msg_id);
+      const ephem_pub = hex(x25519.getPublicKey(ephem));
+      const aad = mailboxAad(D, epoch, msg_id, tag_hex, ephem_pub);
+      msgKey = deriveBoxKey(ephem, personaKemPublicKey(recipientPersona.persona_pk), aad);
+      const sender_sig = signValue(key.seed, dmMessageSigValue(
+        D, epoch, msg_id, key.persona_pk, recipientPersona.persona_pk_hash, intro_kem_pub, intro_sig_pub, cleanText,
+      ));
+      const payload = {
+        kind: ConversationKind.Direct,
+        msg_id,
+        sender_persona_pk: key.persona_pk,
+        recipient_persona_pk_hash: recipientPersona.persona_pk_hash,
+        intro_kem_pub,
+        intro_sig_pub,
+        text: cleanText,
+        sender_sig,
+      };
+      const encrypted = await encryptPadded(msgKey, payload, paddedSizes.mailbox, aad);
+      const box = { ephem_pub, ...encrypted };
+      return await submitRateLimited('/mailbox', { msg_id, tag_hex, ...box }, 'post', mailboxPayloadDigest(msg_id, tag_hex, box));
+    } finally {
+      key.seed.fill(0);
+      ephem?.fill(0);
+      msgKey?.fill(0);
+    }
+  }
+
+  async function directMessages(knownPersonas, peerHashes = []) {
+    const personaList = knownPersonas === undefined ? await personas() : knownPersonas;
+    const authors = new Map(personaList.map(persona => [persona.persona_pk_hash, persona]));
+    const ownActive = personaList.filter(persona => persona.own && persona.active_in_epoch);
+    if (!ownActive.length) return [];
+
+    const threadsByPeer = new Map();
+    const ensureThread = (ownPersona, peer) => {
+      const id = 'direct:' + peer.persona_pk_hash;
+      let thread = threadsByPeer.get(id);
+      if (!thread) {
+        thread = { id, kind: ConversationKind.Direct, ownPersona, peer, messages: [], peerIntroKeys: null };
+        threadsByPeer.set(id, thread);
+      }
+      return thread;
+    };
+
+    for (const me of ownActive) {
+      const meKey = ownPersonaKey(me);
+      const meKemPriv = personaKemSecretKey(meKey.seed);
+      try {
+        const incomingTag = dmInboxTag(D, epoch, me.persona_pk_hash);
+        const incomingRows = await mailbox(incomingTag);
+        const discoveredPeers = new Set(peerHashes.filter(hash => isHex(hash, 32) && hash !== me.persona_pk_hash));
+        for (const row of incomingRows) {
+          if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
+          const aad = mailboxAad(D, epoch, row.msg_id, incomingTag, row.ephem_pub);
+          let msgKey;
+          try {
+            msgKey = deriveBoxKey(meKemPriv, row.ephem_pub, aad);
+            const payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+            const verified = verifyDirectMessage(D, epoch, me.persona_pk_hash, row, payload, authors);
+            if (verified.state !== MessageVerificationState.Verified) continue;
+            const peer = authors.get(verified.message.sender.persona_pk_hash);
+            if (!peer) continue;
+            discoveredPeers.add(peer.persona_pk_hash);
+            const thread = ensureThread(me, peer);
+            thread.messages.push({ ...verified.message, own: false });
+            thread.peerIntroKeys = {
+              intro_kem_pub: verified.message.intro_kem_pub,
+              intro_sig_pub: verified.message.intro_sig_pub,
+            };
+          } catch {
+            // Drop undecryptable or forged incoming DMs fail-closed.
+          } finally {
+            msgKey?.fill(0);
+          }
+        }
+
+        for (const peerHash of discoveredPeers) {
+          const peer = authors.get(peerHash);
+          if (!peer || !peer.active_in_epoch || peer.own) continue;
+          const peerTag = dmInboxTag(D, epoch, peerHash);
+          const peerKemPub = personaKemPublicKey(peer.persona_pk);
+          const peerRows = await mailbox(peerTag);
+          for (const row of peerRows) {
+            if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
+            const ephem = deriveDmEphemeral(meKey.seed, D, epoch, peerHash, row.msg_id);
+            let msgKey;
+            try {
+              if (hex(x25519.getPublicKey(ephem)) !== row.ephem_pub) continue;
+              const aad = mailboxAad(D, epoch, row.msg_id, peerTag, row.ephem_pub);
+              msgKey = deriveBoxKey(ephem, peerKemPub, aad);
+              const payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+              const verified = verifyDirectMessage(D, epoch, peerHash, row, payload, authors);
+              if (verified.state !== MessageVerificationState.Verified) continue;
+              const thread = ensureThread(me, peer);
+              thread.messages.push({ ...verified.message, own: true });
+            } catch {
+              // Ignore malformed rows.
+            } finally {
+              ephem.fill(0);
+              msgKey?.fill(0);
+            }
+          }
+        }
+      } finally {
+        meKey.seed.fill(0);
+        meKemPriv.fill(0);
+      }
+    }
+
+    return [...threadsByPeer.values()]
+      .filter(thread => thread.messages.length > 0)
+      .map(thread => {
+        thread.messages.sort((left, right) => left.created_at - right.created_at || left.msg_id.localeCompare(right.msg_id));
+        const intro = thread.peerIntroKeys ? directIntroduction(thread.ownPersona, thread.peer, thread.peerIntroKeys) : null;
+        return {
+          id: thread.id,
+          kind: ConversationKind.Direct,
+          ownPersona: thread.ownPersona,
+          peer: {
+            handle: thread.peer.handle,
+            status: thread.peer.status,
+            persona_pk: thread.peer.persona_pk,
+            persona_pk_hash: thread.peer.persona_pk_hash,
+            active_in_epoch: thread.peer.active_in_epoch,
+            own: thread.peer.own,
+          },
+          messages: thread.messages,
+          intro,
+        };
+      })
+      .sort((left, right) => (right.messages.at(-1)?.created_at ?? 0) - (left.messages.at(-1)?.created_at ?? 0));
+  }
+
+  // --- Device-local encrypted contacts & ignored threads vault ---
+
+  async function withVaultCrypto(fn) {
+    const identity = directoryIdentity(entropy, D);
+    const keyBytes = derive(entropy, ['proxeny-local-contacts-v1', D], 32);
+    try {
+      const storageKey = contactsVaultStorageKey(D, identity.auth_pubkey);
+      const aad = canonical(['proxeny-local-contacts-v1', D, identity.auth_pubkey]);
+      return await fn({ keyBytes, storageKey, aad });
+    } finally {
+      identity.seed.fill(0);
+      keyBytes.fill(0);
+    }
+  }
+
+  async function loadLocalVault(storage = globalThis.localStorage) {
+    if (!storage) return { contacts: [], ignored: [] };
+    return withVaultCrypto(async ({ keyBytes, storageKey, aad }) => {
+      const raw = storage.getItem(storageKey);
+      if (!raw) return { contacts: [], ignored: [] };
+      try {
+        const parsed = JSON.parse(raw);
+        const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+        const plain = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: unhex(parsed.iv_hex, 12), additionalData: aad },
+          key,
+          unhex(parsed.ciphertext_hex, parsed.ciphertext_hex.length / 2),
+        );
+        return parseContactsVault(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain)));
+      } catch {
+        return { contacts: [], ignored: [] };
+      }
+    });
+  }
+
+  async function saveLocalVault(vault, storage = globalThis.localStorage) {
+    if (!storage) return;
+    const clean = parseContactsVault(vault);
+    await withVaultCrypto(async ({ keyBytes, storageKey, aad }) => {
+      const iv = randomBytes(12);
+      const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+      const ciphertext = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: aad },
+        key,
+        canonical(clean),
+      );
+      storage.setItem(storageKey, JSON.stringify({
+        iv_hex: hex(iv),
+        ciphertext_hex: hex(new Uint8Array(ciphertext)),
+      }));
+    });
   }
 
   // --- Anonymous 1-member-1-vote polls ---
@@ -813,15 +1122,19 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     respond,
     responses,
     introduction,
+    directIntroduction,
     deposit,
     reveal,
+    sendIntroMessage,
+    introMessages,
+    sendDirectMessage,
+    directMessages,
+    loadLocalVault,
+    saveLocalVault,
     createPoll,
     polls,
     vote,
-    mailbox: tag => {
-      if (tag !== undefined) requireValue(isHex(tag, 32), 'Invalid mailbox tag');
-      return readCoordinator(epochPrefix + 'mailbox' + (tag === undefined ? '' : '?tag=' + tag));
-    },
+    mailbox,
     status: ({ hid }) => readCoordinator(epochPrefix + 'intros/' + hid),
     accept: (intro, status) => signIntroAction(intro, 'accept', acceptValue(D, epoch, intro.hid, intro.role, status)),
     ack: intro => signIntroAction(intro, 'ack', ackValue(D, epoch, intro.hid, intro.role)),
