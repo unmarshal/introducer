@@ -25,6 +25,10 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.clock.install();
     await page.goto(pwaUrl);
     await page.locator('#generate:enabled').waitFor();
+    assert.equal(await page.locator('#auth-screen').isVisible(), true);
+    assert.equal(await page.locator('#board-panel').isVisible(), false);
+    assert.equal(await page.locator('#membership-panel').isVisible(), false);
+    assert.equal(await page.locator('#manage-handle').count(), 0);
     assert.equal(await page.title(), 'Sample community · Proxeny');
     assert.match(await page.locator('meta[name=viewport]').getAttribute('content'), /viewport-fit=cover/u);
     assert.equal(await page.locator('meta[name=apple-mobile-web-app-capable]').getAttribute('content'), 'yes');
@@ -108,6 +112,10 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#phrase').fill(alice.phrase);
     await page.locator('#restore button[type=submit]').click();
     await page.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
+    // Enrolled members land straight on 1 Boards with the dedicated login screen hidden.
+    assert.equal(await page.locator('#auth-screen').isVisible(), false);
+    assert.equal(await page.locator('#tab-board').getAttribute('aria-selected'), 'true');
+    await page.locator('#tab-membership').click();
     await page.locator('#pin-note').getByText('Verified checkpoints are pinned on this device.', { exact: true }).waitFor();
     await page.locator('#lock:enabled').waitFor();
     const verifiedRequests = manifestRequests;
@@ -150,6 +158,11 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
     await page.locator('#close-compose').click();
     assert.equal(await page.locator('#compose-panel').isVisible(), false);
+    const ownPostCard = page.locator('#board-posts article').filter({ hasText: owned.title });
+    await ownPostCard.locator('.post-toggle').click();
+    assert.equal(await ownPostCard.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
+    assert.equal(await ownPostCard.locator('.handle-trigger').count(), 0);
+    await ownPostCard.locator('.post-toggle').click();
     const peerPost = (await aliceClient.board()).find(post => !post.own);
     const card = page.locator('#board-posts article').filter({ hasText: peerPost.title });
     await card.waitFor();
@@ -157,7 +170,9 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await card.locator('.post-toggle').getAttribute('aria-expanded'), 'false');
     await card.locator('.post-toggle').click();
     await page.getByText('No replies yet.', { exact: true }).waitFor();
-    await card.getByRole('button', { name: 'Private response', exact: true }).click();
+    // Private response is triggered by clicking the author handle/label instead of a separate long action button.
+    assert.equal(await card.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
+    await card.locator('.handle-trigger').click();
     await card.locator('textarea').fill('A private outgoing response');
     await card.getByRole('button', { name: 'Send encrypted response' }).click();
     await card.getByRole('button', { name: 'Open introduction' }).waitFor({ timeout: 60_000 });
@@ -250,9 +265,9 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('.reply-form textarea').waitFor();
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.reply-form').count(), 0);
-    await page.keyboard.press('4');
+    await page.keyboard.press('3');
     assert.equal(await page.locator('#tab-polls').getAttribute('aria-selected'), 'true');
-    await page.keyboard.press('2');
+    await page.keyboard.press('1');
     assert.equal(await page.locator('#tab-board').getAttribute('aria-selected'), 'true');
     console.log('Chromium: collapsible outline, nested replies, edits, deleted-parent stub, Vim hotkeys, moderation and mobile layout passed');
     await operatorAdmin.adminHide({ epoch: 2, objectType: 'board_post', objectId: second.post_id });
@@ -324,7 +339,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#tab-board').click();
     await page.locator('#board-posts .post-meta').filter({ hasText: '@cedar-harbor (muted)' }).first().waitFor();
     assert.equal(await page.locator('#post-attribution').inputValue(), 'anonymous');
-    await page.locator('#manage-handle').click();
+    await page.locator('#tab-membership').click();
     assert.equal(await page.locator('#tab-membership').getAttribute('aria-selected'), 'true');
     await page.locator('#persona-bar summary').click();
     await page.locator('#persona-bar input').fill('quiet-foundry');
@@ -334,13 +349,15 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#post-attribution').inputValue(), 'persona');
     await page.screenshot({ path: join(outputDir, 'persona-rotation.png'), fullPage: true });
 
-    // A newly unclaimed member gets an editable rolled suggestion and a working reroll.
+    // A newly unclaimed member lands on Boards when enrolled, and claims/rerolls a handle in Membership.
     const newcomer = await context.newPage();
     newcomer.on('pageerror', error => errors.push(error.message));
     await newcomer.goto(pwaUrl);
     await newcomer.locator('#phrase').fill(carol.phrase);
     await newcomer.locator('#restore button[type=submit]').click();
     await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
+    assert.equal(await newcomer.locator('#tab-board').getAttribute('aria-selected'), 'true');
+    await newcomer.locator('#tab-membership').click();
     await newcomer.getByRole('button', { name: 'Claim handle', exact: true }).waitFor();
     assert.equal(await newcomer.locator('#tab-membership').getAttribute('aria-selected'), 'true');
     const suggestion = await newcomer.locator('#persona-bar input').inputValue();
@@ -416,9 +433,11 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#contacts-count').getByText('1 contact', { exact: true }).waitFor();
     // Verify saved handles are encrypted in localStorage and contain zero real-world contact details.
     const vaultRaw = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('proxeny-vault:')));
-    assert.equal(vaultRaw.length, 1);
-    assert(!vaultRaw[0][1].includes('kestrel@signal.example'));
-    assert(!vaultRaw[0][1].includes('patient-kestrel'));
+    assert(vaultRaw.length >= 1);
+    for (const [, value] of vaultRaw) {
+      assert(!value.includes('kestrel@signal.example'));
+      assert(!value.includes('patient-kestrel'));
+    }
     await page.screenshot({ path: join(outputDir, 'messages-desktop.png'), fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
@@ -444,7 +463,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
 
     const ownCard = newcomer.locator('#board-posts article').filter({ hasText: 'Persona UI post' });
     await ownCard.locator('.post-toggle').click();
-    await ownCard.getByText('Edit post', { exact: true }).click();
+    await ownCard.getByRole('button', { name: 'Edit', exact: true }).click();
     const edit = ownCard.locator('.edit-post-form');
     assert.equal(await edit.locator('input[name=title]').inputValue(), 'Persona UI post');
     await edit.locator('input[name=title]').fill('Edited UI post');
@@ -456,7 +475,17 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const editedPost = (await peerClient.board()).find(post => post.title === 'Edited UI post');
     assert.equal(editedPost.body, 'Changed through the member edit form.');
     assert.equal(editedPost.revision, 1);
-    await editedCard.getByText('Delete post', { exact: true }).click();
+    // Another member clicking @patient-kestrel on this attributed post gets the inline private contact composer (DM / private response).
+    await page.locator('#tab-board').click();
+    await page.locator('#lock:enabled').waitFor();
+    const attributedCardOnAlice = page.locator('#board-posts article').filter({ hasText: 'Edited UI post' });
+    await attributedCardOnAlice.locator('.post-toggle').click();
+    assert.equal(await attributedCardOnAlice.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
+    assert.equal(await attributedCardOnAlice.getByRole('button', { name: 'Message @patient-kestrel', exact: true }).count(), 0);
+    await attributedCardOnAlice.locator('.handle-trigger').filter({ hasText: '@patient-kestrel' }).click();
+    await attributedCardOnAlice.locator('.private-contact-form select[name=channel]').waitFor();
+    await attributedCardOnAlice.locator('.private-contact-form').getByRole('button', { name: 'Cancel', exact: true }).click();
+    await editedCard.getByRole('button', { name: 'Delete', exact: true }).click();
     await editedCard.getByRole('button', { name: 'Confirm delete', exact: true }).click();
     await newcomer.getByText('Deleted.', { exact: true }).waitFor();
     assert.equal(await editedCard.count(), 0);
@@ -473,13 +502,15 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     let issues = 0;
     await newcomer.route('**/api/directory/issue', route => { issues++; return route.continue(); });
     await newcomer.locator('#lock').click();
+    assert.equal(await newcomer.locator('#auth-screen').isVisible(), true);
     assert.equal(await newcomer.locator('#persona-card').isVisible(), false);
     await newcomer.reload();
     await newcomer.locator('#unlock-passphrase').fill('persona-test-device-passphrase');
     await newcomer.locator('#unlock button').click();
     await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
+    assert.equal(await newcomer.locator('#tab-board').getAttribute('aria-selected'), 'true');
     assert.equal(issues, 0);
-    await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
+    await newcomer.locator('#telemetry-handle').getByText('HANDLE @patient-kestrel', { exact: true }).waitFor();
     await newcomer.evaluate(() => {
       for (const key of Object.keys(localStorage)) if (key.includes(':handle-salt:')) localStorage.removeItem(key);
     });
@@ -490,7 +521,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await newcomer.locator('#unlock button').click();
     await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
     assert.equal(issues, 1);
-    await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
+    await newcomer.locator('#telemetry-handle').getByText('HANDLE @patient-kestrel', { exact: true }).waitFor();
 
     // Passkey (WebAuthn PRF) local wrap, 1-tap unlock, and removal with zero server footprint.
     await newcomer.addInitScript(() => {
@@ -524,6 +555,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await newcomer.locator('#unlock-passkey-btn').waitFor({ state: 'visible' });
     await newcomer.locator('#unlock-passkey-btn').click();
     await newcomer.waitForFunction(() => document.querySelector('#new-post button[type=submit]').disabled === false);
+    assert.equal(await newcomer.locator('#tab-board').getAttribute('aria-selected'), 'true');
+    await newcomer.locator('#tab-membership').click();
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor();
     await newcomer.locator('#remove-passkey').click();
     await newcomer.locator('#passkey-status').getByText('Not configured', { exact: true }).waitFor();

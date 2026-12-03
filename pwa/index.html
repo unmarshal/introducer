@@ -29,10 +29,10 @@
       </div>
 
       <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
-        <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="true"><span class="nav-num">1</span> Membership</button>
-        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Board <span id="badge-board" class="nav-count" aria-label="Unread board responses" hidden></span></button>
-        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Messages <span id="badge-messages" class="nav-count" aria-label="Unread messages" hidden></span></button>
-        <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Polls</button>
+        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="true"><span class="nav-num">1</span> Boards <span id="badge-board" class="nav-count" aria-label="Unread board responses" hidden></span></button>
+        <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Messages <span id="badge-messages" class="nav-count" aria-label="Unread messages" hidden></span></button>
+        <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Polls</button>
+        <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Membership</button>
         <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Admin</button>
       </nav>
 
@@ -60,121 +60,59 @@
     <p id="community-status" class="notice" role="status" hidden></p>
     <p id="admin-invite-banner" class="notice" role="status" hidden>Admin invitation detected — unlock your membership to activate admin access.</p>
 
-    <!-- 01 // MEMBERSHIP -->
-    <div id="membership-panel" role="tabpanel" aria-labelledby="tab-membership">
-      <div class="view-head">
-        <div>
-          <span class="eyebrow">01 // Identity &amp; Epochs</span>
-          <h2>Membership</h2>
-        </div>
-        <div class="view-actions">
-          <span id="active-epoch" class="eyebrow"></span>
-        </div>
+    <!-- DEDICATED LOGIN / UNLOCK SCREEN -->
+    <section id="auth-screen" class="auth-screen" aria-label="Unlock membership">
+      <div class="auth-intro">
+        <span class="eyebrow">Private Community Access</span>
+        <h2>Unlock your membership</h2>
+        <p class="hint">Keys stay on your device. Unlock with Face ID, a device passphrase, or your 12-word recovery phrase.</p>
       </div>
 
-      <div class="panel-grid">
-        <div class="panel-stack">
-          <section class="card" id="access">
-            <div class="panel-head"><h3>Unlock membership</h3></div>
-            <div class="panel-body">
-              <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
-              <p id="ios-install-hint" class="hint" hidden>On iPhone, Safari tabs and Home Screen apps keep separate local storage. After joining, keep your 12-word phrase handy if you also add Proxeny to your Home Screen.</p>
-              <div id="unlock-passkey" class="stack passkey-unlock" hidden>
-                <button type="button" id="unlock-passkey-btn">Unlock with passkey</button>
-                <p class="hint">Uses Face ID, Touch ID, or your device passkey to decrypt your locally saved recovery phrase.</p>
-              </div>
-              <p class="hint">Your recovery phrase unlocks membership on this device.</p>
-              <form id="restore" class="stack">
-                <label for="phrase">12-word recovery phrase
-                  <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
-                </label>
-                <div class="actions">
-                  <button type="submit" disabled>Restore phrase</button>
-                  <button type="button" id="generate" class="secondary" disabled>Generate a phrase</button>
-                </div>
-              </form>
-              <div id="backup" hidden>
-                <p class="hint">Write down or copy these 12 words, then hide them and re-enter the phrase.</p>
-                <ol id="words" class="words"></ol>
-                <div class="actions">
-                  <button id="copy-phrase" type="button" class="secondary">Copy phrase</button>
-                  <button id="confirm" type="button">Hide words and confirm</button>
-                </div>
-              </div>
-              <form id="unlock" class="stack divider" hidden>
-                <label for="unlock-passphrase">Device passphrase
-                  <input type="password" id="unlock-passphrase" required autocomplete="current-password">
-                </label>
-                <div class="actions"><button type="submit" class="secondary">Unlock saved membership</button></div>
-              </form>
-            </div>
-          </section>
-
-          <section class="card" id="persona-card" hidden>
-            <div class="panel-head"><h3>Community handle</h3></div>
-            <div class="panel-body">
-              <div id="persona-bar" class="stack" aria-live="polite"></div>
-            </div>
-          </section>
-
-          <section class="card" id="identity" hidden>
-            <div class="panel-head"><h3>Directory identity</h3></div>
-            <div class="panel-body">
-              <div id="manual-onboarding">
-                <label for="auth-key">Onboarding public key</label>
-                <div class="input-action">
-                  <input id="auth-key" class="mono" readonly>
-                  <button id="copy" type="button" class="secondary">Copy</button>
-                </div>
-                <p class="hint">For manual registration, share this public key with a registrar.</p>
-              </div>
-              <div class="field-row">
-                <span class="eyebrow">Directory pseudonym</span>
-                <code id="pseudonym">Awaiting registration</code>
-              </div>
-              <div id="passkey-section" class="stack divider" hidden>
-                <div class="field-row">
-                  <span class="eyebrow">Passkey unlock</span>
-                  <span id="passkey-status" class="badge neutral">Not configured</span>
-                </div>
-                <p class="hint">Wrap your recovery phrase locally with Face ID, Touch ID, or a platform passkey (WebAuthn PRF). Nothing is sent to any server.</p>
-                <div class="actions">
-                  <button type="button" id="save-passkey">Save with Face ID / passkey</button>
-                  <button type="button" id="remove-passkey" class="danger compact" hidden>Remove passkey</button>
-                </div>
-              </div>
-              <form id="save" class="stack divider">
-                <label for="save-passphrase">Save on this device (optional)
-                  <input type="password" id="save-passphrase" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
-                </label>
-                <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
-              </form>
-            </div>
-          </section>
-        </div>
-
-        <section class="card">
-          <div class="panel-head"><h3>Epoch history</h3></div>
-          <div class="panel-body">
-            <p id="history-empty" class="hint">Unlock to verify signed checkpoints and check your inclusion.</p>
-            <ul id="history" class="history"></ul>
-            <div class="actions"><button type="button" id="renew" disabled>Enroll or renew</button></div>
-            <p id="pin-note" class="hint" hidden></p>
+      <section class="card" id="access">
+        <div class="panel-head"><h3>Sign in</h3></div>
+        <div class="panel-body">
+          <p id="invite-banner" class="notice" role="status" hidden>Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</p>
+          <p id="ios-install-hint" class="hint" hidden>On iPhone, Safari tabs and Home Screen apps keep separate local storage. After joining, keep your 12-word phrase handy if you also add Proxeny to your Home Screen.</p>
+          <div id="unlock-passkey" class="stack passkey-unlock" hidden>
+            <button type="button" id="unlock-passkey-btn">Unlock with passkey</button>
+            <p class="hint">Uses Face ID, Touch ID, or your device passkey to decrypt your locally saved recovery phrase.</p>
           </div>
-        </section>
-      </div>
-    </div>
+          <form id="unlock" class="stack passkey-unlock" hidden>
+            <label for="unlock-passphrase">Device passphrase
+              <input type="password" id="unlock-passphrase" required autocomplete="current-password" placeholder="Enter your device passphrase">
+            </label>
+            <div class="actions"><button type="submit" class="secondary">Unlock saved membership</button></div>
+          </form>
+          <form id="restore" class="stack">
+            <label for="phrase">12-word recovery phrase
+              <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
+            </label>
+            <div class="actions">
+              <button type="submit" disabled>Restore phrase</button>
+              <button type="button" id="generate" class="secondary" disabled>Generate a phrase</button>
+            </div>
+          </form>
+          <div id="backup" hidden>
+            <p class="hint">Write down or copy these 12 words, then hide them and re-enter the phrase.</p>
+            <ol id="words" class="words"></ol>
+            <div class="actions">
+              <button id="copy-phrase" type="button" class="secondary">Copy phrase</button>
+              <button id="confirm" type="button">Hide words and confirm</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </section>
 
-    <!-- 02 // BOARD (Full-width outline, summoned composer) -->
+    <!-- 01 // BOARDS (Full-width outline, summoned composer) -->
     <div id="board-panel" role="tabpanel" aria-labelledby="tab-board" hidden>
       <div class="view-head">
         <div>
-          <span class="eyebrow">02 // Encrypted Discussions</span>
-          <h2>Community board</h2>
+          <span class="eyebrow">01 // Encrypted Discussions</span>
+          <h2>Boards</h2>
         </div>
         <div class="view-actions">
           <button id="toggle-compose" type="button" aria-expanded="false" aria-controls="compose-panel">+ New post</button>
-          <button id="manage-handle" type="button" class="ghost compact">Manage handle</button>
           <button id="toggle-shortcuts" type="button" class="ghost compact" aria-expanded="false" aria-controls="board-shortcuts" title="Keyboard shortcuts (?)">? Keys</button>
           <button id="refresh-board" type="button" class="ghost compact">Refresh</button>
         </div>
@@ -230,11 +168,11 @@
       </div>
     </div>
 
-    <!-- 03 // MESSAGES (Precision split console) -->
+    <!-- 02 // MESSAGES (Precision split console) -->
     <div id="introductions-panel" role="tabpanel" aria-labelledby="tab-introductions" hidden>
       <div class="view-head">
         <div>
-          <span class="eyebrow">03 // End-to-End Encrypted</span>
+          <span class="eyebrow">02 // End-to-End Encrypted</span>
           <h2>Messages</h2>
         </div>
         <div class="view-actions">
@@ -275,12 +213,12 @@
       </div>
     </div>
 
-    <!-- 04 // POLLS -->
+    <!-- 03 // POLLS -->
     <div id="polls-panel" role="tabpanel" aria-labelledby="tab-polls" hidden>
       <div class="view-head">
         <div>
-          <span class="eyebrow">04 // Anonymous Tallies</span>
-          <h2>Community polls</h2>
+          <span class="eyebrow">03 // Anonymous Tallies</span>
+          <h2>Polls</h2>
         </div>
         <div class="view-actions">
           <button id="refresh-polls" type="button" class="ghost compact">Refresh</button>
@@ -303,6 +241,75 @@
               <label>Options <textarea name="options" rows="5" placeholder="One option per line" required></textarea></label>
               <button type="submit" disabled>Publish encrypted poll</button>
             </form>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- 04 // MEMBERSHIP -->
+    <div id="membership-panel" role="tabpanel" aria-labelledby="tab-membership" hidden>
+      <div class="view-head">
+        <div>
+          <span class="eyebrow">04 // Identity &amp; Epochs</span>
+          <h2>Membership</h2>
+        </div>
+        <div class="view-actions">
+          <span id="active-epoch" class="eyebrow"></span>
+        </div>
+      </div>
+
+      <div class="panel-grid">
+        <div class="panel-stack">
+          <section class="card" id="persona-card" hidden>
+            <div class="panel-head"><h3>Community handle</h3></div>
+            <div class="panel-body">
+              <div id="persona-bar" class="stack" aria-live="polite"></div>
+            </div>
+          </section>
+
+          <section class="card" id="identity" hidden>
+            <div class="panel-head"><h3>Directory identity</h3></div>
+            <div class="panel-body">
+              <div id="manual-onboarding">
+                <label for="auth-key">Onboarding public key</label>
+                <div class="input-action">
+                  <input id="auth-key" class="mono" readonly>
+                  <button id="copy" type="button" class="secondary">Copy</button>
+                </div>
+                <p class="hint">For manual registration, share this public key with a registrar.</p>
+              </div>
+              <div class="field-row">
+                <span class="eyebrow">Directory pseudonym</span>
+                <code id="pseudonym">Awaiting registration</code>
+              </div>
+              <div id="passkey-section" class="stack divider" hidden>
+                <div class="field-row">
+                  <span class="eyebrow">Passkey unlock</span>
+                  <span id="passkey-status" class="badge neutral">Not configured</span>
+                </div>
+                <p class="hint">Wrap your recovery phrase locally with Face ID, Touch ID, or a platform passkey (WebAuthn PRF). Nothing is sent to any server.</p>
+                <div class="actions">
+                  <button type="button" id="save-passkey">Save with Face ID / passkey</button>
+                  <button type="button" id="remove-passkey" class="danger compact" hidden>Remove passkey</button>
+                </div>
+              </div>
+              <form id="save" class="stack divider">
+                <label for="save-passphrase">Save on this device (optional)
+                  <input type="password" id="save-passphrase" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
+                </label>
+                <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
+              </form>
+            </div>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="panel-head"><h3>Epoch history</h3></div>
+          <div class="panel-body">
+            <p id="history-empty" class="hint">Unlock to verify signed checkpoints and check your inclusion.</p>
+            <ul id="history" class="history"></ul>
+            <div class="actions"><button type="button" id="renew" disabled>Enroll or renew</button></div>
+            <p id="pin-note" class="hint" hidden></p>
           </div>
         </section>
       </div>

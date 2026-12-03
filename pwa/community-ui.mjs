@@ -41,7 +41,7 @@ export function buildCommentTree(comments) {
   return roots;
 }
 
-const sections = ['membership', 'board', 'introductions', 'polls', 'admin'];
+const sections = ['board', 'introductions', 'polls', 'membership', 'admin'];
 const enable = (id, value) => { byId(id).querySelector('button[type=submit]').disabled = !value; };
 function isTypingTarget(target) {
   if (!(target instanceof Element)) return false;
@@ -72,7 +72,8 @@ function formText(labelText, name, rows = 2) {
 }
 
 export function communityUi(config, changeBusy, refreshMembership) {
-  let selected = 'membership';
+  let selected = 'board';
+  let userNavigated = false;
   let memberRole = 'member';
   let admin;
   const adminPanel = adminUi({ run, getAdmin: () => admin, getCommunity: () => client, refreshMembership });
@@ -125,9 +126,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
   function readSavedTab() {
     try {
       const saved = sessionStorage.getItem(tabStorageKey);
-      return sections.includes(saved) ? saved : 'membership';
+      return sections.includes(saved) ? saved : 'board';
     } catch {
-      return 'membership';
+      return 'board';
     }
   }
   function status(text, error = false) {
@@ -137,12 +138,19 @@ export function communityUi(config, changeBusy, refreshMembership) {
     notice.classList.toggle('error', error);
   }
   function select(section, focus = false) {
-    if (section === 'admin' && memberRole !== 'admin') section = 'membership';
-    selected = section;
-    if (unlocked) {
-      try { sessionStorage.setItem(tabStorageKey, section); }
-      catch { /* Ignore unavailable sessionStorage. */ }
+    if (!unlocked) {
+      for (const [index, item] of sections.entries()) {
+        tabs[index].tabIndex = -1;
+        tabs[index].setAttribute('aria-selected', 'false');
+        byId(item + '-panel').hidden = true;
+      }
+      status('');
+      return;
     }
+    if (section === 'admin' && memberRole !== 'admin') section = 'board';
+    selected = section;
+    try { sessionStorage.setItem(tabStorageKey, section); }
+    catch { /* Ignore unavailable sessionStorage. */ }
     for (const [index, item] of sections.entries()) {
       const active = item === section;
       tabs[index].tabIndex = active ? 0 : -1;
@@ -162,7 +170,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (section === 'introductions') void run(loadIntroductions);
   }
   for (const [index, tab] of tabs.entries()) {
-    tab.addEventListener('click', () => select(sections[index]));
+    tab.addEventListener('click', () => {
+      userNavigated = true;
+      select(sections[index]);
+    });
     tab.addEventListener('keydown', event => {
       const offsets = { ArrowRight: 1, ArrowLeft: -1 };
       let next;
@@ -172,10 +183,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
       else if (event.key === 'End') next = count - 1;
       else return;
       event.preventDefault();
+      userNavigated = true;
       select(sections[next], true);
     });
   }
-  byId('manage-handle').addEventListener('click', () => select('membership', true));
   const category = byId('new-post').elements.category;
   for (const name of config.categories) {
     const option = node('option', name);
@@ -409,7 +420,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
   }
 
-  function rememberDmPeer(peerHash, active = client) {
+  async function rememberDmPeer(peerHash, active = client) {
     dmPeers = parseDmPeers([...dmPeers, peerHash]);
     if (dmPeersKey) {
       try { sessionStorage.setItem(dmPeersKey, JSON.stringify(dmPeers)); }
@@ -422,7 +433,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         ...vault,
         dmPeers: { ...vault.dmPeers, [key]: epochPeers },
       };
-      void persistVaultQuietly(active);
+      await persistVaultQuietly(active);
     }
   }
 
@@ -452,10 +463,78 @@ export function communityUi(config, changeBusy, refreshMembership) {
     onSubmit(form, async ({ text }) => {
       await active.sendDirectMessage(peerPersona, text.trim());
       if (client !== active) return;
-      rememberDmPeer(peerPersona.persona_pk_hash);
+      await rememberDmPeer(peerPersona.persona_pk_hash);
       selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
       select('introductions', true);
     }, 'Sending encrypted direct message…', 'Direct message sent.');
+    composer(host, form);
+  }
+
+  function privateContactForm(post, host) {
+    const canDirect = Boolean(
+      post.author?.status === 'active'
+      && !post.author.own
+      && personasByHash.has(post.author.persona_pk_hash)
+      && persona?.status === 'active'
+      && persona.active_in_epoch,
+    );
+    if (!canDirect) {
+      privateResponseForm(post, host);
+      return;
+    }
+    if (host.querySelector('.private-contact-form')) {
+      host.replaceChildren();
+      return;
+    }
+    const active = client;
+    const peerPersona = personasByHash.get(post.author.persona_pk_hash);
+    const form = node('form', undefined, 'stack private-contact-form');
+    const modeLabel = node('label', 'Private message mode');
+    const modeSelect = node('select');
+    modeSelect.name = 'channel';
+    const dmOpt = node('option', 'Direct message to @' + post.author.handle);
+    dmOpt.value = 'direct';
+    const respOpt = node('option', 'Private response to this post');
+    respOpt.value = 'response';
+    modeSelect.append(dmOpt, respOpt);
+    modeLabel.append(modeSelect);
+
+    const attributionLabel = node('label', 'Attribution');
+    const attrSelect = byId('post-attribution').cloneNode(true);
+    attrSelect.removeAttribute('id');
+    attrSelect.name = 'attribution';
+    for (const option of attrSelect.options) {
+      option.textContent = option.textContent.replace(/^Post /u, 'Respond ');
+    }
+    attributionLabel.append(attrSelect);
+    attributionLabel.hidden = true;
+
+    const textField = formText('Message', 'text', 2);
+    const textarea = textField.querySelector('textarea');
+    textarea.maxLength = 1200;
+    const submit = node('button', 'Send encrypted DM');
+    submit.type = 'submit';
+    modeSelect.addEventListener('change', () => {
+      const isResponse = modeSelect.value === 'response';
+      attributionLabel.hidden = !isResponse;
+      textarea.maxLength = isResponse ? 400 : 1200;
+      submit.textContent = isResponse ? 'Send encrypted response' : 'Send encrypted DM';
+    });
+    form.append(modeLabel, attributionLabel, textField, submit);
+    onSubmit(form, async ({ channel, text, attribution }) => {
+      if (channel === 'response') {
+        await active.respond(post, text.trim(), { attribution });
+        if (client !== active) return;
+        if (!post.own) await rememberRespondedPost(active, post.post_id);
+        await loadBoard();
+        return;
+      }
+      await active.sendDirectMessage(peerPersona, text.trim());
+      if (client !== active) return;
+      await rememberDmPeer(peerPersona.persona_pk_hash);
+      selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
+      select('introductions', true);
+    }, 'Sending encrypted message…', 'Message sent.');
     composer(host, form);
   }
 
@@ -512,10 +591,15 @@ export function communityUi(config, changeBusy, refreshMembership) {
         row.append(node('p', comment.body, 'outline-body'));
         const footer = node('div', undefined, 'outline-footer');
         const host = node('div', undefined, 'inline-composer');
-        footer.append(button('Reply', () => replyForm(post, comment, host)));
         if (comment.author?.status === 'active' && !comment.author.own) {
-          footer.append(button('Message @' + comment.author.handle, () => directMessageForm(comment.author, host)));
+          const meta = node('span', undefined, 'outline-meta');
+          const trigger = button(moderatedAuthorLabel(comment.author), () => directMessageForm(comment.author, host), 'handle-trigger');
+          trigger.title = 'Click to send a direct message to @' + comment.author.handle;
+          trigger.setAttribute('aria-label', 'Message @' + comment.author.handle);
+          meta.append(trigger);
+          footer.append(meta);
         }
+        footer.append(button('Reply', () => replyForm(post, comment, host)));
         if (comment.editable) footer.append(button('Edit', () => editCommentForm(post, comment, host)));
         if (comment.deletable) footer.append(button('Delete', () => deleteConfirmation(host, async () => {
           await active.deleteComment(comment);
@@ -578,17 +662,31 @@ export function communityUi(config, changeBusy, refreshMembership) {
       if (expanded) {
         card.append(node('p', post.body, 'outline-body'));
         const footer = node('div', undefined, 'outline-footer');
-        footer.append(node('small', [moderatedAuthorLabel(post.author), post.category,
-          ...(post.archived ? ['Epoch ' + post.epoch] : []),
-          ...(post.revision > 0 ? ['Edited'] : []), ...(post.own ? ['Your post'] : [])].join(' · '), 'muted'));
         const host = node('div', undefined, 'inline-composer');
-        footer.append(button('Reply', () => replyForm(post, null, host)),
-          button('Private response', () => privateResponseForm(post, host)));
-        if (post.author?.status === 'active' && !post.author.own) {
-          footer.append(button('Message @' + post.author.handle, () => directMessageForm(post.author, host)));
+        const metaParts = [
+          post.category,
+          ...(post.archived ? ['Epoch ' + post.epoch] : []),
+          ...(post.revision > 0 ? ['Edited'] : []),
+          ...(post.own ? ['Your post'] : []),
+        ];
+        if (!post.own) {
+          const meta = node('span', undefined, 'outline-meta');
+          const authorText = moderatedAuthorLabel(post.author);
+          const trigger = button(authorText, () => privateContactForm(post, host), 'handle-trigger');
+          trigger.title = post.author?.status === 'active'
+            ? 'Click to message or send a private response to ' + authorText
+            : 'Click to send a private response to this post';
+          trigger.setAttribute('aria-label', post.author?.status === 'active'
+            ? 'Private message ' + authorText
+            : 'Private response to ' + post.title);
+          meta.append(trigger, node('span', ' · ' + metaParts.join(' · ')));
+          footer.append(meta);
+        } else {
+          footer.append(node('small', [moderatedAuthorLabel(post.author), ...metaParts].join(' · '), 'muted'));
         }
-        if (post.editable) footer.append(button('Edit post', () => editPostForm(post, host)));
-        if (post.deletable) footer.append(button('Delete post', () => deleteConfirmation(host, async () => {
+        footer.append(button('Reply', () => replyForm(post, null, host)));
+        if (post.editable) footer.append(button('Edit', () => editPostForm(post, host)));
+        if (post.deletable) footer.append(button('Delete', () => deleteConfirmation(host, async () => {
           await active.deleteBoard(post);
           await loadBoard();
         }, 'post')));
@@ -878,7 +976,6 @@ export function communityUi(config, changeBusy, refreshMembership) {
     renderContacts();
     updateIntroductions();
     if (selected === 'board') await markBoardResponsesSeen(active);
-    if (!byId('new-dm-panel')?.hidden) renderNewDmPicker();
   }
 
   function visibleIntroductions() {
@@ -1048,7 +1145,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     onSubmit(form, async ({ text }) => {
       await active.sendDirectMessage(peer, text.trim());
       if (client !== active) return;
-      rememberDmPeer(peer.persona_pk_hash);
+      await rememberDmPeer(peer.persona_pk_hash);
       selectedIntroId = directConversationId(peer.persona_pk_hash);
       toggleNewDm(false);
       await loadIntroductions();
@@ -1379,7 +1476,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       onSubmit(chatForm, async ({ text }) => {
         if (isDirect) {
           await service.sendDirectMessage(current.peer, text.trim());
-          rememberDmPeer(current.peer.persona_pk_hash);
+          await rememberDmPeer(current.peer.persona_pk_hash);
           await loadIntroductions();
         } else {
           await service.sendIntroMessage(data, text.trim());
@@ -1596,6 +1693,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (/^[1-5]$/u.test(event.key)) {
       if (event.key === '5' && memberRole !== 'admin') return;
       event.preventDefault();
+      userNavigated = true;
       select(sections[Number(event.key) - 1], true);
       return;
     }
@@ -1656,7 +1754,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         const toggle = activeCursorToggle();
         if (!toggle) return;
         event.preventDefault();
-        openCursorAction(toggle.classList.contains('post-toggle') ? 'Edit post' : 'Edit');
+        openCursorAction('Edit');
         break;
       }
       case 'n':
@@ -1726,12 +1824,17 @@ export function communityUi(config, changeBusy, refreshMembership) {
         select(selected);
       }
     },
-    unlock(memberAuthPubkey, tab = 'membership') {
+    selectIfIdle(section) {
+      if (!unlocked || userNavigated) return;
+      select(section);
+    },
+    unlock(memberAuthPubkey, tab = 'board') {
       authPubkey = memberAuthPubkey;
       unlocked = true;
+      userNavigated = false;
       byId('member-tabs').hidden = false;
       byId('lock').hidden = false;
-      select(tab === 'restore' ? readSavedTab() : 'membership');
+      select(tab === 'restore' ? readSavedTab() : tab);
     },
     lock() {
       memberRole = 'member';
@@ -1844,7 +1947,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         if (running) reloadSelected = true;
         else void run(async () => {
           await loadBoard();
-          if (selected !== 'membership') reloadSelected = true;
+          if (selected !== 'membership' && selected !== 'board') reloadSelected = true;
         });
       }
     },

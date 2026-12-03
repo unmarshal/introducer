@@ -32,6 +32,11 @@ let passkeyStorageKey;
 let sessionKey;
 let community;
 let communityEpoch;
+const LandingState = Object.freeze({
+  Pending: 'pending',
+  Settled: 'settled',
+});
+let landingState = LandingState.Settled;
 let keepOnDevice = false;
 const boardKeys = new Map();
 let handleSalt;
@@ -141,7 +146,7 @@ function clearTabSession() {
     sessionStorage.removeItem(sessionKey);
   } catch { /* Ignore unavailable sessionStorage. */ }
 }
-function activate(material, { persistence = 'ephemeral', tab = 'membership' } = {}) {
+function activate(material, { persistence = 'ephemeral', tab = 'auto' } = {}) {
   entropy = material;
   keepOnDevice = persistence === 'saved';
   saveTabSession(material, persistence);
@@ -151,11 +156,22 @@ function activate(material, { persistence = 'ephemeral', tab = 'membership' } = 
   seed.fill(0);
   byId('auth-key').value = auth_pubkey;
   byId('manual-onboarding').hidden = Boolean(pendingInvite);
-  byId('access').hidden = true;
+  byId('auth-screen').hidden = true;
   byId('identity').hidden = false;
   renderPasskeyControls();
   byId('renew').disabled = false;
-  community.unlock(auth_pubkey, tab);
+  let initialTab;
+  if (tab === 'restore') {
+    landingState = LandingState.Settled;
+    initialTab = 'restore';
+  } else if (pendingInvite || tab === 'membership') {
+    landingState = LandingState.Settled;
+    initialTab = 'membership';
+  } else {
+    landingState = LandingState.Pending;
+    initialTab = 'board';
+  }
+  community.unlock(auth_pubkey, initialTab);
   badge('Checking membership…');
   void refresh('background');
 }
@@ -165,6 +181,7 @@ function lock() {
   refreshTask = undefined;
   pendingRefresh = undefined;
   refreshDelay = 10_000;
+  landingState = LandingState.Settled;
   clearTabSession();
   entropy.fill(0);
   entropy = undefined;
@@ -178,7 +195,7 @@ function lock() {
   byId('identity').hidden = true;
   byId('auth-key').value = '';
   byId('pseudonym').textContent = 'Awaiting registration';
-  byId('access').hidden = false;
+  byId('auth-screen').hidden = false;
   byId('history').replaceChildren();
   byId('active-epoch').textContent = '';
   byId('history-empty').textContent = 'Unlock to verify signed checkpoints and check your inclusion.';
@@ -368,6 +385,10 @@ async function refresh(refreshMode) {
     if (!active) {
       badge('Waiting for an epoch');
       membershipMessage('Registration checked. Waiting for a steward to open an epoch.');
+      if (landingState === LandingState.Pending) {
+        landingState = LandingState.Settled;
+        community.selectIfIdle('membership');
+      }
       return;
     }
 
@@ -377,6 +398,7 @@ async function refresh(refreshMode) {
       ? (results.slice(0, -1).some(result => result.included) ? 'Renewed in Epoch ' : 'Enrolled in Epoch ') + active
       : null;
     if (included) {
+      landingState = LandingState.Settled;
       if (persisted) refreshDelay = 60_000;
       badge(status);
       membershipMessage(member.standing === 'revoked' ? 'Standing is revoked. This epoch’s signed inclusion remains valid.' : '');
@@ -407,10 +429,22 @@ async function refresh(refreshMode) {
     } else if (member.standing === 'unregistered') {
       badge('Awaiting onboarding');
       membershipMessage(inviteNotice ? '' : 'Share your public key with the registrar to activate enrollment.');
+      if (landingState === LandingState.Pending) {
+        landingState = LandingState.Settled;
+        community.selectIfIdle('membership');
+      }
     } else if (member.standing === 'revoked') {
       badge('Revoked — excluded from Epoch ' + active, true);
       membershipMessage('');
+      if (landingState === LandingState.Pending) {
+        landingState = LandingState.Settled;
+        community.selectIfIdle('membership');
+      }
     } else {
+      if (landingState === LandingState.Pending) {
+        landingState = LandingState.Settled;
+        community.selectIfIdle('membership');
+      }
       let redemption = 'accepted';
       if (refreshMode === 'manual' || redeemedEpoch !== active) {
         try {
@@ -499,7 +533,7 @@ byId('restore').addEventListener('submit', event => {
     confirmation?.fill(0);
     confirmation = undefined;
     message('');
-    activate(material, { persistence: 'ephemeral', tab: 'membership' });
+    activate(material, { persistence: 'ephemeral', tab: 'auto' });
   } catch (error) {
     message(error.message, true);
   }
@@ -525,7 +559,7 @@ byId('unlock').addEventListener('submit', async event => {
   } finally {
     busy = false;
   }
-  if (material && locked()) activate(material, { persistence: 'saved', tab: 'membership' });
+  if (material && locked()) activate(material, { persistence: 'saved', tab: 'auto' });
   else material?.fill(0);
 });
 byId('save').addEventListener('submit', async event => {
@@ -606,7 +640,7 @@ byId('unlock-passkey-btn')?.addEventListener('click', async () => {
     busy = false;
     btn.disabled = false;
   }
-  if (material && locked()) activate(material, { persistence: 'saved', tab: 'membership' });
+  if (material && locked()) activate(material, { persistence: 'saved', tab: 'auto' });
   else material?.fill(0);
 });
 byId('lock').addEventListener('click', lock);
