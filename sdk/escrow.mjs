@@ -1,12 +1,22 @@
-import { Base8, addPoint, inCurve, mulPointEscalar, r, subOrder as q } from '@zk-kit/baby-jubjub';
-import { sha256, sha512 } from '@noble/hashes/sha2.js';
+import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import {
-  canonical, concatBytes, digest, hex, integerBytes, integerFrom, isHex, modPow,
-  randomBytes, requireValue, unhex, unsigned, utf8ToBytes,
+  canonical, concatBytes, digest, hex, isHex, publicKey, randomBytes,
+  requireValue, signValue, unhex, validPublicKey, verifyValue,
 } from './crypto.mjs';
 
-const NEUTRAL = [0n, 1n];
 export const MAX_STEWARDS = 15;
+export const ESCROW_VERSION = 2;
+
+const DEK_BYTES = 32;
+const KEM_SEED_BYTES = 32;
+const KEM_PUBLIC_KEY_BYTES = 1216;
+const KEM_CIPHERTEXT_BYTES = 1120;
+const WRAPPED_SHARE_BYTES = DEK_BYTES + 16; // 32-byte GF(256) share + 16-byte AES-GCM tag
+const MLDSA_SEED_BYTES = 32;
+const MLDSA_PUBLIC_KEY_BYTES = 1952;
+const MLDSA_SIGNATURE_BYTES = 3309;
 
 export function parseQuorumPolicy({ threshold = 3, total = 5 } = {}) {
   requireValue(Number.isInteger(threshold), 'Invalid steward threshold: expected an integer');
@@ -19,6 +29,7 @@ export function parseQuorumPolicy({ threshold = 3, total = 5 } = {}) {
 
 export function parseStewardQuorum(quorum) {
   // Verification must never infer a missing threshold from the dealer defaults.
+  requireValue(quorum?.version === ESCROW_VERSION, 'Unsupported steward quorum version');
   requireValue(Number.isInteger(quorum?.threshold), 'Invalid steward quorum: explicit threshold required');
   requireValue(Array.isArray(quorum.shares), 'Invalid steward quorum shares');
   const { threshold, total } = parseQuorumPolicy({ threshold: quorum.threshold, total: quorum.shares.length });
@@ -27,174 +38,357 @@ export function parseStewardQuorum(quorum) {
     requireValue(Number.isInteger(share?.index), 'Invalid steward index');
     requireValue(share.index >= 1 && share.index <= total, 'Invalid steward index');
     requireValue(!indices.has(share.index), 'Duplicate steward in quorum');
+    requireValue(isHex(share.kem_pk, KEM_PUBLIC_KEY_BYTES), 'Invalid steward KEM public key');
+    requireValue(validPublicKey(share.ed25519_pk), 'Invalid steward Ed25519 public key');
+    requireValue(isHex(share.mldsa_pk, MLDSA_PUBLIC_KEY_BYTES), 'Invalid steward ML-DSA public key');
     indices.add(share.index);
   }
-  return { threshold, total, shares: quorum.shares };
+  return { version: ESCROW_VERSION, threshold, total, shares: quorum.shares };
 }
 
-const pointsEqual = (a, b) => a[0] === b[0] && a[1] === b[1];
-const modQ = value => ((value % q) + q) % q;
-const encodePoint = point => point.map(String);
-const pointBytes = point => concatBytes(...point.map(coord => integerBytes(coord, 32)));
+function parseEscrowPublicKey(pkStewards) {
+  requireValue(pkStewards?.version === ESCROW_VERSION, 'Unsupported escrow public key version');
+  requireValue(Array.isArray(pkStewards.stewards), 'Invalid escrow steward keys');
+  const { threshold, total } = parseQuorumPolicy({
+    threshold: pkStewards.threshold,
+    total: pkStewards.stewards.length,
+  });
+  requireValue(pkStewards.total === total, 'Escrow steward count mismatch');
+  const indices = new Set();
+  for (const steward of pkStewards.stewards) {
+    requireValue(Number.isInteger(steward?.index), 'Invalid steward index');
+    requireValue(steward.index >= 1 && steward.index <= total, 'Invalid steward index');
+    requireValue(!indices.has(steward.index), 'Duplicate steward in escrow key');
+    requireValue(isHex(steward.kem_pk, KEM_PUBLIC_KEY_BYTES), 'Invalid steward KEM public key');
+    indices.add(steward.index);
+  }
+  return { threshold, total, stewards: pkStewards.stewards };
+}
 
 export const newPseudonym = () => hex(randomBytes(16));
 
-function randomScalar(min = 1n) {
-  // Rejection sampling over [min, q); q is 251 bits.
-  for (;;) {
-    const bytes = randomBytes(32);
-    bytes[0] &= 0x07;
-    const scalar = integerFrom(bytes);
-    if (scalar >= min && scalar < q) {
-      return scalar;
+// --- Pure GF(256) Shamir secret sharing (AES polynomial x^8 + x^4 + x^3 + x + 1) ---
+
+function gfMul(a, b) {
+  let result = 0;
+  let lhs = a & 0xff;
+  let rhs = b & 0xff;
+  for (let bit = 0; bit < 8; bit++) {
+    if (rhs & 1) result ^= lhs;
+    const carry = lhs & 0x80;
+    lhs = (lhs << 1) & 0xff;
+    if (carry) lhs ^= 0x1b;
+    rhs >>= 1;
+  }
+  return result;
+}
+
+function gfInv(value) {
+  requireValue(value !== 0, 'GF(256) zero has no multiplicative inverse');
+  // By Fermat's little theorem in GF(2^8)*, x^254 = x^-1.
+  let result = 1;
+  let base = value & 0xff;
+  let exponent = 254;
+  while (exponent > 0) {
+    if (exponent & 1) result = gfMul(result, base);
+    base = gfMul(base, base);
+    exponent >>= 1;
+  }
+  return result;
+}
+
+function evalPolynomial(coefficients, x) {
+  let acc = 0;
+  for (let i = coefficients.length - 1; i >= 0; i--) {
+    acc = gfMul(acc, x) ^ coefficients[i];
+  }
+  return acc;
+}
+
+function splitSecret(secret, threshold, total) {
+  requireValue(secret instanceof Uint8Array && secret.length === DEK_BYTES, 'Invalid secret length');
+  const shares = Array.from({ length: total }, (_, offset) => ({
+    index: offset + 1,
+    bytes: new Uint8Array(DEK_BYTES),
+  }));
+  const coeffs = new Uint8Array(threshold);
+  try {
+    for (let byteIndex = 0; byteIndex < DEK_BYTES; byteIndex++) {
+      coeffs[0] = secret[byteIndex];
+      if (threshold > 1) {
+        const random = randomBytes(threshold - 1);
+        coeffs.set(random, 1);
+        random.fill(0);
+      }
+      for (const share of shares) {
+        share.bytes[byteIndex] = evalPolynomial(coeffs, share.index);
+      }
     }
+    return shares;
+  } finally {
+    coeffs.fill(0);
   }
 }
 
-function decodeSubgroupPoint(point) {
-  requireValue(Array.isArray(point) && point.length === 2, 'Invalid Baby Jubjub point');
-  const coords = point.map(coord => unsigned(coord, r - 1n));
-  const valid = !pointsEqual(coords, NEUTRAL)
-    && inCurve(coords)
-    && pointsEqual(mulPointEscalar(coords, q), NEUTRAL);
-  requireValue(valid, 'Invalid Baby Jubjub subgroup point');
-  return coords;
+function lagrangeAt(points, targetX) {
+  let acc = 0;
+  for (let i = 0; i < points.length; i++) {
+    const xi = points[i].x;
+    const yi = points[i].y;
+    let numerator = 1;
+    let denominator = 1;
+    for (let j = 0; j < points.length; j++) {
+      if (i === j) continue;
+      const xj = points[j].x;
+      numerator = gfMul(numerator, targetX ^ xj);
+      denominator = gfMul(denominator, xi ^ xj);
+    }
+    acc ^= gfMul(yi, gfMul(numerator, gfInv(denominator)));
+  }
+  return acc;
 }
 
-// --- t-of-n Shamir key generation (demo dealer) ---
+function combineShares(shares, threshold) {
+  requireValue(shares.length >= threshold, 'At least ' + threshold + ' steward shares are required');
+  const basis = shares.slice(0, threshold);
+  const extras = shares.slice(threshold);
+  const secret = new Uint8Array(DEK_BYTES);
+  for (let byteIndex = 0; byteIndex < DEK_BYTES; byteIndex++) {
+    const basisPoints = basis.map(({ index, bytes }) => ({ x: index, y: bytes[byteIndex] }));
+    secret[byteIndex] = lagrangeAt(basisPoints, 0);
+    // Confirm any extra shares lie on the exact same degree-(t-1) polynomial.
+    for (const extra of extras) {
+      requireValue(lagrangeAt(basisPoints, extra.index) === extra.bytes[byteIndex], 'Inconsistent steward share');
+    }
+  }
+  return secret;
+}
+
+// --- Post-quantum t-of-n steward key generation ---
 
 export function createStewards(policy = {}) {
   const { threshold, total } = parseQuorumPolicy(policy);
-  for (;;) {
-    const secret = randomScalar();
-    const coefficients = [secret];
-    for (let degree = 1; degree < threshold; degree++) {
-      // A nonzero leading coefficient preserves the requested threshold.
-      coefficients.push(randomScalar(degree === threshold - 1 ? 1n : 0n));
-    }
-
-    const shares = Array.from({ length: total }, (_, offset) => {
-      const index = offset + 1;
-      const x = BigInt(index);
-      const scalar = coefficients.reduceRight((value, coefficient) => modQ(value * x + coefficient), 0n);
+  const shares = Array.from({ length: total }, (_, offset) => {
+    const index = offset + 1;
+    const kemSeed = randomBytes(KEM_SEED_BYTES);
+    const edSeed = randomBytes(32);
+    const mldsaSeed = randomBytes(MLDSA_SEED_BYTES);
+    let mldsaSecret;
+    try {
+      const kem = ml_kem768_x25519.keygen(kemSeed);
+      const edPk = publicKey(edSeed);
+      const mldsa = ml_dsa65.keygen(mldsaSeed);
+      mldsaSecret = mldsa.secretKey;
       return {
         index,
-        scalar: String(scalar),
-        publicShare: encodePoint(mulPointEscalar(Base8, scalar)),
+        kem_seed: hex(kemSeed),
+        kem_pk: hex(kem.publicKey),
+        ed25519_seed: hex(edSeed),
+        ed25519_pk: edPk,
+        mldsa_seed: hex(mldsaSeed),
+        mldsa_pk: hex(mldsa.publicKey),
       };
-    });
-
-    if (shares.every(share => share.scalar !== '0')) {
-      return {
-        threshold,
-        total,
-        PK_stewards: encodePoint(mulPointEscalar(Base8, secret)),
-        shares,
-      };
+    } finally {
+      kemSeed.fill(0);
+      edSeed.fill(0);
+      mldsaSeed.fill(0);
+      mldsaSecret?.fill(0);
     }
-  }
+  });
+
+  const PK_stewards = {
+    version: ESCROW_VERSION,
+    threshold,
+    total,
+    stewards: shares.map(({ index, kem_pk }) => ({ index, kem_pk })),
+  };
+
+  return {
+    version: ESCROW_VERSION,
+    threshold,
+    total,
+    PK_stewards,
+    shares,
+  };
 }
 
-// --- Threshold hybrid encryption of { person_ref, pseudonym_id } ---
+// --- Post-quantum threshold hybrid encryption of { person_ref, pseudonym_id } ---
 
 export function validateEscrow(blob) {
+  requireValue(blob && typeof blob === 'object' && !Array.isArray(blob), 'Invalid escrow blob');
+  requireValue(blob.version === ESCROW_VERSION, 'Unsupported escrow version');
   requireValue(isHex(blob.blob_id, 16), 'Invalid escrow blob_id');
   requireValue(isHex(blob.iv_hex, 12), 'Invalid escrow IV');
 
   const size = blob.ciphertext_hex?.length / 2;
   requireValue(size >= 16 && size <= 4096 && isHex(blob.ciphertext_hex, size), 'Invalid escrow ciphertext');
-  return decodeSubgroupPoint([blob.c1_x, blob.c1_y]);
-}
+  requireValue(Array.isArray(blob.wrapped_shares), 'Invalid escrow wrapped_shares');
+  const { threshold, total } = parseQuorumPolicy({
+    threshold: blob.threshold,
+    total: blob.wrapped_shares.length,
+  });
 
-async function deriveEscrowAesKey(sharedPoint, usages) {
-  const keyBytes = sha256(concatBytes(utf8ToBytes('introducer/escrow-v1'), pointBytes(sharedPoint)));
-  return crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, usages);
+  const indices = new Set();
+  for (const entry of blob.wrapped_shares) {
+    requireValue(entry && typeof entry === 'object' && !Array.isArray(entry), 'Invalid wrapped share');
+    requireValue(Number.isInteger(entry.index) && entry.index >= 1 && entry.index <= total, 'Invalid wrapped share index');
+    requireValue(!indices.has(entry.index), 'Duplicate wrapped share index');
+    requireValue(isHex(entry.kem_ct_hex, KEM_CIPHERTEXT_BYTES), 'Invalid wrapped share KEM ciphertext');
+    requireValue(isHex(entry.wrap_iv_hex, 12), 'Invalid wrapped share IV');
+    requireValue(isHex(entry.wrapped_share_hex, WRAPPED_SHARE_BYTES), 'Invalid wrapped share ciphertext');
+    requireValue(isHex(entry.share_commit, 32), 'Invalid wrapped share commitment');
+    indices.add(entry.index);
+  }
+  return { version: ESCROW_VERSION, threshold, total };
 }
 
 function escrowAad(D, blobId) {
-  return canonical(['proxeny-escrow-v1', D, blobId]);
+  return canonical(['proxeny-escrow-v2', D, blobId]);
 }
 
-export async function encryptEscrow(D, publicKey, { person_ref, pseudonym_id }) {
+function payloadDigest(blob) {
+  return digest(unhex(blob.ciphertext_hex, blob.ciphertext_hex.length / 2));
+}
+
+function shareWrapAad(D, blobId, index, ivHex, ciphertextDigest) {
+  return canonical(['proxeny-escrow-share-v2', D, blobId, String(index), ivHex, ciphertextDigest]);
+}
+
+function shareCommitment(D, blobId, index, ivHex, ciphertextDigest, shareBytes) {
+  const binding = canonical(['proxeny-escrow-commit-v2', D, blobId, String(index), ivHex, ciphertextDigest]);
+  return hex(sha256(concatBytes(binding, shareBytes)));
+}
+
+async function importAesKey(rawBytes, usages) {
+  return crypto.subtle.importKey('raw', rawBytes, 'AES-GCM', false, usages);
+}
+
+function deriveShareWrapKeyBytes(D, blobId, index, kemCtBytes, sharedSecret) {
+  const binding = canonical(['proxeny-escrow-wrap-v2', D, blobId, String(index)]);
+  return sha256(concatBytes(binding, kemCtBytes, sharedSecret));
+}
+
+export async function encryptEscrow(D, publicKeyBundle, { person_ref, pseudonym_id }) {
+  requireValue(typeof D === 'string' && D.length > 0, 'Invalid deployment ID');
   requireValue(typeof person_ref === 'string' && person_ref.length > 0 && person_ref.length <= 256, 'Invalid person_ref');
   requireValue(isHex(pseudonym_id, 16), 'Invalid pseudonym_id');
 
-  const pk = decodeSubgroupPoint(publicKey);
-  const ephemeral = randomScalar();
-  const [c1_x, c1_y] = encodePoint(mulPointEscalar(Base8, ephemeral));
+  const { threshold, total, stewards } = parseEscrowPublicKey(publicKeyBundle);
   const blob_id = hex(randomBytes(16));
   const iv = randomBytes(12);
+  const iv_hex = hex(iv);
+  const dek = randomBytes(DEK_BYTES);
+  let shares = [];
 
-  const key = await deriveEscrowAesKey(mulPointEscalar(pk, ephemeral), ['encrypt']);
-  const plaintext = canonical({ person_ref, pseudonym_id });
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv, additionalData: escrowAad(D, blob_id) },
-    key,
-    plaintext,
-  );
-
-  return {
-    blob_id,
-    c1_x,
-    c1_y,
-    iv_hex: hex(iv),
-    ciphertext_hex: hex(new Uint8Array(ciphertext)),
-  };
-}
-
-// --- Chaum-Pedersen DLEQ decryption shares ---
-
-function dleqChallenge(D, blob, c1, index, publicShare, partial, t1, t2) {
-  const ciphertextDigest = digest(unhex(blob.ciphertext_hex, blob.ciphertext_hex.length / 2));
-  const binding = canonical([
-    'proxeny-escrow-dleq-v1',
-    D,
-    blob.blob_id,
-    blob.iv_hex,
-    ciphertextDigest,
-    String(index),
-  ]);
-  const transcript = concatBytes(binding, ...[Base8, c1, publicShare, partial, t1, t2].map(pointBytes));
-  return modQ(integerFrom(sha512(transcript)));
-}
-
-export function makeDecryptionShare(D, blob, steward) {
-  requireValue(Number.isInteger(steward.index) && steward.index >= 1 && steward.index <= MAX_STEWARDS, 'Invalid steward index');
-  const c1 = validateEscrow(blob);
-  const secret = unsigned(steward.scalar, q - 1n, 1n);
-  const publicShare = decodeSubgroupPoint(steward.publicShare);
-  requireValue(pointsEqual(mulPointEscalar(Base8, secret), publicShare), 'Steward share key mismatch');
-
-  const partial = mulPointEscalar(c1, secret);
-  const nonce = randomScalar();
-  const t1 = mulPointEscalar(Base8, nonce);
-  const t2 = mulPointEscalar(c1, nonce);
-  const challenge = dleqChallenge(D, blob, c1, steward.index, publicShare, partial, t1, t2);
-
-  return {
-    index: steward.index,
-    partial: encodePoint(partial),
-    t1: encodePoint(t1),
-    t2: encodePoint(t2),
-    z: String(modQ(nonce + challenge * secret)),
-  };
-}
-
-function verifyDecryptionShare(D, blob, c1, proof, publicShares) {
   try {
-    const publicShare = decodeSubgroupPoint(publicShares.get(proof.index));
-    const partial = decodeSubgroupPoint(proof.partial);
-    const t1 = decodeSubgroupPoint(proof.t1);
-    const t2 = decodeSubgroupPoint(proof.t2);
-    const z = unsigned(proof.z, q - 1n);
+    const dekKey = await importAesKey(dek, ['encrypt']);
+    const plaintext = canonical({ person_ref, pseudonym_id });
+    const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: escrowAad(D, blob_id) },
+      dekKey,
+      plaintext,
+    ));
+    const ciphertext_hex = hex(ciphertext);
+    const ciphertextDigest = digest(ciphertext);
 
-    const challenge = dleqChallenge(D, blob, c1, proof.index, publicShare, partial, t1, t2);
-    const leftEq = pointsEqual(mulPointEscalar(Base8, z), addPoint(t1, mulPointEscalar(publicShare, challenge)));
-    const rightEq = pointsEqual(mulPointEscalar(c1, z), addPoint(t2, mulPointEscalar(partial, challenge)));
-    requireValue(leftEq && rightEq, 'DLEQ verification equation failed');
-    return partial;
-  } catch {
-    throw new Error('Invalid DLEQ proof');
+    shares = splitSecret(dek, threshold, total);
+    const shareByIndex = new Map(shares.map(entry => [entry.index, entry.bytes]));
+    const wrapped_shares = [];
+
+    for (const steward of stewards) {
+      const shareBytes = shareByIndex.get(steward.index);
+      const kemPk = unhex(steward.kem_pk, KEM_PUBLIC_KEY_BYTES);
+      const { cipherText, sharedSecret } = ml_kem768_x25519.encapsulate(kemPk);
+      const wrapIv = randomBytes(12);
+      const wrapKeyBytes = deriveShareWrapKeyBytes(D, blob_id, steward.index, cipherText, sharedSecret);
+      try {
+        const wrapKey = await importAesKey(wrapKeyBytes, ['encrypt']);
+        const wrapped = new Uint8Array(await crypto.subtle.encrypt(
+          {
+            name: 'AES-GCM',
+            iv: wrapIv,
+            additionalData: shareWrapAad(D, blob_id, steward.index, iv_hex, ciphertextDigest),
+          },
+          wrapKey,
+          shareBytes,
+        ));
+        wrapped_shares.push({
+          index: steward.index,
+          kem_ct_hex: hex(cipherText),
+          wrap_iv_hex: hex(wrapIv),
+          wrapped_share_hex: hex(wrapped),
+          share_commit: shareCommitment(D, blob_id, steward.index, iv_hex, ciphertextDigest, shareBytes),
+        });
+      } finally {
+        sharedSecret.fill(0);
+        wrapKeyBytes.fill(0);
+      }
+    }
+
+    return {
+      version: ESCROW_VERSION,
+      blob_id,
+      threshold,
+      iv_hex,
+      ciphertext_hex,
+      wrapped_shares,
+    };
+  } finally {
+    dek.fill(0);
+    for (const share of shares) share.bytes.fill(0);
+  }
+}
+
+// --- Post-quantum verifiable decryption shares ---
+
+export async function makeDecryptionShare(D, blob, steward) {
+  requireValue(typeof D === 'string' && D.length > 0, 'Invalid deployment ID');
+  requireValue(Number.isInteger(steward?.index) && steward.index >= 1 && steward.index <= MAX_STEWARDS, 'Invalid steward index');
+  validateEscrow(blob);
+  requireValue(isHex(steward.kem_seed, KEM_SEED_BYTES), 'Invalid steward KEM seed');
+  requireValue(isHex(steward.kem_pk, KEM_PUBLIC_KEY_BYTES), 'Invalid steward KEM public key');
+
+  const entry = blob.wrapped_shares.find(item => item.index === steward.index);
+  requireValue(entry, 'Escrow blob does not contain a share for this steward');
+
+  const kemSeed = unhex(steward.kem_seed, KEM_SEED_BYTES);
+  let sharedSecret;
+  let wrapKeyBytes;
+  let shareBytes;
+  try {
+    const derived = ml_kem768_x25519.keygen(kemSeed);
+    requireValue(hex(derived.publicKey) === steward.kem_pk, 'Steward share key mismatch');
+
+    const kemCt = unhex(entry.kem_ct_hex, KEM_CIPHERTEXT_BYTES);
+    sharedSecret = ml_kem768_x25519.decapsulate(kemCt, kemSeed);
+    wrapKeyBytes = deriveShareWrapKeyBytes(D, blob.blob_id, steward.index, kemCt, sharedSecret);
+    const wrapKey = await importAesKey(wrapKeyBytes, ['decrypt']);
+    const ciphertextDigest = payloadDigest(blob);
+
+    shareBytes = new Uint8Array(await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: unhex(entry.wrap_iv_hex, 12),
+        additionalData: shareWrapAad(D, blob.blob_id, steward.index, blob.iv_hex, ciphertextDigest),
+      },
+      wrapKey,
+      unhex(entry.wrapped_share_hex, WRAPPED_SHARE_BYTES),
+    ));
+    requireValue(shareBytes.length === DEK_BYTES, 'Invalid unwrapped share length');
+
+    const expectedCommit = shareCommitment(D, blob.blob_id, steward.index, blob.iv_hex, ciphertextDigest, shareBytes);
+    requireValue(expectedCommit === entry.share_commit, 'Invalid decryption share commitment');
+
+    return {
+      version: ESCROW_VERSION,
+      index: steward.index,
+      share_hex: hex(shareBytes),
+    };
+  } finally {
+    kemSeed.fill(0);
+    sharedSecret?.fill(0);
+    wrapKeyBytes?.fill(0);
+    shareBytes?.fill(0);
   }
 }
 
@@ -207,61 +401,84 @@ export async function decryptEscrow(D, blob, proofs, quorum) {
   const indices = proofs.map(proof => proof?.index);
   requireValue(new Set(indices).size === proofs.length, 'Duplicate steward');
 
-  const c1 = validateEscrow(blob);
-  const publicShares = new Map(shares.map(({ index, publicShare }) => [index, publicShare]));
-  const partials = proofs.map(proof => verifyDecryptionShare(D, blob, c1, proof, publicShares));
+  const meta = validateEscrow(blob);
+  requireValue(meta.threshold === threshold && meta.total === total, 'Escrow quorum mismatch');
 
-  // Lagrange interpolation at x = 0 over the Baby Jubjub prime-order subgroup.
-  // A single share has weight 1; extra valid shares interpolate the same polynomial.
-  const shared = partials.reduce((sum, partial, i) => {
-    const xi = BigInt(indices[i]);
-    let numerator = 1n;
-    let denominator = 1n;
-    for (const otherIndex of indices) {
-      if (otherIndex === indices[i]) continue;
-      numerator = modQ(numerator * -BigInt(otherIndex));
-      denominator = modQ(denominator * (xi - BigInt(otherIndex)));
+  const knownIndices = new Set(shares.map(({ index }) => index));
+  const wrappedByIndex = new Map(blob.wrapped_shares.map(entry => [entry.index, entry]));
+  const ciphertextDigest = payloadDigest(blob);
+
+  const verifiedShares = [];
+  let dek;
+  try {
+    for (const proof of proofs) {
+      try {
+        requireValue(proof?.version === ESCROW_VERSION, 'Invalid share version');
+        requireValue(knownIndices.has(proof.index), 'Unknown steward index');
+        const wrapped = wrappedByIndex.get(proof.index);
+        requireValue(wrapped, 'Missing wrapped share');
+        const bytes = unhex(proof.share_hex, DEK_BYTES);
+        const computed = shareCommitment(D, blob.blob_id, proof.index, blob.iv_hex, ciphertextDigest, bytes);
+        requireValue(computed === wrapped.share_commit, 'Share commitment mismatch');
+        verifiedShares.push({ index: proof.index, bytes });
+      } catch {
+        throw new Error('Invalid decryption share');
+      }
     }
-    const weight = modQ(numerator * modPow(denominator, q - 2n, q));
-    return addPoint(sum, mulPointEscalar(partial, weight));
-  }, NEUTRAL);
 
-  const key = await deriveEscrowAesKey(shared, ['decrypt']);
-  const plaintext = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: unhex(blob.iv_hex, 12), additionalData: escrowAad(D, blob.blob_id) },
-    key,
-    unhex(blob.ciphertext_hex, blob.ciphertext_hex.length / 2),
-  );
+    dek = combineShares(verifiedShares, threshold);
+    const dekKey = await importAesKey(dek, ['decrypt']);
+    const plaintext = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: unhex(blob.iv_hex, 12), additionalData: escrowAad(D, blob.blob_id) },
+      dekKey,
+      unhex(blob.ciphertext_hex, blob.ciphertext_hex.length / 2),
+    );
 
-  const result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
-  requireValue(typeof result.person_ref === 'string' && isHex(result.pseudonym_id, 16), 'Invalid escrow plaintext');
-  return result;
+    const result = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plaintext));
+    requireValue(typeof result.person_ref === 'string' && isHex(result.pseudonym_id, 16), 'Invalid escrow plaintext');
+    return result;
+  } finally {
+    dek?.fill(0);
+    for (const entry of verifiedShares) entry.bytes.fill(0);
+  }
 }
 
-// --- t-of-n Baby Jubjub Schnorr quorum revocation signatures ---
+// --- Post-quantum hybrid (Ed25519 + ML-DSA-65) quorum revocation signatures ---
 
-function revokeChallenge(D, pseudonymId, index, publicShare, rPoint) {
-  const binding = canonical(['proxeny-revoke-v1', D, pseudonymId, String(index)]);
-  const transcript = concatBytes(binding, ...[Base8, publicShare, rPoint].map(pointBytes));
-  return modQ(integerFrom(sha512(transcript)));
+function revokeValue(D, pseudonymId, index) {
+  return ['proxeny-revoke-v2', D, pseudonymId, String(index)];
 }
 
 export function signRevocation(D, pseudonymId, steward) {
+  requireValue(typeof D === 'string' && D.length > 0, 'Invalid deployment ID');
   requireValue(isHex(pseudonymId, 16), 'Invalid pseudonym_id');
-  requireValue(Number.isInteger(steward.index) && steward.index >= 1 && steward.index <= MAX_STEWARDS, 'Invalid steward index');
+  requireValue(Number.isInteger(steward?.index) && steward.index >= 1 && steward.index <= MAX_STEWARDS, 'Invalid steward index');
+  requireValue(isHex(steward.ed25519_seed, 32) && validPublicKey(steward.ed25519_pk), 'Invalid steward Ed25519 key');
+  requireValue(isHex(steward.mldsa_seed, MLDSA_SEED_BYTES) && isHex(steward.mldsa_pk, MLDSA_PUBLIC_KEY_BYTES), 'Invalid steward ML-DSA key');
 
-  const secret = unsigned(steward.scalar, q - 1n, 1n);
-  const publicShare = decodeSubgroupPoint(steward.publicShare);
-  requireValue(pointsEqual(mulPointEscalar(Base8, secret), publicShare), 'Steward share key mismatch');
+  const edSeed = unhex(steward.ed25519_seed, 32);
+  const mldsaSeed = unhex(steward.mldsa_seed, MLDSA_SEED_BYTES);
+  let mldsaSecret;
+  try {
+    requireValue(publicKey(edSeed) === steward.ed25519_pk, 'Steward share key mismatch');
+    const mldsa = ml_dsa65.keygen(mldsaSeed);
+    mldsaSecret = mldsa.secretKey;
+    requireValue(hex(mldsa.publicKey) === steward.mldsa_pk, 'Steward share key mismatch');
 
-  const nonce = randomScalar();
-  const rPoint = mulPointEscalar(Base8, nonce);
-  const challenge = revokeChallenge(D, pseudonymId, steward.index, publicShare, rPoint);
-  return {
-    index: steward.index,
-    r: encodePoint(rPoint),
-    z: String(modQ(nonce + challenge * secret)),
-  };
+    const value = revokeValue(D, pseudonymId, steward.index);
+    const ed25519_sig = signValue(edSeed, value);
+    const mldsa_sig = hex(ml_dsa65.sign(canonical(value), mldsaSecret));
+    return {
+      version: ESCROW_VERSION,
+      index: steward.index,
+      ed25519_sig,
+      mldsa_sig,
+    };
+  } finally {
+    edSeed.fill(0);
+    mldsaSeed.fill(0);
+    mldsaSecret?.fill(0);
+  }
 }
 
 export function verifyRevocationQuorum(D, pseudonymId, signatures, quorum) {
@@ -274,15 +491,23 @@ export function verifyRevocationQuorum(D, pseudonymId, signatures, quorum) {
   const indices = signatures.map(sig => sig?.index);
   requireValue(new Set(indices).size === signatures.length, 'Duplicate steward signature');
 
-  const publicShares = new Map(shares.map(({ index, publicShare }) => [index, publicShare]));
+  const stewardsByIndex = new Map(shares.map(share => [share.index, share]));
   for (const sig of signatures) {
     try {
-      const publicShare = decodeSubgroupPoint(publicShares.get(sig.index));
-      const rPoint = decodeSubgroupPoint(sig.r);
-      const z = unsigned(sig.z, q - 1n);
-      const challenge = revokeChallenge(D, pseudonymId, sig.index, publicShare, rPoint);
-      const valid = pointsEqual(mulPointEscalar(Base8, z), addPoint(rPoint, mulPointEscalar(publicShare, challenge)));
-      requireValue(valid, 'Revocation signature equation failed');
+      requireValue(sig?.version === ESCROW_VERSION, 'Invalid signature version');
+      const steward = stewardsByIndex.get(sig.index);
+      requireValue(steward, 'Unknown steward');
+      requireValue(isHex(sig.ed25519_sig, 64), 'Invalid Ed25519 signature');
+      requireValue(isHex(sig.mldsa_sig, MLDSA_SIGNATURE_BYTES), 'Invalid ML-DSA signature');
+
+      const value = revokeValue(D, pseudonymId, sig.index);
+      const edValid = verifyValue(steward.ed25519_pk, value, sig.ed25519_sig);
+      const mldsaValid = ml_dsa65.verify(
+        unhex(sig.mldsa_sig, MLDSA_SIGNATURE_BYTES),
+        canonical(value),
+        unhex(steward.mldsa_pk, MLDSA_PUBLIC_KEY_BYTES),
+      );
+      requireValue(edValid && mldsaValid, 'Hybrid revocation signature verification failed');
     } catch {
       throw new Error('Invalid steward revocation signature');
     }

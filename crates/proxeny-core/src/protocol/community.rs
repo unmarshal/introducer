@@ -1,8 +1,10 @@
+use std::str::FromStr;
+
 use serde_json::{Value, json};
 
 use crate::{
     Rejection,
-    crypto::{Ed25519PubKey, digest, hash_value, is_hex, valid_public_key, verify_value},
+    crypto::{Ed25519PubKey, digest, hash_value, is_hex, unhex, valid_public_key, verify_value},
     groth16,
     protocol::{
         self, Envelope, EnvelopeKind, EpochNumber, Intro, IntroAction, RateLimitKind, Role,
@@ -125,7 +127,7 @@ pub struct EncryptedWrite<'a> {
     pub options: Option<i64>,
     pub tag: Option<&'a str>,
     pub persona_pk_hash: Option<String>,
-    pub edit_pubkey: Option<String>,
+    pub edit_pubkey_hash: Option<String>,
     pub proof: ProofWrite<'a>,
 }
 
@@ -149,7 +151,7 @@ impl<'a> EncryptedWrite<'a> {
         required.extend_from_slice(kind.extra_fields());
         let optional: &[&str] = match kind {
             ObjectKind::Board | ObjectKind::Comment => {
-                &["persona_pk", "persona_sig", "edit_pubkey"]
+                &["persona_pk", "persona_sig", "edit_pubkey_hash"]
             }
             ObjectKind::Response | ObjectKind::Mailbox | ObjectKind::Poll => &[],
         };
@@ -185,17 +187,21 @@ impl<'a> EncryptedWrite<'a> {
         } else {
             None
         };
+        let edit_pubkey_hash = body
+            .get("edit_pubkey_hash")
+            .map(EditPubKeyHash::parse_value)
+            .transpose()?;
         let ciphertext_digest =
             digest(&hex::decode(&envelope.ciphertext_hex).expect("validated ciphertext hex"));
         let payload_digest = if matches!(kind, ObjectKind::Comment) {
-            let value = match body.get("edit_pubkey") {
-                Some(key) => json!([
-                    "intro-comment-v2",
+            let value = match &edit_pubkey_hash {
+                Some(hash) => json!([
+                    "intro-comment-v3",
                     id,
                     tag,
                     envelope.iv_hex,
                     envelope.ciphertext_hex,
-                    key
+                    hash.as_str()
                 ]),
                 None => json!([
                     "intro-comment-v1",
@@ -219,14 +225,6 @@ impl<'a> EncryptedWrite<'a> {
         } else {
             digest(&hex::decode(&envelope.ciphertext_hex).expect("validated ciphertext hex"))
         };
-        let edit_pubkey = body
-            .get("edit_pubkey")
-            .map(|raw| {
-                protocol::text(raw, "Invalid edit public key")?
-                    .parse::<Ed25519PubKey>()
-                    .map_err(|_| Rejection::bad("Invalid edit public key"))
-            })
-            .transpose()?;
         let persona = if matches!(kind, ObjectKind::Comment) {
             protocol::persona::verify_comment_persona(
                 body,
@@ -243,18 +241,18 @@ impl<'a> EncryptedWrite<'a> {
         let payload_digest = if matches!(kind, ObjectKind::Comment) {
             payload_digest
         } else {
-            match (&persona, &edit_pubkey) {
-                (Some(hash), Some(key)) => hash_value(&json!([
-                    "proxeny-board-post-v2",
+            match (&persona, &edit_pubkey_hash) {
+                (Some(persona_hash), Some(edit_hash)) => hash_value(&json!([
+                    "proxeny-board-post-v3",
                     id,
-                    hash.as_str(),
-                    key.as_str(),
+                    persona_hash.as_str(),
+                    edit_hash.as_str(),
                     payload_digest
                 ])),
-                (None, Some(key)) => hash_value(&json!([
-                    "proxeny-board-anon-v2",
+                (None, Some(edit_hash)) => hash_value(&json!([
+                    "proxeny-board-anon-v3",
                     id,
-                    key.as_str(),
+                    edit_hash.as_str(),
                     payload_digest
                 ])),
                 (Some(hash), None) => {
@@ -277,7 +275,7 @@ impl<'a> EncryptedWrite<'a> {
             options,
             tag,
             persona_pk_hash: persona.map(|hash| hash.as_str().to_owned()),
-            edit_pubkey: edit_pubkey.map(|key| key.as_str().to_owned()),
+            edit_pubkey_hash: edit_pubkey_hash.map(|hash| hash.as_str().to_owned()),
             proof,
         })
     }
@@ -595,12 +593,44 @@ impl ModeratedObject {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditPubKeyHash(String);
+
+impl EditPubKeyHash {
+    pub fn parse(raw: &str) -> Result<Self, Rejection> {
+        unhex::<32>(raw).ok_or(Rejection::bad("Invalid edit public key hash"))?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn parse_value(raw: &Value) -> Result<Self, Rejection> {
+        Self::parse(protocol::text(raw, "Invalid edit public key hash")?)
+    }
+
+    pub fn from_key(key: &Ed25519PubKey) -> Self {
+        let bytes = unhex::<32>(key.as_str()).expect("validated Ed25519 public key");
+        Self(digest(&bytes))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for EditPubKeyHash {
+    type Err = Rejection;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
 pub struct BoardEditRequest<'a> {
     pub epoch: EpochNumber,
     kind: BoardItemKind,
     pub post_id: BoardPostId<'a>,
     revision: BoardRevision,
     pub envelope: Envelope,
+    edit_pubkey: Ed25519PubKey,
     signature: &'a str,
 }
 
@@ -618,6 +648,7 @@ impl<'a> BoardEditRequest<'a> {
                 "revision",
                 "iv_hex",
                 "ciphertext_hex",
+                "edit_pubkey",
                 "edit_sig",
             ],
             &[],
@@ -627,6 +658,9 @@ impl<'a> BoardEditRequest<'a> {
         let revision = protocol::integer(&body["revision"])
             .filter(|n| (1..=MAX_POST_REVISIONS).contains(n))
             .ok_or(Rejection::bad("Invalid post revision"))?;
+        let edit_pubkey = protocol::text(&body["edit_pubkey"], "Invalid edit public key")?
+            .parse::<Ed25519PubKey>()
+            .map_err(|_| Rejection::bad("Invalid edit public key"))?;
         Ok(Self {
             kind,
             epoch,
@@ -637,6 +671,7 @@ impl<'a> BoardEditRequest<'a> {
                 kind.padded_size(),
                 EnvelopeKind::Symmetric,
             )?,
+            edit_pubkey,
             signature: hex_field(&body["edit_sig"], 64, "Invalid edit signature")?,
         })
     }
@@ -663,6 +698,7 @@ pub struct BoardDeleteRequest<'a> {
     pub epoch: EpochNumber,
     kind: BoardItemKind,
     pub post_id: BoardPostId<'a>,
+    edit_pubkey: Ed25519PubKey,
     signature: &'a str,
 }
 
@@ -672,11 +708,19 @@ impl<'a> BoardDeleteRequest<'a> {
     }
 
     pub fn parse_kind(kind: BoardItemKind, body: &'a Value) -> Result<Self, Rejection> {
-        protocol::fields(body, &["epoch", kind.id_field(), "edit_sig"], &[])?;
+        protocol::fields(
+            body,
+            &["epoch", kind.id_field(), "edit_pubkey", "edit_sig"],
+            &[],
+        )?;
+        let edit_pubkey = protocol::text(&body["edit_pubkey"], "Invalid edit public key")?
+            .parse::<Ed25519PubKey>()
+            .map_err(|_| Rejection::bad("Invalid edit public key"))?;
         Ok(Self {
             kind,
             epoch: write_epoch(body)?,
             post_id: BoardPostId::parse(&body[kind.id_field()])?,
+            edit_pubkey,
             signature: hex_field(&body["edit_sig"], 64, "Invalid delete signature")?,
         })
     }
@@ -699,7 +743,7 @@ pub struct BoardPersonaState {
 pub struct BoardPostState {
     pub epoch: EpochNumber,
     pub visibility: PostVisibility,
-    pub edit_pubkey: Option<Ed25519PubKey>,
+    pub edit_pubkey_hash: Option<EditPubKeyHash>,
     pub revision: BoardRevision,
     pub persona: Option<BoardPersonaState>,
 }
@@ -719,15 +763,19 @@ pub fn decide_board_edit(input: BoardEditInput<'_>) -> Result<(), Rejection> {
     if post.visibility == PostVisibility::Hidden {
         return Err(Rejection::new(409, "Post is hidden"));
     }
-    let key = post
-        .edit_pubkey
+    let expected_hash = post
+        .edit_pubkey_hash
         .as_ref()
         .ok_or(Rejection::new(403, "Post cannot be edited"))?;
     if let Some(persona) = &post.persona {
         protocol::persona::decide_persona_post(persona.status, persona.presence)?;
     }
+    // P2PKH-style reveal: confirm the revealed pubkey hashes to the committed hash before verifying signature.
+    if EditPubKeyHash::from_key(&input.request.edit_pubkey) != *expected_hash {
+        return Err(Rejection::new(403, "Invalid edit signature"));
+    }
     if !verify_value(
-        key.as_str(),
+        input.request.edit_pubkey.as_str(),
         &input.request.signature_value(input.deployment),
         input.request.signature,
     ) {
@@ -754,12 +802,15 @@ pub fn decide_board_delete(input: BoardDeleteInput<'_>) -> Result<BoardDeleteDec
     let post = input.post.ok_or(Rejection::new(404, "Post not found"))?;
     protocol::active_epoch(post.epoch.get(), input.active_epoch)?;
     protocol::active_epoch(input.request.epoch.get(), Some(post.epoch.get()))?;
-    let key = post
-        .edit_pubkey
+    let expected_hash = post
+        .edit_pubkey_hash
         .as_ref()
         .ok_or(Rejection::new(403, "Post cannot be deleted"))?;
+    if EditPubKeyHash::from_key(&input.request.edit_pubkey) != *expected_hash {
+        return Err(Rejection::new(403, "Invalid delete signature"));
+    }
     if !verify_value(
-        key.as_str(),
+        input.request.edit_pubkey.as_str(),
         &input.request.signature_value(input.deployment),
         input.request.signature,
     ) {
@@ -783,7 +834,8 @@ mod board_tests {
 
     fn edit_body(key: &SigningKey, revision: i64) -> Value {
         let mut body = json!({"epoch": 1, "post_id": "ab".repeat(16), "revision": revision,
-            "iv_hex": "cd".repeat(12), "ciphertext_hex": "ef".repeat(4112), "edit_sig": "00".repeat(64)});
+            "iv_hex": "cd".repeat(12), "ciphertext_hex": "ef".repeat(4112),
+            "edit_pubkey": public_key(key), "edit_sig": "00".repeat(64)});
         let value = BoardEditRequest::parse(&body)
             .unwrap()
             .signature_value("test");
@@ -792,7 +844,8 @@ mod board_tests {
     }
 
     fn delete_body(key: &SigningKey) -> Value {
-        let mut body = json!({"epoch": 1, "post_id": "ab".repeat(16), "edit_sig": "00".repeat(64)});
+        let mut body = json!({"epoch": 1, "post_id": "ab".repeat(16),
+            "edit_pubkey": public_key(key), "edit_sig": "00".repeat(64)});
         let value = BoardDeleteRequest::parse(&body)
             .unwrap()
             .signature_value("test");
@@ -801,10 +854,11 @@ mod board_tests {
     }
 
     fn post(key: &SigningKey) -> BoardPostState {
+        let pk: Ed25519PubKey = public_key(key).parse().unwrap();
         BoardPostState {
             epoch: EpochNumber::new(1).unwrap(),
             visibility: PostVisibility::Visible,
-            edit_pubkey: Some(public_key(key).parse().unwrap()),
+            edit_pubkey_hash: Some(EditPubKeyHash::from_key(&pk)),
             revision: BoardRevision::new(0).unwrap(),
             persona: None,
         }
@@ -841,16 +895,15 @@ mod board_tests {
             Err(Rejection::new(409, "Post is hidden"))
         );
         state.visibility = PostVisibility::Visible;
-        state.edit_pubkey = None;
+        state.edit_pubkey_hash = None;
         assert_eq!(
             check(Some(&state), Some(1)),
             Err(Rejection::new(403, "Post cannot be edited"))
         );
-        state.edit_pubkey = Some(
-            public_key(&SigningKey::from_bytes(&[8; 32]))
-                .parse()
-                .unwrap(),
-        );
+        let wrong_pk: Ed25519PubKey = public_key(&SigningKey::from_bytes(&[8; 32]))
+            .parse()
+            .unwrap();
+        state.edit_pubkey_hash = Some(EditPubKeyHash::from_key(&wrong_pk));
         assert_eq!(
             check(Some(&state), Some(1)),
             Err(Rejection::new(403, "Invalid edit signature"))
@@ -952,16 +1005,15 @@ mod board_tests {
             check(Some(&state), Some(2)),
             Err(Rejection::new(409, "Epoch is not active"))
         );
-        state.edit_pubkey = None;
+        state.edit_pubkey_hash = None;
         assert_eq!(
             check(Some(&state), Some(1)),
             Err(Rejection::new(403, "Post cannot be deleted"))
         );
-        state.edit_pubkey = Some(
-            public_key(&SigningKey::from_bytes(&[8; 32]))
-                .parse()
-                .unwrap(),
-        );
+        let wrong_pk: Ed25519PubKey = public_key(&SigningKey::from_bytes(&[8; 32]))
+            .parse()
+            .unwrap();
+        state.edit_pubkey_hash = Some(EditPubKeyHash::from_key(&wrong_pk));
         assert_eq!(
             check(Some(&state), Some(1)),
             Err(Rejection::new(403, "Invalid delete signature"))
@@ -1023,42 +1075,48 @@ mod board_tests {
     fn v2_creation_binds_edit_key_and_preserves_v1() {
         let key = SigningKey::from_bytes(&[7; 32]);
         let pk = public_key(&key);
+        let pk_hash = digest(key.verifying_key().as_bytes());
         let mut body = json!({"epoch": 1, "period": "2026-01-01", "slot": 0, "proof": {},
             "post_id": "ab".repeat(16), "iv_hex": "cd".repeat(12), "ciphertext_hex": "ef".repeat(4112)});
         let parse = |body: &Value| {
             EncryptedWrite::parse(ObjectKind::Board, body, "test", "2026-01-01")
-                .map(|write| (write.edit_pubkey, write.proof.message))
+                .map(|write| (write.edit_pubkey_hash, write.proof.message))
         };
         let legacy = parse(&body).unwrap();
         assert_eq!(legacy.0, None);
-        for invalid in [Value::Null, json!("00".repeat(32)), json!("ab"), json!(1)] {
-            body["edit_pubkey"] = invalid;
-            assert_eq!(parse(&body), Err(Rejection::bad("Invalid edit public key")));
+        for invalid in [Value::Null, json!("zz".repeat(32)), json!("ab"), json!(1)] {
+            body["edit_pubkey_hash"] = invalid;
+            assert_eq!(
+                parse(&body),
+                Err(Rejection::bad("Invalid edit public key hash"))
+            );
         }
-        body["edit_pubkey"] = json!(pk);
+        body["edit_pubkey_hash"] = json!(pk_hash);
         let anon = parse(&body).unwrap();
-        assert_eq!(anon.0, Some(pk.clone()));
+        assert_eq!(anon.0, Some(pk_hash.clone()));
         assert_ne!(anon.1, legacy.1);
         let ciphertext_digest = digest(&vec![0xef; 4112]);
         body["persona_pk"] = json!(pk);
         body["persona_sig"] = json!(sign_value(
             &key,
             &json!([
-                "proxeny-board-persona-v2",
+                "proxeny-board-persona-v3",
                 "test",
                 "1",
                 body["post_id"],
-                pk,
+                pk_hash,
                 ciphertext_digest
             ])
         ));
         assert!(parse(&body).is_ok());
-        body["edit_pubkey"] = json!(public_key(&SigningKey::from_bytes(&[8; 32])));
+        body["edit_pubkey_hash"] = json!(digest(
+            SigningKey::from_bytes(&[8; 32]).verifying_key().as_bytes()
+        ));
         assert_eq!(
             parse(&body),
             Err(Rejection::new(403, "Invalid persona signature"))
         );
-        body.as_object_mut().unwrap().remove("edit_pubkey");
+        body.as_object_mut().unwrap().remove("edit_pubkey_hash");
         assert_eq!(
             parse(&body),
             Err(Rejection::new(403, "Invalid persona signature"))
@@ -1089,21 +1147,21 @@ mod comment_tests {
     #[test]
     fn comment_creation_binds_thread_envelope_and_key_and_uses_daily_slots() {
         let key = SigningKey::from_bytes(&[9; 32]);
-        for edit_key in [None, Some(public_key(&key))] {
+        for edit_key_hash in [None, Some(digest(key.verifying_key().as_bytes()))] {
             let mut body = json!({"epoch": 1, "comment_id": "ab".repeat(16), "thread_tag": "cd".repeat(32),
                 "iv_hex": "ef".repeat(12), "ciphertext_hex": "12".repeat(2064),
                 "period": "2026-01-01", "slot": 29, "proof": {}});
-            if let Some(key) = &edit_key {
-                body["edit_pubkey"] = json!(key);
+            if let Some(hash) = &edit_key_hash {
+                body["edit_pubkey_hash"] = json!(hash);
             }
-            let expected = match &edit_key {
-                Some(key) => json!([
-                    "intro-comment-v2",
+            let expected = match &edit_key_hash {
+                Some(hash) => json!([
+                    "intro-comment-v3",
                     body["comment_id"],
                     body["thread_tag"],
                     body["iv_hex"],
                     body["ciphertext_hex"],
-                    key
+                    hash
                 ]),
                 None => json!([
                     "intro-comment-v1",
@@ -1139,8 +1197,8 @@ mod comment_tests {
             );
             body["persona_pk"] = json!(public_key(&key));
             let mut signature = json!([
-                if edit_key.is_some() {
-                    "proxeny-persona-comment-v2"
+                if edit_key_hash.is_some() {
+                    "proxeny-persona-comment-v3"
                 } else {
                     "proxeny-persona-comment-v1"
                 },
@@ -1150,8 +1208,8 @@ mod comment_tests {
                 body["thread_tag"],
                 digest(&[0x12; 2064])
             ]);
-            if let Some(key) = &edit_key {
-                signature.as_array_mut().unwrap().push(json!(key));
+            if let Some(hash) = &edit_key_hash {
+                signature.as_array_mut().unwrap().push(json!(hash));
             }
             body["persona_sig"] = json!(sign_value(&key, &signature));
             assert!(
@@ -1194,15 +1252,15 @@ mod comment_tests {
             digest(&[0xef; 2064])
         ]);
         let body = json!({"epoch": 1, "comment_id": id, "revision": 1, "iv_hex": "cd".repeat(12),
-            "ciphertext_hex": "ef".repeat(2064), "edit_sig": sign_value(&key, &edit_value)});
+            "ciphertext_hex": "ef".repeat(2064), "edit_pubkey": public_key(&key), "edit_sig": sign_value(&key, &edit_value)});
         let request = BoardEditRequest::parse_kind(BoardItemKind::Comment, &body).unwrap();
         assert_eq!(request.signature_value("test"), edit_value);
         assert!(BoardEditRequest::parse(&body).is_err());
         let delete_value = json!(["proxeny-comment-delete-v1", "test", "1", id]);
-        let deletion =
-            json!({"epoch": 1, "comment_id": id, "edit_sig": sign_value(&key, &delete_value)});
+        let deletion = json!({"epoch": 1, "comment_id": id, "edit_pubkey": public_key(&key), "edit_sig": sign_value(&key, &delete_value)});
         let deletion = BoardDeleteRequest::parse_kind(BoardItemKind::Comment, &deletion).unwrap();
         assert_eq!(deletion.signature_value("test"), delete_value);
+        let pk: Ed25519PubKey = public_key(&key).parse().unwrap();
         for visibility in [PostVisibility::Visible, PostVisibility::Hidden] {
             for epoch in [1, 2] {
                 for status in [
@@ -1215,7 +1273,7 @@ mod comment_tests {
                         let post = BoardPostState {
                             epoch: EpochNumber::new(1).unwrap(),
                             visibility,
-                            edit_pubkey: Some(public_key(&key).parse().unwrap()),
+                            edit_pubkey_hash: Some(EditPubKeyHash::from_key(&pk)),
                             revision: BoardRevision::new(revision).unwrap(),
                             persona: status.map(|status| BoardPersonaState {
                                 status: Some(status),

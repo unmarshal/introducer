@@ -147,6 +147,7 @@ fn signed_post_edit(key: &SigningKey, post_id: &str, revision: i64) -> Value {
         "revision": revision,
         "iv_hex": format!("{revision:024x}"),
         "ciphertext_hex": hex::encode(&ciphertext),
+        "edit_pubkey": public_key(key),
         "edit_sig": sign_value(
             key,
             &json!([
@@ -165,6 +166,7 @@ fn signed_post_delete(key: &SigningKey, post_id: &str) -> Value {
     json!({
         "epoch": 1,
         "post_id": post_id,
+        "edit_pubkey": public_key(key),
         "edit_sig": sign_value(key, &json!(["proxeny-board-delete-v1", DEPLOYMENT, "1", post_id])),
     })
 }
@@ -191,14 +193,14 @@ fn seed_post_row(
         None
     };
     db.execute(
-        "INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey)
+        "INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey_hash)
          VALUES (?, 1, ?, ?, 1, ?, ?)",
         params![
             post_id,
             "00".repeat(12),
             "ab".repeat(4112),
             persona_hash,
-            public_key(edit_key)
+            digest(edit_key.verifying_key().as_bytes())
         ],
     )?;
     Ok(persona_hash)
@@ -418,6 +420,7 @@ fn signed_comment_edit(key: &SigningKey, comment_id: &str, revision: i64) -> Val
         "revision": revision,
         "iv_hex": format!("{revision:024x}"),
         "ciphertext_hex": hex::encode(&ciphertext),
+        "edit_pubkey": public_key(key),
         "edit_sig": sign_value(
             key,
             &json!([
@@ -436,6 +439,7 @@ fn signed_comment_delete(key: &SigningKey, comment_id: &str) -> Value {
     json!({
         "epoch": 1,
         "comment_id": comment_id,
+        "edit_pubkey": public_key(key),
         "edit_sig": sign_value(key, &json!(["proxeny-comment-delete-v1", DEPLOYMENT, "1", comment_id])),
     })
 }
@@ -463,7 +467,7 @@ fn seed_comment_row(
         None
     };
     db.execute(
-        "INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey)
+        "INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey_hash)
          VALUES (?, 1, ?, ?, ?, 1, ?, ?)",
         params![
             comment_id,
@@ -471,7 +475,7 @@ fn seed_comment_row(
             "00".repeat(12),
             "ab".repeat(2064),
             persona_hash,
-            public_key(edit_key)
+            digest(edit_key.verifying_key().as_bytes())
         ],
     )?;
     Ok(persona_hash)

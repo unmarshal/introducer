@@ -134,7 +134,7 @@ export function parseMintInvitesRequest(body) {
     const named = body.named.map(entry => {
       fields(entry, ['pseudonym_id', 'escrow']);
       demand(isHex(entry.pseudonym_id, 16), 'Invalid pseudonym');
-      fields(entry.escrow, ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex']);
+      fields(entry.escrow, ['version', 'blob_id', 'threshold', 'iv_hex', 'ciphertext_hex', 'wrapped_shares']);
       validated(() => validateEscrow(entry.escrow));
       demand(!pseudonyms.has(entry.pseudonym_id), 'Duplicate pseudonym');
       demand(!blobs.has(entry.escrow.blob_id), 'Duplicate escrow ID');

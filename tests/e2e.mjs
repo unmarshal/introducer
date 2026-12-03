@@ -27,7 +27,7 @@ import { messageHash, pollScope, proveMembership, scopeHash, terminateZk, utcPer
 assert.equal(process.versions.node.split('.')[0], '24', 'Use Node 24');
 for (const [name, version] of Object.entries({
   '@scure/bip39': '2.0.1', '@semaphore-protocol/identity': '4.14.0', '@zk-kit/lean-imt': '2.2.5',
-  '@zk-kit/baby-jubjub': '1.0.3', '@noble/curves': '2.0.1', '@noble/hashes': '2.0.1', 'poseidon-lite': '0.3.0',
+  '@noble/curves': '2.0.1', '@noble/hashes': '2.0.1', '@noble/post-quantum': '0.7.1', 'poseidon-lite': '0.3.0',
 })) {
   const file = new URL('../node_modules/' + name + '/package.json', import.meta.url);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).version, version, name);
@@ -403,7 +403,7 @@ try {
     inspectDb(directoryPath, {
       settings: ['name', 'value'], members: ['pseudonym_id', 'auth_pubkey', 'standing', 'created_at'],
       issuance_ledger: ['pseudonym_id', 'epoch', 'blinded_msg_hash', 'blind_sig'],
-      escrow_blobs: ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex', 'created_at'],
+      escrow_blobs: ['blob_id', 'version', 'envelope_json', 'created_at'],
       epoch_keys: ['epoch', 'spki', 'private_key', 'key_id', 'opens', 'closes', 'board_key'],
       challenges: ['nonce', 'auth_pubkey', 'expires'],
       moderators: ['persona_pk_hash', 'granted_at'],
@@ -430,8 +430,8 @@ try {
       nullifiers: ['epoch', 'scope_hash', 'nullifier'],
       personas: ['persona_pk_hash', 'handle_hash', 'status', 'iv_hex', 'ciphertext_hex', 'created_at'],
       persona_epochs: ['epoch', 'persona_pk_hash'],
-      board_comments: ['comment_id', 'thread_tag', 'persona_pk_hash', 'edit_pubkey', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
-      board_posts: ['post_id', 'persona_pk_hash', 'edit_pubkey', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
+      board_comments: ['comment_id', 'thread_tag', 'persona_pk_hash', 'edit_pubkey_hash', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
+      board_posts: ['post_id', 'persona_pk_hash', 'edit_pubkey_hash', 'revision', 'updated_at', 'epoch', 'iv_hex', 'ciphertext_hex', 'created_at', 'hidden'],
       responses: ['response_id', 'epoch', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
       mailbox: ['msg_id', 'epoch', 'tag_hex', 'ephem_pub', 'iv_hex', 'ciphertext_hex', 'created_at'],
       intros: ['hid', 'epoch', 'req_sig_pub', 'resp_sig_pub', 'req_ephem_pub', 'req_iv_hex', 'req_ciphertext_hex',
@@ -658,7 +658,7 @@ try {
   assert.equal((await coordinator('epochs/1/comments?tag=' + commentRequest.thread_tag)).length, 2);
   assert.deepEqual(await coordinator('epochs/1/comments?tag=' + 'ff'.repeat(32)), []);
   await assert.rejects(coordinator('epochs/1/comments?tag=bad'), expectHttp(400, /tag/u));
-  for (const change of [{ thread_tag: 'ff'.repeat(32) }, { iv_hex: '00'.repeat(12) }, { edit_pubkey: publicKey(randomBytes(32)) }]) {
+  for (const change of [{ thread_tag: 'ff'.repeat(32) }, { iv_hex: '00'.repeat(12) }, { edit_pubkey_hash: digest(randomBytes(32)) }]) {
     await assert.rejects(coordinator('board/comments', { ...commentRequest, ...change }), expectHttp(403, /signal|message|proof/iu));
   }
   const nullifiersBeforeEdit = coord.query('SELECT count(*) AS n FROM nullifiers').n;
@@ -1118,10 +1118,11 @@ try {
   console.log('Personas: encrypted claims, reserved handles, permanent burns, immediate rotation, mute and anonymous fallback passed');
 
   const escrow = (await steward('escrow')).find(blob => blob.blob_id === bob.escrow.blob_id);
-  const proofs = setup.shares.map(share => makeDecryptionShare(D, escrow, share));
+  const proofs = await Promise.all(setup.shares.map(share => makeDecryptionShare(D, escrow, share)));
   const publicQuorum = {
+    version: setup.version,
     threshold: setup.threshold,
-    shares: setup.shares.map(({ index, publicShare }) => ({ index, publicShare })),
+    shares: setup.shares.map(({ index, kem_pk, ed25519_pk, mldsa_pk }) => ({ index, kem_pk, ed25519_pk, mldsa_pk })),
   };
   await assert.rejects(decryptEscrow(D, escrow, proofs.slice(0, 2), publicQuorum), /3 steward shares/u);
   const expected = { person_ref: bob.person_ref, pseudonym_id: bob.pseudonym_id };
@@ -1134,11 +1135,14 @@ try {
   }
   const quorum = [proofs[0], proofs[2], proofs[4]];
   const recovered = await decryptEscrow(D, escrow, quorum, publicQuorum);
-  const forgedShare = { ...quorum[0], z: quorum[0].z === '1' ? '2' : '1' };
-  await assert.rejects(decryptEscrow(D, escrow, [forgedShare, ...quorum.slice(1)], publicQuorum), /Invalid DLEQ proof/u);
+  const forgedShare = {
+    ...quorum[0],
+    share_hex: (quorum[0].share_hex.startsWith('00') ? 'ff' : '00') + quorum[0].share_hex.slice(2),
+  };
+  await assert.rejects(decryptEscrow(D, escrow, [forgedShare, ...quorum.slice(1)], publicQuorum), /Invalid decryption share/u);
   await assert.rejects(decryptEscrow(D, escrow, [quorum[0], quorum[0], quorum[1]], publicQuorum), /Duplicate steward/u);
   const changedCiphertext = { ...escrow, iv_hex: escrow.iv_hex === '00'.repeat(12) ? '11'.repeat(12) : '00'.repeat(12) };
-  await assert.rejects(decryptEscrow(D, changedCiphertext, quorum, publicQuorum), /Invalid DLEQ proof/u);
+  await assert.rejects(decryptEscrow(D, changedCiphertext, quorum, publicQuorum), /Invalid decryption share/u);
   const quorumShares = [setup.shares[0], setup.shares[2], setup.shares[4]];
   const revokeSigs = quorumShares.map(share => signRevocation(D, recovered.pseudonym_id, share));
   await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id }), expectHttp(400, /fields/u));
@@ -1146,13 +1150,15 @@ try {
     expectHttp(403, /3 steward revocation signatures/u));
   await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: [revokeSigs[0], revokeSigs[0], revokeSigs[1]] }),
     expectHttp(403, /Duplicate steward/u));
-  await assert.rejects(steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: [{ ...revokeSigs[0], z: revokeSigs[0].z === '1' ? '2' : '1' }, ...revokeSigs.slice(1)] }),
-    expectHttp(403, /Invalid steward revocation signature/u));
+  await assert.rejects(steward('revoke', {
+    pseudonym_id: recovered.pseudonym_id,
+    signatures: [{ ...revokeSigs[0], mldsa_sig: (revokeSigs[0].mldsa_sig.startsWith('00') ? 'ff' : '00') + revokeSigs[0].mldsa_sig.slice(2) }, ...revokeSigs.slice(1)],
+  }), expectHttp(403, /Invalid steward revocation signature/u));
   await assert.rejects(steward('revoke', { pseudonym_id: alice.pseudonym_id, signatures: revokeSigs }),
     expectHttp(403, /Invalid steward revocation signature/u));
   await steward('revoke', { pseudonym_id: recovered.pseudonym_id, signatures: revokeSigs });
   await assert.rejects(sendIssue(bobIssue), expectHttp(403, /^revoked$/u));
-  console.log('All ten steward quorums recovered Bob. Two shares, duplicates, forged DLEQ and unsigned revocations were rejected');
+  console.log('All ten PQ steward quorums recovered Bob. Two shares, duplicates, forged shares and forged hybrid revocations were rejected');
 
   const opened = await steward('open-epoch', { epoch: 2 });
   assert.deepEqual(await steward('open-epoch', { epoch: 2 }), opened);

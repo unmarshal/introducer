@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS persona_epochs (
 CREATE TABLE IF NOT EXISTS board_posts (
     post_id TEXT PRIMARY KEY,
     persona_pk_hash TEXT REFERENCES personas,
-    edit_pubkey TEXT,
+    edit_pubkey_hash TEXT,
     revision INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER,
     epoch INTEGER NOT NULL REFERENCES epochs,
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS board_comments (
     comment_id TEXT PRIMARY KEY,
     thread_tag TEXT NOT NULL,
     persona_pk_hash TEXT REFERENCES personas,
-    edit_pubkey TEXT,
+    edit_pubkey_hash TEXT,
     revision INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER,
     epoch INTEGER NOT NULL REFERENCES epochs,

@@ -89,7 +89,7 @@ impl Community<'_> {
             options,
             tag,
             persona_pk_hash,
-            edit_pubkey,
+            edit_pubkey_hash,
             proof,
         } = EncryptedWrite::parse(kind, body, &self.identity.deployment, &period_at(now))?;
         let epoch = proof.epoch.get();
@@ -101,10 +101,10 @@ impl Community<'_> {
             }
             let Envelope { ephem_pub, iv_hex, ciphertext_hex } = envelope;
             let inserted = match kind {
-                ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    params![id, epoch, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey])?,
-                ObjectKind::Comment => tx.execute("INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                    params![id, epoch, tag, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey])?,
+                ObjectKind::Board => tx.execute("INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey_hash) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    params![id, epoch, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey_hash])?,
+                ObjectKind::Comment => tx.execute("INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, persona_pk_hash, edit_pubkey_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    params![id, epoch, tag, iv_hex, ciphertext_hex, created, persona_pk_hash, edit_pubkey_hash])?,
                 ObjectKind::Response => tx.execute("INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                     params![id, epoch, ephem_pub, iv_hex, ciphertext_hex, created])?,
                 ObjectKind::Mailbox => tx.execute("INSERT INTO mailbox VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -413,7 +413,7 @@ impl Community<'_> {
             ReadKind::Comments => read_comments(&tx, epoch, tag)?,
             ReadKind::CommentCounts => unreachable!("counts returned above"),
             ReadKind::Board => read_objects(&tx, "SELECT json_object('post_id', post_id, 'epoch', epoch, 'iv_hex', iv_hex,
-                'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'persona_pk_hash', persona_pk_hash, 'edit_pubkey', edit_pubkey, 'revision', revision, 'updated_at', updated_at) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
+                'ciphertext_hex', ciphertext_hex, 'created_at', created_at, 'persona_pk_hash', persona_pk_hash, 'edit_pubkey_hash', edit_pubkey_hash, 'revision', revision, 'updated_at', updated_at) FROM board_posts WHERE epoch = ? AND hidden = 0 ORDER BY created_at DESC, post_id", [epoch])?,
             ReadKind::Responses => read_objects(&tx, "SELECT json_object('response_id', response_id, 'epoch', epoch, 'ephem_pub', ephem_pub,
                 'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at) FROM responses WHERE epoch = ? ORDER BY created_at DESC, response_id", [epoch])?,
             ReadKind::Personas => read_objects(&tx, "SELECT json_object(
@@ -608,7 +608,7 @@ fn board_item(
     let row = db
         .query_row(
             &format!(
-                "SELECT epoch, hidden, edit_pubkey, revision, persona_pk_hash FROM {} WHERE {} = ?",
+                "SELECT epoch, hidden, edit_pubkey_hash, revision, persona_pk_hash FROM {} WHERE {} = ?",
                 board_table(kind),
                 kind.id_field()
             ),
@@ -642,7 +642,7 @@ fn board_item(
         } else {
             PostVisibility::Visible
         },
-        edit_pubkey: key.map(|key| key.parse()).transpose()?,
+        edit_pubkey_hash: key.map(|key| key.parse()).transpose()?,
         revision: BoardRevision::new(revision)?,
         persona,
     }))
@@ -658,7 +658,7 @@ const fn board_table(kind: BoardItemKind) -> &'static str {
 fn read_comments(db: &Connection, epoch: i64, tag: Option<&str>) -> Result<Vec<Value>> {
     const SELECT: &str = "SELECT json_object('comment_id', comment_id, 'thread_tag', thread_tag,
         'epoch', epoch, 'iv_hex', iv_hex, 'ciphertext_hex', ciphertext_hex, 'created_at', created_at,
-        'persona_pk_hash', persona_pk_hash, 'edit_pubkey', edit_pubkey, 'revision', revision,
+        'persona_pk_hash', persona_pk_hash, 'edit_pubkey_hash', edit_pubkey_hash, 'revision', revision,
         'updated_at', updated_at) FROM board_comments WHERE epoch = ? AND hidden = 0";
     if let Some(tag) = tag {
         return read_objects(

@@ -478,13 +478,13 @@ pub fn verify_board_persona(
             verify_signature(
                 body,
                 &key,
-                &match body.get("edit_pubkey") {
-                    Some(key) => json!([
-                        "proxeny-board-persona-v2",
+                &match body.get("edit_pubkey_hash") {
+                    Some(hash) => json!([
+                        "proxeny-board-persona-v3",
                         deployment,
                         epoch.get().to_string(),
                         post_id,
-                        key,
+                        hash,
                         ciphertext_digest
                     ]),
                     None => {
@@ -509,15 +509,15 @@ pub fn verify_comment_persona(
         (None, None) => Ok(None),
         (Some(_), Some(_)) => {
             let key = persona_key(body)?;
-            let value = match body.get("edit_pubkey") {
-                Some(edit_key) => json!([
-                    "proxeny-persona-comment-v2",
+            let value = match body.get("edit_pubkey_hash") {
+                Some(edit_hash) => json!([
+                    "proxeny-persona-comment-v3",
                     deployment,
                     epoch.get().to_string(),
                     comment_id,
                     body["thread_tag"],
                     ciphertext_digest,
-                    edit_key
+                    edit_hash
                 ]),
                 None => json!([
                     "proxeny-persona-comment-v1",

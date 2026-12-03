@@ -293,9 +293,9 @@ import { startStewards } from '../stewards/server.mjs';
   assert.equal(sdk.MAX_POST_REVISIONS, 20);
   assert.deepEqual(sdk.boardEditSigValue('D', 2, 'i', 3, 'c'), ['proxeny-board-edit-v1', 'D', '2', 'i', '3', 'c']);
   assert.deepEqual(sdk.boardDeleteSigValue('D', 2, 'i'), ['proxeny-board-delete-v1', 'D', '2', 'i']);
-  assert.deepEqual(sdk.boardPersonaV2SigValue('D', 2, 'i', 'k', 'c'), ['proxeny-board-persona-v2', 'D', '2', 'i', 'k', 'c']);
-  assert.equal(sdk.boardPersonaV2PayloadDigest('i', 'p', 'k', 'c'), hashValue(['proxeny-board-post-v2', 'i', 'p', 'k', 'c']));
-  assert.equal(sdk.boardAnonV2PayloadDigest('i', 'k', 'c'), hashValue(['proxeny-board-anon-v2', 'i', 'k', 'c']));
+  assert.deepEqual(sdk.boardPersonaV2SigValue('D', 2, 'i', 'k', 'c'), ['proxeny-board-persona-v3', 'D', '2', 'i', 'k', 'c']);
+  assert.equal(sdk.boardPersonaV2PayloadDigest('i', 'p', 'k', 'c'), hashValue(['proxeny-board-post-v3', 'i', 'p', 'k', 'c']));
+  assert.equal(sdk.boardAnonV2PayloadDigest('i', 'k', 'c'), hashValue(['proxeny-board-anon-v3', 'i', 'k', 'c']));
   assert.notEqual(sdk.boardAnonV2PayloadDigest('i', 'k', 'c'), sdk.boardAnonV2PayloadDigest('i', 'other', 'c'));
 }
 
@@ -333,7 +333,7 @@ import { startStewards } from '../stewards/server.mjs';
   const client = communityClient({ coordinatorUrl: 'https://coord.example' }, { D: 'sample', active_epoch: 1 }, entropy, boardKey, fetcher);
   const envelope = value => encryptPadded(sdk.unhex(boardKey, 32), value, sdk.paddedSizes.comment,
     ['board-comment-v1', 'sample', '1', commentId, tag]);
-  const row = { comment_id: commentId, thread_tag: tag, edit_pubkey: edit.publicKey, revision: 0 };
+  const row = { comment_id: commentId, thread_tag: tag, edit_pubkey_hash: sdk.editPubkeyHash(edit.publicKey), revision: 0 };
   rows = [{ ...row, ...await envelope(payload) }];
   assert.equal((await client.comments({ post_id: postId }))[0].own, true);
   rows = [{ ...row, ...await envelope({ ...payload, post_id: commentId }) }];
@@ -831,7 +831,18 @@ for (const policy of [
 
 const D = 'steward-quorum-test';
 const plaintext = { person_ref: 'Alice', pseudonym_id: 'ab'.repeat(16) };
-const tamper = proof => ({ ...proof, z: proof.z === '1' ? '2' : '1' });
+const tamperShare = proof => ({
+  ...proof,
+  share_hex: (proof.share_hex.startsWith('00') ? 'ff' : '00') + proof.share_hex.slice(2),
+});
+const tamperEdSig = sig => ({
+  ...sig,
+  ed25519_sig: (sig.ed25519_sig.startsWith('00') ? 'ff' : '00') + sig.ed25519_sig.slice(2),
+});
+const tamperMlDsaSig = sig => ({
+  ...sig,
+  mldsa_sig: (sig.mldsa_sig.startsWith('00') ? 'ff' : '00') + sig.mldsa_sig.slice(2),
+});
 for (const [threshold, total, subsets] of [
   [1, 1, [[0]]],
   [1, 3, [[0], [1], [2], [0, 1, 2]]],
@@ -841,19 +852,19 @@ for (const [threshold, total, subsets] of [
   [15, 15, [Array.from({ length: 15 }, (_, index) => index)]],
 ]) {
   const setup = createStewards({ threshold, total });
+  assert.equal(setup.version, 2);
   assert.equal(setup.threshold, threshold);
   assert.equal(setup.total, total);
   assert.deepEqual(setup.shares.map(share => share.index), Array.from({ length: total }, (_, index) => index + 1));
-  assert(setup.shares.every(share => BigInt(share.scalar) > 0n));
-  if (threshold === 1) {
-    for (const share of setup.shares) {
-      assert.equal(share.scalar, setup.shares[0].scalar);
-      assert.deepEqual(share.publicShare, setup.PK_stewards);
-    }
-  }
-  const quorum = { threshold, shares: setup.shares.map(({ index, publicShare }) => ({ index, publicShare })) };
+  assert.equal(setup.PK_stewards.version, 2);
+  assert.equal(setup.PK_stewards.stewards.length, total);
+  const quorum = {
+    version: setup.version,
+    threshold,
+    shares: setup.shares.map(({ index, kem_pk, ed25519_pk, mldsa_pk }) => ({ index, kem_pk, ed25519_pk, mldsa_pk })),
+  };
   const blob = await encryptEscrow(D, setup.PK_stewards, plaintext);
-  const proofs = setup.shares.map(share => makeDecryptionShare(D, blob, share));
+  const proofs = await Promise.all(setup.shares.map(share => makeDecryptionShare(D, blob, share)));
   const signatures = setup.shares.map(share => signRevocation(D, plaintext.pseudonym_id, share));
   for (const subset of subsets) {
     assert.deepEqual(await decryptEscrow(D, blob, subset.map(i => proofs[i]), quorum), plaintext);
@@ -867,10 +878,12 @@ for (const [threshold, total, subsets] of [
   }
   const chosenProofs = proofs.slice(0, threshold);
   const chosenSignatures = signatures.slice(0, threshold);
-  await assert.rejects(decryptEscrow(D, blob, [tamper(proofs[0]), ...chosenProofs.slice(1)], quorum), /Invalid DLEQ/u);
+  await assert.rejects(decryptEscrow(D, blob, [tamperShare(proofs[0]), ...chosenProofs.slice(1)], quorum), /Invalid decryption share/u);
   assert.throws(() => verifyRevocationQuorum(D, plaintext.pseudonym_id,
-    [tamper(signatures[0]), ...chosenSignatures.slice(1)], quorum), /Invalid steward revocation signature/u);
-  await assert.rejects(decryptEscrow(D + '-other', blob, chosenProofs, quorum), /Invalid DLEQ/u);
+    [tamperEdSig(signatures[0]), ...chosenSignatures.slice(1)], quorum), /Invalid steward revocation signature/u);
+  assert.throws(() => verifyRevocationQuorum(D, plaintext.pseudonym_id,
+    [tamperMlDsaSig(signatures[0]), ...chosenSignatures.slice(1)], quorum), /Invalid steward revocation signature/u);
+  await assert.rejects(decryptEscrow(D + '-other', blob, chosenProofs, quorum), /Invalid decryption share/u);
   assert.throws(() => verifyRevocationQuorum(D, 'cd'.repeat(16), chosenSignatures, quorum), /Invalid steward revocation signature/u);
   if (threshold >= 2) {
     await assert.rejects(decryptEscrow(D, blob, [proofs[0], ...chosenProofs.slice(0, -1)], quorum), /Duplicate steward/u);
@@ -882,24 +895,24 @@ for (const [threshold, total, subsets] of [
 
   if (threshold === 2 && total === 3) {
     for (const invalid of [
-      undefined, setup.shares, {}, { shares: quorum.shares }, { threshold, shares: null },
-      { threshold: 0, shares: quorum.shares }, { threshold: 4, shares: quorum.shares },
-      { threshold: 1.5, shares: quorum.shares }, { threshold: '2', shares: quorum.shares },
-      { threshold, shares: [] }, { threshold, shares: [quorum.shares[0], quorum.shares[0], quorum.shares[2]] },
-      ...[0, 4, 16, 1.5, '1'].map(index => ({ threshold, shares: [{ ...quorum.shares[0], index }, ...quorum.shares.slice(1)] })),
-      { threshold: 1, shares: Array.from({ length: 16 }, (_, index) => ({ ...quorum.shares[0], index: index + 1 })) },
+      undefined, setup.shares, {}, { version: 2, shares: quorum.shares }, { version: 2, threshold, shares: null },
+      { version: 2, threshold: 0, shares: quorum.shares }, { version: 2, threshold: 4, shares: quorum.shares },
+      { version: 2, threshold: 1.5, shares: quorum.shares }, { version: 2, threshold: '2', shares: quorum.shares },
+      { version: 2, threshold, shares: [] }, { version: 2, threshold, shares: [quorum.shares[0], quorum.shares[0], quorum.shares[2]] },
+      ...[0, 4, 16, 1.5, '1'].map(index => ({ version: 2, threshold, shares: [{ ...quorum.shares[0], index }, ...quorum.shares.slice(1)] })),
+      { version: 2, threshold: 1, shares: Array.from({ length: 16 }, (_, index) => ({ ...quorum.shares[0], index: index + 1 })) },
     ]) {
       await assert.rejects(decryptEscrow(D, blob, chosenProofs, invalid), /steward/iu);
       assert.throws(() => verifyRevocationQuorum(D, plaintext.pseudonym_id, chosenSignatures, invalid), /steward/iu);
     }
     for (const index of [0, 4, 16, 1.5, '1']) {
-      await assert.rejects(decryptEscrow(D, blob, [{ ...proofs[0], index }, proofs[1]], quorum), /Invalid DLEQ/u);
+      await assert.rejects(decryptEscrow(D, blob, [{ ...proofs[0], index }, proofs[1]], quorum), /Invalid decryption share/u);
       assert.throws(() => verifyRevocationQuorum(D, plaintext.pseudonym_id,
         [{ ...signatures[0], index }, signatures[1]], quorum), /Invalid steward revocation signature/u);
     }
     for (const index of [0, 16, 1.5, '1']) {
       const invalid = { ...setup.shares[0], index };
-      assert.throws(() => makeDecryptionShare(D, blob, invalid), /Invalid steward index/u);
+      await assert.rejects(makeDecryptionShare(D, blob, invalid), /Invalid steward index/u);
       assert.throws(() => signRevocation(D, plaintext.pseudonym_id, invalid), /Invalid steward index/u);
     }
     for (const invalid of [undefined, null, {}]) {
@@ -907,10 +920,10 @@ for (const [threshold, total, subsets] of [
       assert.throws(() => verifyRevocationQuorum(D, plaintext.pseudonym_id, invalid, quorum), /Invalid steward/u);
     }
     // Quorum order is immaterial: indices, not array positions, bind shares.
-    assert.deepEqual(await decryptEscrow(D, blob, chosenProofs, { threshold, shares: [...quorum.shares].reverse() }), plaintext);
+    assert.deepEqual(await decryptEscrow(D, blob, chosenProofs, { version: 2, threshold, shares: [...quorum.shares].reverse() }), plaintext);
   }
 }
-console.log('Configurable quorum encryption, DLEQ, revocation, and boundary tests passed');
+console.log('Configurable PQ quorum encryption, commitments, hybrid revocation, and boundary tests passed');
 
 // Startup reads explicit options/environment, pins persisted policy, and exposes it via HTTP.
 {
@@ -953,7 +966,7 @@ console.log('Configurable quorum encryption, DLEQ, revocation, and boundary test
       const path = join(dataDir, 'steward-shares.json');
       const original = readFileSync(path, 'utf8');
       assert.deepEqual(JSON.parse(original), {
-        threshold, total, PK_stewards: setup.PK_stewards, shares: setup.shares,
+        version: 2, threshold, total, PK_stewards: setup.PK_stewards, shares: setup.shares,
       });
       assert.deepEqual(await readSetup(dataDir), setup);
       setEnvironment(undefined, undefined);
@@ -1214,12 +1227,49 @@ console.log('Invite crypto, claim precedence, batch parsing, QR SVG and auto-sea
     service = await startStewards(options);
     service.db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)')
       .run('ef'.repeat(16), publicKey(new Uint8Array(32).fill(7)), 'active', 100);
-    service.db.exec('DROP TABLE invites; DROP TABLE moderators; DROP TABLE mod_nonces;');
+    service.db.exec(`
+      DROP TABLE invites; DROP TABLE escrow_blobs; DROP TABLE moderators; DROP TABLE mod_nonces;
+      CREATE TABLE escrow_blobs (
+        blob_id TEXT PRIMARY KEY,
+        c1_x TEXT NOT NULL,
+        c1_y TEXT NOT NULL,
+        iv_hex TEXT NOT NULL,
+        ciphertext_hex TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      INSERT INTO escrow_blobs VALUES ('11111111111111111111111111111111', '1', '2', '333333333333333333333333', '44444444444444444444444444444444', 100);
+    `);
+    writeFileSync(join(dataDir, 'steward-shares.json'), JSON.stringify({
+      threshold: 2, total: 3, PK_stewards: ['1', '2'],
+      shares: [{ index: 1, scalar: '1', publicShare: ['1', '2'] }, { index: 2, scalar: '2', publicShare: ['1', '2'] }, { index: 3, scalar: '3', publicShare: ['1', '2'] }],
+    }));
     const original = service.db.prepare('SELECT * FROM members').all();
     await new Promise(resolve => service.server.close(resolve));
     service.db.close();
-    service = await startStewards(options);
+    service = await startStewards({ ...options, threshold: 2, total: 3 });
     assert.deepEqual(service.db.prepare('SELECT * FROM members').all(), original);
+    assert.equal(existsSync(join(dataDir, 'steward-shares.v1.bak.json')), true);
+    const rotated = JSON.parse(readFileSync(join(dataDir, 'steward-shares.json'), 'utf8'));
+    assert.equal(rotated.version, 2);
+    assert.equal(rotated.threshold, 2);
+    assert.equal(rotated.total, 3);
+    // Legacy v1 escrow row stays in SQLite for FK integrity while new PQ v2 blobs save alongside it.
+    assert.equal(service.db.prepare('SELECT version FROM escrow_blobs WHERE blob_id = ?').get('11111111111111111111111111111111').version, 1);
+    const v2Blob = await encryptEscrow(D, rotated.PK_stewards, { person_ref: 'Migrated', pseudonym_id: 'cd'.repeat(16) });
+    const migrateAdminEntropy = randomBytes(16);
+    const migrateAdminKey = directoryIdentity(migrateAdminEntropy, D);
+    service.db.prepare("INSERT INTO members VALUES (?, ?, 'active', 101)").run('ab'.repeat(16), migrateAdminKey.auth_pubkey);
+    service.db.prepare("INSERT INTO admins VALUES (?, 'Mig', 101)").run(migrateAdminKey.auth_pubkey);
+    const migrateAdmin = adminClient({ deploymentId: D, directoryUrl: service.url }, migrateAdminEntropy);
+    await migrateAdmin.adminOnboard({
+      pseudonym_id: 'cd'.repeat(16),
+      auth_pubkey: publicKey(randomBytes(32)),
+      escrow: v2Blob,
+    });
+    const listedEscrow = await migrateAdmin.adminEscrow();
+    assert.equal(listedEscrow.length, 1);
+    assert.equal(listedEscrow[0].blob_id, v2Blob.blob_id);
+    assert.equal(listedEscrow[0].version, 2);
     assert.equal(service.db.prepare("SELECT strict FROM pragma_table_list WHERE name = 'invites'").get().strict, 1);
     for (const name of ['moderators', 'mod_nonces']) {
       assert.equal(service.db.prepare('SELECT strict FROM pragma_table_list WHERE name = ?').get(name).strict, 1);

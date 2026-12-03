@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use proxeny_core::{
-    crypto::{hash_value, public_key, unhex},
+    crypto::{digest, hash_value, public_key, unhex},
     protocol::{self, AdminRequest, NonceState},
     tree,
 };
@@ -64,7 +64,7 @@ pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
         )?;
     }
     for (name, definition) in [
-        ("edit_pubkey", "TEXT"),
+        ("edit_pubkey_hash", "TEXT"),
         ("revision", "INTEGER NOT NULL DEFAULT 0"),
         ("updated_at", "INTEGER"),
     ] {
@@ -79,6 +79,8 @@ pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
             ))?;
         }
     }
+    migrate_edit_pubkey_hashes(&tx, "board_posts", "post_id")?;
+    migrate_edit_pubkey_hashes(&tx, "board_comments", "comment_id")?;
     if setting(&tx, "deployment")?.is_none() {
         set_setting(&tx, "deployment", deployment)?;
         set_setting(&tx, "seed", &hex::encode(random_seed()?))?;
@@ -86,6 +88,50 @@ pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
     let identity = Identity::load(&tx, deployment)?;
     tx.commit()?;
     Ok(identity)
+}
+
+/// Idempotently migrates legacy raw `edit_pubkey` rows to P2PKH-style `edit_pubkey_hash`
+/// and clears raw `edit_pubkey` values (which `PRAGMA secure_delete = ON` zeroes on disk).
+fn migrate_edit_pubkey_hashes(tx: &Transaction<'_>, table: &str, id_column: &str) -> Result<()> {
+    let has_hash_column: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'edit_pubkey_hash')"
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_hash_column {
+        tx.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN edit_pubkey_hash TEXT"
+        ))?;
+    }
+    let has_legacy_column: bool = tx.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'edit_pubkey')"
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_legacy_column {
+        return Ok(());
+    }
+    let pending: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {id_column}, edit_pubkey FROM {table} WHERE edit_pubkey IS NOT NULL"
+        ))?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, raw_key) in pending {
+        let hash = unhex::<32>(&raw_key).map(|bytes| digest(&bytes));
+        tx.execute(
+            &format!(
+                "UPDATE {table} SET edit_pubkey_hash = COALESCE(edit_pubkey_hash, ?), edit_pubkey = NULL WHERE {id_column} = ?"
+            ),
+            params![hash, id],
+        )?;
+    }
+    Ok(())
 }
 
 pub struct Identity {

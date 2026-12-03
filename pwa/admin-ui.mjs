@@ -1,4 +1,4 @@
-import { validPublicKey } from '../sdk/crypto.mjs';
+import { hashValue, validPublicKey } from '../sdk/crypto.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { ApiError } from '../sdk/member.mjs';
 import { renderQrSvg } from '../sdk/qr.mjs';
@@ -161,7 +161,16 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       counts.awaiting_seal + ' awaiting seal',
       ...(counts.unissued_active > 0 ? [counts.unissued_active + ' unissued active members'] : []),
     ].join(' · ');
-    byId('admin-public-key').textContent = setup.PK_stewards ? setup.PK_stewards.join(' · ') : '—';
+    const pkNode = byId('admin-public-key');
+    if (setup.PK_stewards?.version === 2) {
+      const fingerprint = hashValue(setup.PK_stewards);
+      pkNode.textContent = 'PQ-v2 (ML-KEM-768+X25519 · ' + setup.PK_stewards.threshold + '-of-' + setup.PK_stewards.total
+        + ') · ' + fingerprint.slice(0, 16) + '…';
+      pkNode.title = fingerprint;
+    } else {
+      pkNode.textContent = '—';
+      pkNode.title = '';
+    }
     byId('admin-open').textContent = outOfSync ? 'Resync Active Epoch Key' : 'Open Next Epoch & Sync Key to Coordinator';
     const sealButton = byId('admin-seal');
     sealButton.textContent = awaiting > 0
@@ -393,8 +402,10 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     const shares = quorum.shares.filter(share => selectedShares.has(share.index));
     const records = [];
     for (const blob of blobs) {
-      const proofs = shares.map(share => makeDecryptionShare(setup.deploymentId, blob, share));
-      records.push(await decryptEscrow(setup.deploymentId, blob, proofs, { threshold: quorum.threshold, shares: quorum.shares }));
+      const proofs = await Promise.all(shares.map(share => makeDecryptionShare(setup.deploymentId, blob, share)));
+      records.push(await decryptEscrow(setup.deploymentId, blob, proofs, {
+        version: quorum.version, threshold: quorum.threshold, shares: quorum.shares,
+      }));
     }
     openedEscrow = records;
     renderRevealed();

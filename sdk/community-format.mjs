@@ -1,4 +1,4 @@
-import { canonical, derive, hashValue, hex, isHex, publicKey, requireValue, unhex, validDeployment, validEpoch, validPublicKey } from './crypto.mjs';
+import { canonical, derive, digest, hashValue, hex, isHex, publicKey, requireValue, unhex, validDeployment, validEpoch, validPublicKey } from './crypto.mjs';
 
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -14,16 +14,17 @@ export const acceptValue = (D, epoch, hid, role, { req_pkg_hash, resp_pkg_hash }
 export const ackValue = (D, epoch, hid, role) => ['intro-ack-v1', D, String(epoch), hid, role];
 
 export const MAX_POST_REVISIONS = 20;
+export const editPubkeyHash = editPubkey => digest(unhex(editPubkey, 32));
 export const boardEditSigValue = (D, epoch, postId, revision, ciphertextDigest) =>
   ['proxeny-board-edit-v1', D, String(epoch), postId, String(revision), ciphertextDigest];
 export const boardDeleteSigValue = (D, epoch, postId) =>
   ['proxeny-board-delete-v1', D, String(epoch), postId];
-export const boardPersonaV2SigValue = (D, epoch, postId, editPubkey, ciphertextDigest) =>
-  ['proxeny-board-persona-v2', D, String(epoch), postId, editPubkey, ciphertextDigest];
-export const boardPersonaV2PayloadDigest = (postId, personaPkHash, editPubkey, ciphertextDigest) =>
-  hashValue(['proxeny-board-post-v2', postId, personaPkHash, editPubkey, ciphertextDigest]);
-export const boardAnonV2PayloadDigest = (postId, editPubkey, ciphertextDigest) =>
-  hashValue(['proxeny-board-anon-v2', postId, editPubkey, ciphertextDigest]);
+export const boardPersonaV2SigValue = (D, epoch, postId, editKeyHash, ciphertextDigest) =>
+  ['proxeny-board-persona-v3', D, String(epoch), postId, editKeyHash, ciphertextDigest];
+export const boardPersonaV2PayloadDigest = (postId, personaPkHash, editKeyHash, ciphertextDigest) =>
+  hashValue(['proxeny-board-post-v3', postId, personaPkHash, editKeyHash, ciphertextDigest]);
+export const boardAnonV2PayloadDigest = (postId, editKeyHash, ciphertextDigest) =>
+  hashValue(['proxeny-board-anon-v3', postId, editKeyHash, ciphertextDigest]);
 
 
 function commentContext(deploymentId, epoch, id) {
@@ -63,12 +64,12 @@ export function parseCommentPayload(raw, expectedPostId) {
   return commentPayload(raw.post_id, raw.body, { parentId: raw.parent_id, author: raw.author });
 }
 
-export const commentPayloadDigest = (id, tag, box, editPubkey) => hashValue(editPubkey === undefined
+export const commentPayloadDigest = (id, tag, box, editKeyHash) => hashValue(editKeyHash === undefined
   ? ['intro-comment-v1', id, tag, box.iv_hex, box.ciphertext_hex]
-  : ['intro-comment-v2', id, tag, box.iv_hex, box.ciphertext_hex, editPubkey]);
-export const commentPersonaSigValue = (D, epoch, id, tag, ciphertextDigest, editPubkey) => editPubkey === undefined
+  : ['intro-comment-v3', id, tag, box.iv_hex, box.ciphertext_hex, editKeyHash]);
+export const commentPersonaSigValue = (D, epoch, id, tag, ciphertextDigest, editKeyHash) => editKeyHash === undefined
   ? ['proxeny-persona-comment-v1', D, String(epoch), id, tag, ciphertextDigest]
-  : ['proxeny-persona-comment-v2', D, String(epoch), id, tag, ciphertextDigest, editPubkey];
+  : ['proxeny-persona-comment-v3', D, String(epoch), id, tag, ciphertextDigest, editKeyHash];
 export const commentEditSigValue = (D, epoch, id, revision, ciphertextDigest) =>
   ['proxeny-comment-edit-v1', D, String(epoch), id, String(revision), ciphertextDigest];
 export const commentDeleteSigValue = (D, epoch, id) =>

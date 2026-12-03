@@ -1098,15 +1098,23 @@ fn migrates_legacy_board_persona_column_idempotently() -> Result<()> {
     let service = coordinator(&data.0, &steward)?;
     drop(service);
     let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
+    let legacy_key = SigningKey::from_bytes(&[11; 32]);
+    let legacy_pk = public_key(&legacy_key);
+    let legacy_pk_hash = digest(legacy_key.verifying_key().as_bytes());
     db.execute_batch(
         "DROP TABLE board_posts;
         CREATE TABLE board_posts (
             post_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL REFERENCES epochs,
             iv_hex TEXT NOT NULL, ciphertext_hex TEXT NOT NULL, created_at INTEGER NOT NULL,
-            hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0, 1))
+            hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0, 1)),
+            edit_pubkey TEXT
         ) STRICT;
         INSERT INTO epochs VALUES (1, 'spki', 'key', 1, 2, 'fingerprint');
-        INSERT INTO board_posts VALUES ('legacy', 1, 'iv', 'ciphertext', 1, 0);",
+        INSERT INTO board_posts VALUES ('legacy', 1, 'iv', 'ciphertext', 1, 0, NULL);",
+    )?;
+    db.execute(
+        "INSERT INTO board_posts VALUES ('legacy-keyed', 1, 'iv2', 'ciphertext2', 2, 0, ?)",
+        [&legacy_pk],
     )?;
     drop(db);
     for _ in 0..2 {
@@ -1114,7 +1122,7 @@ fn migrates_legacy_board_persona_column_idempotently() -> Result<()> {
     }
     let db = storage::connect(&data.0.join("coordinator.sqlite"))?;
     let count: i64 = db.query_row(
-        "SELECT count(*) FROM pragma_table_info('board_posts') WHERE name IN ('persona_pk_hash', 'edit_pubkey', 'revision', 'updated_at')",
+        "SELECT count(*) FROM pragma_table_info('board_posts') WHERE name IN ('persona_pk_hash', 'edit_pubkey_hash', 'revision', 'updated_at')",
         [],
         |r| r.get(0),
     )?;
@@ -1126,7 +1134,7 @@ fn migrates_legacy_board_persona_column_idempotently() -> Result<()> {
     )?;
     assert_eq!(row, ("ciphertext".to_string(), None));
     let edit_columns = db.query_row(
-        "SELECT edit_pubkey, revision, updated_at FROM board_posts WHERE post_id = 'legacy'",
+        "SELECT edit_pubkey_hash, revision, updated_at FROM board_posts WHERE post_id = 'legacy'",
         [],
         |r| {
             Ok((
@@ -1137,6 +1145,17 @@ fn migrates_legacy_board_persona_column_idempotently() -> Result<()> {
         },
     )?;
     assert_eq!(edit_columns, (None, 0, None));
+    let migrated_keyed = db.query_row(
+        "SELECT edit_pubkey_hash, edit_pubkey FROM board_posts WHERE post_id = 'legacy-keyed'",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        },
+    )?;
+    assert_eq!(migrated_keyed, (Some(legacy_pk_hash), None));
     assert!(
         db.execute("UPDATE board_posts SET persona_pk_hash = 'unknown'", [])
             .is_err()
@@ -1148,12 +1167,14 @@ fn signed_board_edit(key: &SigningKey, post_id: &str, revision: i64) -> Value {
     let ciphertext = vec![0xab; 4112];
     json!({"epoch": 1, "post_id": post_id, "revision": revision,
         "iv_hex": "cd".repeat(12), "ciphertext_hex": hex::encode(&ciphertext),
+        "edit_pubkey": public_key(key),
         "edit_sig": sign_value(key, &json!(["proxeny-board-edit-v1", DEPLOYMENT, "1", post_id,
             revision.to_string(), digest(&ciphertext)]))})
 }
 
 fn signed_board_delete(key: &SigningKey, post_id: &str) -> Value {
     json!({"epoch": 1, "post_id": post_id,
+        "edit_pubkey": public_key(key),
         "edit_sig": sign_value(key, &json!(["proxeny-board-delete-v1", DEPLOYMENT, "1", post_id]))})
 }
 
@@ -1164,9 +1185,14 @@ fn seed_editable_board(db: &rusqlite::Connection, key: &SigningKey, post_id: &st
     )?;
     storage::set_setting(db, "active_epoch", "1")?;
     db.execute(
-        "INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, edit_pubkey)
+        "INSERT INTO board_posts (post_id, epoch, iv_hex, ciphertext_hex, created_at, edit_pubkey_hash)
         VALUES (?, 1, ?, ?, 1, ?)",
-        rusqlite::params![post_id, "cd".repeat(12), "ef".repeat(4112), public_key(key)],
+        rusqlite::params![
+            post_id,
+            "cd".repeat(12),
+            "ef".repeat(4112),
+            digest(key.verifying_key().as_bytes())
+        ],
     )?;
     Ok(())
 }
@@ -1503,8 +1529,8 @@ fn comment_lifecycle_counts_filter_and_atomic_edit() -> Result<()> {
             ("33", 1, &other_tag),
             ("44", 2, &tag),
         ] {
-            db.execute("INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, edit_pubkey) VALUES (?, ?, ?, ?, ?, 1, ?)",
-                rusqlite::params![id.repeat(16), epoch, thread_tag, "cd".repeat(12), "ef".repeat(2064), public_key(&key)])?;
+            db.execute("INSERT INTO board_comments (comment_id, epoch, thread_tag, iv_hex, ciphertext_hex, created_at, edit_pubkey_hash) VALUES (?, ?, ?, ?, ?, 1, ?)",
+                rusqlite::params![id.repeat(16), epoch, thread_tag, "cd".repeat(12), "ef".repeat(2064), digest(key.verifying_key().as_bytes())])?;
         }
         let read = |path: String| {
             let service = service.clone();
@@ -1551,6 +1577,7 @@ fn comment_lifecycle_counts_filter_and_atomic_edit() -> Result<()> {
         let edit = |key: &SigningKey, revision: i64| {
             json!({"epoch": 1, "comment_id": id, "revision": revision,
             "iv_hex": "ab".repeat(12), "ciphertext_hex": "cd".repeat(2064),
+            "edit_pubkey": public_key(key),
             "edit_sig": sign_value(key, &json!(["proxeny-comment-edit-v1", DEPLOYMENT, "1", id, revision.to_string(), digest(&[0xcd; 2064])]))})
         };
         client(
@@ -1594,6 +1621,7 @@ fn comment_lifecycle_counts_filter_and_atomic_edit() -> Result<()> {
         )
         .await?;
         let deletion = json!({"epoch": 1, "comment_id": id,
+            "edit_pubkey": public_key(&key),
             "edit_sig": sign_value(&key, &json!(["proxeny-comment-delete-v1", DEPLOYMENT, "1", id]))});
         for _ in 0..2 {
             client(

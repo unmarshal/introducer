@@ -5,11 +5,11 @@
   "dependencies": {
     "@noble/curves": "2.0.1",
     "@noble/hashes": "2.0.1",
+    "@noble/post-quantum": "0.7.1",
     "@scure/bip39": "2.0.1",
     "@semaphore-protocol/group": "4.14.0",
     "@semaphore-protocol/identity": "4.14.0",
     "@semaphore-protocol/proof": "4.14.0",
-    "@zk-kit/baby-jubjub": "1.0.3",
     "@zk-kit/lean-imt": "2.2.5",
     "poseidon-lite": "0.3.0",
     "qrcode-generator": "2.0.4"

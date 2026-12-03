@@ -1,11 +1,11 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   claimRequest, inviteCodeHash, digest, hex, isHex, lookupRequest, randomBytes, RSA_BYTES, unhex, validDeployment, validEpoch,
   signAdminRequest, validPublicKey, verifyValue, communityAdminSigValue, claimAdminGrantSigValue,
 } from '../sdk/crypto.mjs';
-import { createStewards, parseQuorumPolicy, parseStewardQuorum, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
+import { createStewards, ESCROW_VERSION, parseQuorumPolicy, parseStewardQuorum, validateEscrow, verifyRevocationQuorum } from '../sdk/escrow.mjs';
 import {
   announce, CLIENT_ORIGIN, COORDINATOR_ORIGIN, cors, demand, DEPLOYMENT, fields, HttpError,
   listen, openDb, readJson, send, sendConditional, transaction, validated,
@@ -50,10 +50,8 @@ const DIRECTORY_SCHEMA = `
   ) STRICT;
   CREATE TABLE IF NOT EXISTS escrow_blobs (
     blob_id TEXT PRIMARY KEY,
-    c1_x TEXT NOT NULL,
-    c1_y TEXT NOT NULL,
-    iv_hex TEXT NOT NULL,
-    ciphertext_hex TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 2,
+    envelope_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
   ) STRICT;
   CREATE TABLE IF NOT EXISTS invites (
@@ -122,13 +120,30 @@ function parsePersistedSetup(setup, configured) {
     if (configured[name] === undefined) continue;
     demand(configured[name] === setup[name], 'Configured steward ' + name + ' differs from persisted steward-shares.json');
   }
-  return { threshold, total, PK_stewards: setup.PK_stewards, shares: quorum.shares };
+  return { version: ESCROW_VERSION, threshold, total, PK_stewards: setup.PK_stewards, shares: quorum.shares };
 }
 
 function loadOrCreateDemoShares(dataDir, configured) {
   const path = join(dataDir, 'steward-shares.json');
   try {
-    return parsePersistedSetup(JSON.parse(readFileSync(path, 'utf8')), configured);
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (raw?.version !== ESCROW_VERSION && Array.isArray(raw?.PK_stewards)) {
+      // One-time clean cutover from legacy v1 Baby Jubjub shares to post-quantum v2
+      // while preserving the existing quorum policy and keeping a local backup.
+      const { threshold, total } = parseQuorumPolicy(raw);
+      for (const name of ['threshold', 'total']) {
+        if (configured[name] === undefined) continue;
+        demand(configured[name] === raw[name], 'Configured steward ' + name + ' differs from persisted steward-shares.json');
+      }
+      const backup = join(dataDir, 'steward-shares.v1.bak.json');
+      if (!existsSync(backup)) copyFileSync(path, backup);
+      const migrated = createStewards({ threshold, total });
+      const tmp = path + '.tmp';
+      writeFileSync(tmp, JSON.stringify(migrated), { mode: 0o600 });
+      renameSync(tmp, path);
+      return migrated;
+    }
+    return parsePersistedSetup(raw, configured);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     const setup = createStewards(configured);
@@ -170,7 +185,16 @@ export async function startStewards({
       db.exec("ALTER TABLE epoch_keys ADD COLUMN board_key TEXT NOT NULL DEFAULT ''");
       db.exec('UPDATE epoch_keys SET board_key = lower(hex(randomblob(32)))');
     }
+    const hasEnvelopeJson = db.prepare("SELECT 1 FROM pragma_table_info('escrow_blobs') WHERE name = 'envelope_json'").get();
+    if (!hasEnvelopeJson) {
+      // Preserve legacy v1 rows so foreign-key references from invites remain valid.
+      db.exec('ALTER TABLE escrow_blobs ADD COLUMN version INTEGER NOT NULL DEFAULT 1');
+      db.exec('ALTER TABLE escrow_blobs ADD COLUMN envelope_json TEXT');
+    }
   });
+  const hasLegacyEscrowColumns = Boolean(
+    db.prepare("SELECT 1 FROM pragma_table_info('escrow_blobs') WHERE name = 'c1_x'").get(),
+  );
 
   db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)').run('deployment', D);
   demand(
@@ -407,7 +431,7 @@ export async function startStewards({
       }
       case '/api/admin/quorum': {
         fields(payload, []);
-        return { threshold: setup.threshold, total: setup.total, shares: setup.shares };
+        return { version: setup.version, threshold: setup.threshold, total: setup.total, shares: setup.shares };
       }
       case '/api/admin/content': {
         fields(payload, []);
@@ -444,7 +468,9 @@ export async function startStewards({
       case '/api/admin/onboard': return handleOnboard(payload);
       case '/api/admin/escrow': {
         fields(payload, []);
-        return db.prepare('SELECT * FROM escrow_blobs ORDER BY created_at, blob_id').all();
+        return db.prepare('SELECT envelope_json, created_at FROM escrow_blobs WHERE version = ? AND envelope_json IS NOT NULL ORDER BY created_at, blob_id')
+          .all(ESCROW_VERSION)
+          .map(row => ({ ...JSON.parse(row.envelope_json), created_at: row.created_at }));
       }
       case '/api/admin/revoke': return handleRevoke(payload);
       case '/api/admin/moderators/grant': return handleGrantModerator(payload, authorize);
@@ -574,8 +600,16 @@ export async function startStewards({
   // --- Steward & Onboarding Admin handlers ---
 
   function saveEscrow(escrow, created) {
-    const { blob_id, c1_x, c1_y, iv_hex, ciphertext_hex } = escrow;
-    db.prepare('INSERT INTO escrow_blobs VALUES (?, ?, ?, ?, ?, ?)').run(blob_id, c1_x, c1_y, iv_hex, ciphertext_hex, created);
+    const envelopeJson = JSON.stringify(escrow);
+    if (hasLegacyEscrowColumns) {
+      db.prepare(`INSERT INTO escrow_blobs
+        (blob_id, c1_x, c1_y, iv_hex, ciphertext_hex, created_at, version, envelope_json)
+        VALUES (?, '', '', ?, ?, ?, ?, ?)`)
+        .run(escrow.blob_id, escrow.iv_hex, escrow.ciphertext_hex, created, ESCROW_VERSION, envelopeJson);
+      return;
+    }
+    db.prepare('INSERT INTO escrow_blobs (blob_id, version, envelope_json, created_at) VALUES (?, ?, ?, ?)')
+      .run(escrow.blob_id, ESCROW_VERSION, envelopeJson, created);
   }
 
   function handleMintInvites(body) {
@@ -668,7 +702,7 @@ export async function startStewards({
 
   function handleOnboard(body) {
     const { pseudonym_id, auth_pubkey, escrow } = fields(body, ['pseudonym_id', 'auth_pubkey', 'escrow']);
-    fields(escrow, ['blob_id', 'c1_x', 'c1_y', 'iv_hex', 'ciphertext_hex']);
+    fields(escrow, ['version', 'blob_id', 'threshold', 'iv_hex', 'ciphertext_hex', 'wrapped_shares']);
     validated(() => validateEscrow(escrow));
 
     return transaction(db, () => {
@@ -681,9 +715,8 @@ export async function startStewards({
       });
 
       const created = nowSeconds();
-      const { blob_id, c1_x, c1_y, iv_hex, ciphertext_hex } = escrow;
       db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)').run(pseudonym_id, auth_pubkey, 'active', created);
-      db.prepare('INSERT INTO escrow_blobs VALUES (?, ?, ?, ?, ?, ?)').run(blob_id, c1_x, c1_y, iv_hex, ciphertext_hex, created);
+      saveEscrow(escrow, created);
       return result;
     });
   }
@@ -693,7 +726,11 @@ export async function startStewards({
     demand(isHex(pseudonym_id, 16), 'Invalid pseudonym');
 
     try {
-      verifyRevocationQuorum(D, pseudonym_id, signatures, { threshold: setup.threshold, shares: setup.shares });
+      verifyRevocationQuorum(D, pseudonym_id, signatures, {
+        version: setup.version,
+        threshold: setup.threshold,
+        shares: setup.shares,
+      });
     } catch (error) {
       throw new HttpError(403, error.message);
     }
@@ -727,7 +764,11 @@ export async function startStewards({
 
       if (path.startsWith('/api/admin/')) {
         if (cors(req, res, { origins: [clientOrigin], methods: ['POST'] })) return;
-        const limit = path === '/api/admin/invites/mint' ? 2 * 1024 * 1024 : 24 * 1024;
+        const limit = path === '/api/admin/invites/mint'
+          ? 4 * 1024 * 1024
+          : (path === '/api/admin/onboard' || path === '/api/admin/revoke')
+            ? 256 * 1024
+            : 24 * 1024;
         const request = consumeCommunityAdmin(path, await readJson(req, limit));
         return send(res, await handleCommunityAdmin(path, request.payload,
           () => requireCommunityAdmin(request.auth_pubkey)));

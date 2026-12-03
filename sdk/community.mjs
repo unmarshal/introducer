@@ -17,11 +17,11 @@ import {
 } from './messages.mjs';
 import { api, apiConditional, checkMembership, coordinatorEndpoint } from './member.mjs';
 import { ackValue, acceptValue, depositValue, packageHash, paddedSizes, MAX_POST_REVISIONS,
-  deriveThreadTag, commentEditKeyPair, commentPayload, parseCommentPayload, commentPayloadDigest,
+  deriveThreadTag, editPubkeyHash, commentEditKeyPair, commentPayload, parseCommentPayload, commentPayloadDigest,
   commentPersonaSigValue, commentEditSigValue, commentDeleteSigValue,
   boardEditSigValue, boardDeleteSigValue, boardPersonaV2SigValue, boardPersonaV2PayloadDigest, boardAnonV2PayloadDigest } from './community-format.mjs';
 
-export { deriveThreadTag, commentEditKeyPair, commentPayload, parseCommentPayload } from './community-format.mjs';
+export { deriveThreadTag, editPubkeyHash, commentEditKeyPair, commentPayload, parseCommentPayload } from './community-format.mjs';
 
 export function deriveReadToken(deploymentId, epoch, boardKey) {
   requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
@@ -542,13 +542,14 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post_id)),
     );
     const ciphertextHash = ciphertextDigest(box, paddedSizes.board);
-    if (!persona) return submitRateLimited('/board/posts', { post_id, ...box, edit_pubkey: reqKeys.sigPub },
-      'request', boardAnonV2PayloadDigest(post_id, reqKeys.sigPub, ciphertextHash));
+    const edit_pubkey_hash = editPubkeyHash(reqKeys.sigPub);
+    if (!persona) return submitRateLimited('/board/posts', { post_id, ...box, edit_pubkey_hash },
+      'request', boardAnonV2PayloadDigest(post_id, edit_pubkey_hash, ciphertextHash));
     const key = ownPersonaKey(persona);
     try {
-      const persona_sig = signValue(key.seed, boardPersonaV2SigValue(D, epoch, post_id, reqKeys.sigPub, ciphertextHash));
-      return await submitRateLimited('/board/posts', { post_id, ...box, edit_pubkey: reqKeys.sigPub, persona_pk: key.persona_pk, persona_sig },
-        'request', boardPersonaV2PayloadDigest(post_id, key.persona_pk_hash, reqKeys.sigPub, ciphertextHash));
+      const persona_sig = signValue(key.seed, boardPersonaV2SigValue(D, epoch, post_id, edit_pubkey_hash, ciphertextHash));
+      return await submitRateLimited('/board/posts', { post_id, ...box, edit_pubkey_hash, persona_pk: key.persona_pk, persona_sig },
+        'request', boardPersonaV2PayloadDigest(post_id, key.persona_pk_hash, edit_pubkey_hash, ciphertextHash));
     } finally {
       key.seed.fill(0);
     }
@@ -588,7 +589,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
               continue;
             }
             const reqKeys = requestKeysFor(targetEpoch, post_id);
-            const reqSigPub = reqKeys.sigPub;
+            const reqSigPubHash = editPubkeyHash(reqKeys.sigPub);
             let own = reqKeys.kemPub === post.request_kem_pub && reqKeys.sigPub === post.request_sig_pub;
             zeroizeKeys(reqKeys);
             if (own) {
@@ -596,11 +597,11 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
               own = intro.kemPub === post.req_intro_kem_pub && intro.sigPub === post.req_intro_sig_pub;
               zeroizeKeys(intro);
             }
-            cached = { post, own, reqSigPub };
+            cached = { post, own, reqSigPubHash };
             postRecordCache.set(cacheKey, cached);
           }
           if (!cached) continue;
-          const { post, own, reqSigPub } = cached;
+          const { post, own, reqSigPubHash } = cached;
 
           let author = null;
           if (row.persona_pk_hash != null) {
@@ -612,10 +613,11 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
               persona_pk_hash: persona.persona_pk_hash, own: persona.own };
           }
           const active = targetEpoch === epoch;
+          const canEditKey = row.edit_pubkey_hash === reqSigPubHash;
           posts.push({ ...post, post_id, epoch: targetEpoch, archived: !active, created_at, own, author,
             revision, updated_at: row.updated_at ?? null,
-            editable: active && own && row.edit_pubkey === reqSigPub && revision < MAX_POST_REVISIONS && (!author || author.status === 'active'),
-            deletable: active && own && row.edit_pubkey === reqSigPub });
+            editable: active && own && canEditKey && revision < MAX_POST_REVISIONS && (!author || author.status === 'active'),
+            deletable: active && own && canEditKey });
         } catch {
           // Ignore undecryptable rows.
         }
@@ -644,7 +646,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       const revision = (post.revision ?? 0) + 1;
       const edit_sig = signValue(reqKeys.sig,
         boardEditSigValue(D, epoch, post.post_id, revision, ciphertextDigest(box, paddedSizes.board)));
-      return await callCoordinator('/board/posts/edit', { epoch, post_id: post.post_id, revision, ...box, edit_sig });
+      return await callCoordinator('/board/posts/edit', {
+        epoch, post_id: post.post_id, revision, ...box, edit_pubkey: reqKeys.sigPub, edit_sig,
+      });
     } finally {
       zeroizeKeys(reqKeys);
       if (intro) zeroizeKeys(intro);
@@ -655,7 +659,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const reqKeys = requestKeys(post.post_id);
     try {
       const edit_sig = signValue(reqKeys.sig, boardDeleteSigValue(D, epoch, post.post_id));
-      return await callCoordinator('/board/posts/delete', { epoch, post_id: post.post_id, edit_sig });
+      return await callCoordinator('/board/posts/delete', {
+        epoch, post_id: post.post_id, edit_pubkey: reqKeys.sigPub, edit_sig,
+      });
     } finally {
       zeroizeKeys(reqKeys);
     }
@@ -717,12 +723,12 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
             const payload = parseCommentPayload(await decryptPadded(key, row, paddedSizes.comment,
               commentAadFor(targetEpoch, row.comment_id, tag)), post.post_id);
             const editKey = commentEditKeyPair(entropy, D, targetEpoch, row.comment_id);
-            const editPub = editKey.publicKey;
+            const editPubHash = editPubkeyHash(editKey.publicKey);
             editKey.seed.fill(0);
-            cached = { payload, editPub };
+            cached = { payload, editPubHash };
             commentRecordCache.set(cacheKey, cached);
           }
-          const { payload, editPub } = cached;
+          const { payload, editPubHash } = cached;
           let author = null;
           if (row.persona_pk_hash != null) {
             requireValue(validPublicKey(payload.author?.persona_pk), 'Invalid comment author');
@@ -734,7 +740,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
           } else {
             requireValue(payload.author === undefined, 'Unbound comment author');
           }
-          const own = row.edit_pubkey === editPub;
+          const own = row.edit_pubkey_hash === editPubHash;
           const personaBlocked = author !== null && author.status !== 'active';
           const active = targetEpoch === epoch;
           result.push({ ...payload, comment_id: row.comment_id, epoch: targetEpoch, archived: !active,
@@ -756,21 +762,21 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const comment_id = hex(randomBytes(16));
     const thread_tag = threadTag(post.post_id);
     const editKey = commentEditKeyPair(entropy, D, epoch, comment_id);
-    const edit_pubkey = editKey.publicKey;
+    const edit_pubkey_hash = editPubkeyHash(editKey.publicKey);
     editKey.seed.fill(0);
     const box = await withBoardKey(key => encryptPadded(key, payload, paddedSizes.comment,
       commentAad(comment_id, thread_tag)));
-    const request = { comment_id, thread_tag, ...box, edit_pubkey };
+    const request = { comment_id, thread_tag, ...box, edit_pubkey_hash };
     if (persona) {
       const key = ownPersonaKey(persona);
       try {
         request.persona_pk = key.persona_pk;
         request.persona_sig = signValue(key.seed, commentPersonaSigValue(D, epoch, comment_id,
-          thread_tag, ciphertextDigest(box, paddedSizes.comment), edit_pubkey));
+          thread_tag, ciphertextDigest(box, paddedSizes.comment), edit_pubkey_hash));
       } finally { key.seed.fill(0); }
     }
     return submitRateLimited('/board/comments', request, 'comment',
-      commentPayloadDigest(comment_id, thread_tag, box, edit_pubkey));
+      commentPayloadDigest(comment_id, thread_tag, box, edit_pubkey_hash));
   }
 
   async function editComment(post, comment, { body }) {
@@ -784,7 +790,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       const revision = comment.revision + 1;
       const edit_sig = signValue(key.seed, commentEditSigValue(D, epoch, comment.comment_id,
         revision, ciphertextDigest(box, paddedSizes.comment)));
-      return await callCoordinator('/board/comments/edit', { epoch, comment_id: comment.comment_id, revision, ...box, edit_sig });
+      return await callCoordinator('/board/comments/edit', {
+        epoch, comment_id: comment.comment_id, revision, ...box, edit_pubkey: key.publicKey, edit_sig,
+      });
     } finally { key.seed.fill(0); }
   }
 
@@ -792,7 +800,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const key = commentEditKeyPair(entropy, D, epoch, comment.comment_id);
     try {
       const edit_sig = signValue(key.seed, commentDeleteSigValue(D, epoch, comment.comment_id));
-      return await callCoordinator('/board/comments/delete', { epoch, comment_id: comment.comment_id, edit_sig });
+      return await callCoordinator('/board/comments/delete', {
+        epoch, comment_id: comment.comment_id, edit_pubkey: key.publicKey, edit_sig,
+      });
     } finally { key.seed.fill(0); }
   }
 
