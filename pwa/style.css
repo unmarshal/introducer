@@ -275,6 +275,13 @@ code, .mono {
   padding-right: env(safe-area-inset-right, 0px);
 }
 
+@media (display-mode: standalone) {
+  .site-header {
+    /* Clear iOS standalone progressive status-bar blur below the safe area. */
+    padding-top: calc(env(safe-area-inset-top, 0px) + 16px);
+  }
+}
+
 .rail-inner {
   max-width: 1120px;
   margin: 0 auto;
