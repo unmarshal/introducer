@@ -96,6 +96,17 @@ export function nextStepAfterQuickUnlock({ sealed, hasActiveHandle }) {
   return OnboardingStep.Handle;
 }
 
+export function recoveryKeyFilename(communityName) {
+  const normalized = String(communityName ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, '-')
+    .replace(/^-+|-+$/gu, '');
+  const trimmed = normalized.slice(0, 40).replace(/-+$/u, '');
+  const prefix = trimmed || 'proxeny';
+  return prefix + '-recovery-key.txt';
+}
+
 function csvEscape(value) {
   const text = String(value ?? '');
   if (/[",\r\n]/u.test(text)) return '"' + text.replace(/"/gu, '""') + '"';

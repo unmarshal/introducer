@@ -15,6 +15,7 @@ import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../s
 import { communityUi } from './community-ui.mjs';
 import {
   detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel, nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep,
+  recoveryKeyFilename,
 } from './onboarding.mjs';
 import {
   createLocalPasskeyWrap, isIosNonStandalone, parsePasskeyWrap, passkeyApiAvailable, unlockLocalPasskeyWrap,
@@ -1108,11 +1109,15 @@ byId('onboarding-copy-phrase')?.addEventListener('click', async () => {
 });
 byId('onboarding-share-phrase')?.addEventListener('click', async () => {
   if (!wizardPhrase || typeof navigator.share !== 'function') return;
+  const title = (config?.communityName || 'Community') + ' recovery key';
+  const filename = recoveryKeyFilename(config?.communityName);
+  const file = typeof File === 'function' ? new File([wizardPhrase + '\n'], filename, { type: 'text/plain' }) : null;
   try {
-    await navigator.share({
-      title: (config?.communityName || 'Community') + ' recovery key',
-      text: wizardPhrase,
-    });
+    if (file && typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+      await navigator.share({ title, files: [file] });
+    } else {
+      await navigator.share({ title, text: wizardPhrase });
+    }
   } catch (error) {
     if (error?.name !== 'AbortError') {
       showWizardError('Could not open the system share sheet. Use Copy recovery key instead.');
@@ -1168,11 +1173,12 @@ byId('onboarding-passphrase-form')?.addEventListener('submit', async event => {
 byId('onboarding-skip-unlock')?.addEventListener('click', advanceAfterQuickUnlock);
 byId('onboarding-reroll-handle')?.addEventListener('click', () => {
   if (!wizardPersona) return;
+  const input = byId('onboarding-handle-input');
   let candidate = rollHandle(wizardPersona.persona_pk, ++wizardRerollAttempt);
-  while (wizardTakenHandles.has(candidate)) {
+  while (wizardTakenHandles.has(candidate) || candidate === input.value) {
     candidate = rollHandle(wizardPersona.persona_pk, ++wizardRerollAttempt);
   }
-  byId('onboarding-handle-input').value = candidate;
+  input.value = candidate;
 });
 byId('onboarding-handle-form')?.addEventListener('submit', async event => {
   event.preventDefault();

@@ -870,7 +870,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       actions.append(
         button('Reroll', () => {
           let candidate = rollHandle(current.persona_pk, ++rerollAttempt);
-          while (takenHandles.has(candidate)) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+          while (takenHandles.has(candidate) || candidate === input.value) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
           input.value = candidate;
         }, 'secondary'),
         button('Claim handle', () => void run(async () => {
@@ -957,7 +957,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       actions.append(
         button('Reroll', () => {
           let candidate = rollHandle(current.persona_pk, ++rerollAttempt);
-          while (takenHandles.has(candidate)) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
+          while (takenHandles.has(candidate) || candidate === input.value) candidate = rollHandle(current.persona_pk, ++rerollAttempt);
           input.value = candidate;
         }, 'secondary'),
         button('Claim handle', () => void run(async () => {

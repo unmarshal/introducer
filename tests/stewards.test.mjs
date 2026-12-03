@@ -55,7 +55,7 @@ import { startStewards } from '../stewards/server.mjs';
     const rolled = rollHandle(key.persona_pk, attempt);
     assert.equal(rolled, rollHandle(key.persona_pk, attempt));
     assert.equal(normalizeHandle(rolled), rolled);
-    assert.match(rolled, /^[a-z]+-[a-z]+-[1-9][0-9]$/u);
+    assert.match(rolled, /^[a-z]+-[a-z]+$/u);
     rolls.add(rolled);
   }
   assert(rolls.size > 240);
@@ -1765,7 +1765,7 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
 {
   const {
     detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel,
-    nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep, formatInviteCsv,
+    nextStepAfterQuickUnlock, onboardingProgress, OnboardingStep, formatInviteCsv, recoveryKeyFilename,
   } = await import('../pwa/onboarding.mjs');
   const safariIos = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1';
   const chromeIos = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1';
@@ -1808,5 +1808,11 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   assert.equal(rows[0], 'card_number,code,url,batch_id,expires_at');
   assert.equal(rows[1], '1,' + 'ab'.repeat(16) + ',https://example.org/#invite=' + 'ab'.repeat(16) + ',"batch,""quoted""",2023-11-14T22:13:20.000Z');
   assert.equal(rows[2], '2,' + 'cd'.repeat(16) + ',"https://example.org/?note=a,b#invite=' + 'cd'.repeat(16) + '","batch,""quoted""",2023-11-14T22:13:20.000Z');
+
+  assert.equal(recoveryKeyFilename('Community PoC'), 'community-poc-recovery-key.txt');
+  assert.equal(recoveryKeyFilename(''), 'proxeny-recovery-key.txt');
+  assert.equal(recoveryKeyFilename('!!!'), 'proxeny-recovery-key.txt');
+  assert.equal(recoveryKeyFilename('  Civic Jobs & Mutual Aid Network 2026!!! '), 'civic-jobs-mutual-aid-network-2026-recovery-key.txt');
+  assert.equal(recoveryKeyFilename('a'.repeat(50) + '---tail'), 'a'.repeat(40) + '-recovery-key.txt');
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

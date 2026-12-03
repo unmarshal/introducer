@@ -925,7 +925,9 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const suggestedHandle = await qrPage.locator('#onboarding-handle-input').inputValue();
     assert.match(suggestedHandle, /^[a-z]+-[a-z]+$/u);
     await qrPage.locator('#onboarding-reroll-handle').click();
-    assert.notEqual(await qrPage.locator('#onboarding-handle-input').inputValue(), suggestedHandle);
+    const rerolledHandle = await qrPage.locator('#onboarding-handle-input').inputValue();
+    assert.notEqual(rerolledHandle, suggestedHandle);
+    assert.match(rerolledHandle, /^[a-z]+-[a-z]+$/u);
     await qrPage.locator('#onboarding-handle-input').fill('civic-harbor');
     await assertMobileNoOverflow();
     await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-step4b-handle.png'), fullPage: true });

@@ -11,6 +11,14 @@ const adjectives = Object.freeze([
   'quiet', 'steady', 'patient', 'keen', 'bold', 'calm', 'clear', 'bright',
   'fair', 'stout', 'true', 'swift', 'fleet', 'noble', 'royal', 'grand',
   'north', 'south', 'east', 'west', 'dawn', 'dusk', 'winter', 'summer',
+  'ashen', 'basalt', 'brisk', 'candid', 'cinder', 'coastal', 'crisp', 'deep',
+  'distant', 'drift', 'dry', 'dusty', 'eager', 'elder', 'emerald', 'even',
+  'faint', 'far', 'firm', 'first', 'flat', 'fond', 'frank', 'free',
+  'fresh', 'gentle', 'glacial', 'gilded', 'gray', 'green', 'halcyon', 'hardy',
+  'hazy', 'high', 'hollow', 'honest', 'humble', 'hushed', 'idle', 'inland',
+  'jasper', 'kind', 'lapis', 'late', 'lean', 'level', 'light', 'linden',
+  'lone', 'long', 'low', 'lucid', 'vernal', 'mellow', 'mild', 'misty',
+  'modest', 'molten', 'morning', 'muted', 'narrow', 'native', 'plain', 'polar',
 ]);
 const nouns = Object.freeze([
   'kestrel', 'anvil', 'harbor', 'beacon', 'cairn', 'forge', 'guild', 'haven',
@@ -21,6 +29,14 @@ const nouns = Object.freeze([
   'ridge', 'vale', 'grove', 'glen', 'brook', 'river', 'fjord', 'shore',
   'isle', 'cape', 'cliff', 'peak', 'crag', 'heath', 'moor', 'field',
   'meadow', 'garden', 'orchard', 'bower', 'quill', 'loom', 'spindle', 'chisel',
+  'acorn', 'arch', 'arrow', 'atlas', 'basin', 'barge', 'belfry', 'bell',
+  'bench', 'berry', 'bluff', 'boat', 'bough', 'branch', 'breeze', 'briar',
+  'buckle', 'cable', 'canal', 'canyon', 'caravan', 'castle', 'cavern', 'channel',
+  'chapel', 'cipher', 'citadel', 'clearing', 'clock', 'cloud', 'clover', 'column',
+  'cone', 'copse', 'coral', 'courtyard', 'cove', 'creek', 'crest', 'croft',
+  'crown', 'current', 'cypress', 'dell', 'delta', 'depot', 'dock', 'dome',
+  'dove', 'dune', 'eddy', 'ember', 'estuary', 'ferry', 'fiddle', 'fieldstone',
+  'flame', 'flock', 'flume', 'fountain', 'furrow', 'gable', 'gale', 'glacier',
 ]);
 
 export function normalizeHandle(raw) {
@@ -35,8 +51,9 @@ export function rollHandle(personaPk, attempt = 0) {
   requireValue(validPublicKey(personaPk), 'Invalid persona public key');
   requireValue(Number.isSafeInteger(attempt) && attempt >= 0, 'Invalid handle attempt');
   const bytes = unhex(hashValue(['proxeny-roll-handle-v1', personaPk, String(attempt)]), 32);
-  const base = adjectives[bytes[0] % 64] + '-' + nouns[bytes[1] % 64];
-  return normalizeHandle(base + (attempt === 0 ? '' : '-' + (10 + bytes[2] % 90)));
+  const adjective = adjectives[bytes[0] % adjectives.length];
+  const noun = nouns[bytes[1] % nouns.length];
+  return normalizeHandle(adjective + '-' + noun);
 }
 
 export function derivePersonaKey(entropy, deploymentId, generation) {
