@@ -23,6 +23,7 @@
         <a href="#properties">Guarantees</a>
         <a href="#limits">Limits</a>
         <a href="#resources">Specs</a>
+        <a href="post-quantum.html">Post-Quantum</a>
       </nav>
       <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
     </div>
@@ -210,6 +211,7 @@
   "coordinatorUrl": <span class="s">"https://coord.example"</span>,
   "directoryUrl": <span class="s">"https://standing.example"</span>,
   "manifestFingerprint": <span class="s">"&lt;pinned SHA-256&gt;"</span>,
+  "pqManifestFingerprint": <span class="s">"&lt;optional PQ SHA-256&gt;"</span>,
   "categories": [<span class="s">"Hiring"</span>, <span class="s">"Mentorship"</span>]
 }</code></pre>
             </div>
@@ -248,7 +250,7 @@ standing     <span class="s">active</span>
 <pre><code>members      epoch, position, commitment
 spent        epoch, token_hash
 history      epoch, sequence, entry
-checkpoints  epoch, sequence, envelope
+checkpoints  epoch, sequence, envelope, mldsa_sig
 nullifiers   epoch, scope_hash, nullifier
 board_posts  post_id, epoch, iv_hex,
              ciphertext_hex, created_at
@@ -293,7 +295,7 @@ board_posts  post_id, epoch, iv_hex,
           <div><h3><span class="property-id">G3</span> Members-only budgets</h3><p>Sealed membership proofs and atomic uniqueness of scoped nullifiers enforce usage limits per credential. Holding more than one credential gives more than one budget.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/tree.rs">crates/proxeny-core/src/tree.rs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/storage/community.rs">crates/proxeny-coordinator/src/storage/community.rs</a></p></div>
           <div><h3><span class="property-id">G4</span> Mutual contact disclosure</h3><p>Both parties deposit encrypted contact packages and accept before a joint release commits. Release is irreversible and depends on correct coordinator transaction execution.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-core/src/protocol.rs">crates/proxeny-core/src/protocol.rs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/crates/proxeny-coordinator/src/storage/community.rs">crates/proxeny-coordinator/src/storage/community.rs</a></p></div>
           <div><h3><span class="property-id">G5</span> Private discovery</h3><p>Clients download and filter content locally. Category opt-ins stay on the device; there are no category audience counts. Topic-blind push remains planned work.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/pwa/community-ui.mjs">pwa/community-ui.mjs</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/docs/ROADMAP.md">docs/ROADMAP.md</a></p></div>
-          <div><h3><span class="property-id">G6</span> Auditable membership growth</h3><p>Logged mints and sealed appends bound membership growth. Clients replay history, verify strict Ed25519 checkpoints, and advance local pins with compare-and-swap.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/specs/HISTORY.md">specs/HISTORY.md</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/pwa/pins.mjs">pwa/pins.mjs</a></p></div>
+          <div><h3><span class="property-id">G6</span> Auditable membership growth</h3><p>Logged mints and sealed appends bound membership growth. Clients replay history, verify strict Ed25519 + ML-DSA-65 checkpoints, and advance local pins with compare-and-swap.</p><p class="pointer"><a href="https://github.com/unmarshal/proxeny/blob/main/specs/HISTORY.md">specs/HISTORY.md</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/pwa/pins.mjs">pwa/pins.mjs</a></p></div>
         </div>
         <p class="source-note">TLA+ checks the modeled state transitions; it is not a proof of the entire implementation. <a href="https://github.com/unmarshal/proxeny/blob/main/specs/MODEL.md">Model scope</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/tests/e2e.mjs">Executable three-service checks</a>.</p>
       </div>
@@ -322,7 +324,7 @@ board_posts  post_id, epoch, iv_hex,
           <a class="resource" href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-core"><span class="label">Implementation</span><h3>Pure Rust core</h3><p>LeanIMT, strict Ed25519, blind-token verification, and Groth16 proofs.</p><span class="resource-path">crates/proxeny-core/</span></a>
           <a class="resource" href="https://github.com/unmarshal/proxeny/tree/main/crates/proxeny-coordinator"><span class="label">Operations</span><h3>Reference coordinator</h3><p>A self-hosted Rust service with SQLite storage and transactional protocol execution.</p><span class="resource-path">crates/proxeny-coordinator/</span></a>
         </div>
-        <div class="resource-footer"><p><a href="https://github.com/unmarshal/proxeny/blob/main/docs/ROADMAP.md">Roadmap &amp; implementation status</a><br><span class="muted">Completed work, next milestones, and hardening.</span></p><p class="hosting">Self-host the reference implementation.<br>Managed coordinator hosting: <a href="https://proxeny.io">proxeny.io</a></p></div>
+        <div class="resource-footer"><p><a href="post-quantum.html">Post-quantum readiness &amp; cryptographic inventory</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/docs/ROADMAP.md">Roadmap &amp; implementation status</a><br><span class="muted">Hybrid X-Wing confidentiality, ML-DSA-65 trust roots, and remaining milestones.</span></p><p class="hosting">Self-host the reference implementation.<br>Managed coordinator hosting: <a href="https://proxeny.io">proxeny.io</a></p></div>
         <p class="source-note">Protocol documents: <a href="https://github.com/unmarshal/proxeny/blob/main/specs/EVENT.md">Event enrollment</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/specs/HISTORY.md">Public history</a> · <a href="https://github.com/unmarshal/proxeny/blob/main/specs/DESIGN.md">Post-event design</a>.</p>
       </div>
     </section>

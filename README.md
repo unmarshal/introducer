@@ -73,6 +73,7 @@ nix flake check -L
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md), [threat model](docs/THREAT_MODEL.md), [roadmap](docs/ROADMAP.md), [domain glossary](docs/UBIQUITOUS_LANGUAGE.md).
+- [Post-quantum readiness](site/post-quantum.html): hybrid X-Wing confidentiality, ML-DSA-65 + Ed25519 manifests/checkpoints, steward custody, and phased migration roadmap.
 - [Event baseline](specs/EVENT.md), [public history formats](specs/HISTORY.md), [model scope](specs/MODEL.md), [protocol design](specs/DESIGN.md), [client and epoch investigation](specs/CLIENT_AND_EPOCHS.md).
 - [Interop profile and checks](interop/README.md).
 
