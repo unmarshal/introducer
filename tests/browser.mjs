@@ -44,14 +44,14 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
       font: getComputedStyle(document.querySelector('h1')).fontFamily,
       overflow: document.documentElement.scrollWidth > innerWidth,
     }));
-    assert.equal((await styles()).background, 'rgb(8, 15, 17)');
+    assert.equal((await styles()).background, 'rgb(11, 12, 14)');
     assert.equal((await styles()).accent, '#c5a0ee');
     assert(!/(?:^|,\s*)serif(?:,|$)/u.test((await styles()).font));
     await page.screenshot({ path: join(outputDir, 'pwa-dark.png'), fullPage: true });
     themeConfig = { ...themeConfig, theme: { ...themeConfig.theme, mode: 'light' } };
     await page.reload();
     await page.locator('#generate:enabled').waitFor();
-    assert.equal((await styles()).background, 'rgb(244, 247, 248)');
+    assert.equal((await styles()).background, 'rgb(247, 246, 244)');
     assert.equal((await styles()).accent, '#7045aa');
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
@@ -64,13 +64,13 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#generate:enabled').waitFor();
     assert.equal(await page.locator('html').getAttribute('data-theme'), null);
     assert.equal(await page.locator('#community-image').isVisible(), false);
-    assert.equal((await styles()).background, 'rgb(244, 247, 248)');
+    assert.equal((await styles()).background, 'rgb(247, 246, 244)');
     await page.emulateMedia({ colorScheme: 'dark' });
-    assert.equal((await styles()).background, 'rgb(8, 15, 17)');
+    assert.equal((await styles()).background, 'rgb(11, 12, 14)');
     await page.locator('#theme-toggle').click();
-    assert.equal((await styles()).background, 'rgb(244, 247, 248)');
+    assert.equal((await styles()).background, 'rgb(247, 246, 244)');
     await page.locator('#theme-toggle').click();
-    assert.equal((await styles()).background, 'rgb(8, 15, 17)');
+    assert.equal((await styles()).background, 'rgb(11, 12, 14)');
     await page.evaluate(() => localStorage.clear());
     console.log('Chromium: explicit/automatic themes, custom accents, branding and mobile layout passed');
 

@@ -92,8 +92,8 @@ export function parseCommunityConfig(raw) {
     ...(raw.tagline === undefined ? {} : { tagline: text(raw.tagline, 'tagline', 1, 160) }),
     theme: {
       mode,
-      accent: color(theme.accent === undefined ? '#0b7a52' : theme.accent, 'theme accent'),
-      accentDark: color(theme.accentDark === undefined ? '#48d597' : theme.accentDark, 'theme accentDark'),
+      accent: color(theme.accent === undefined ? '#235a97' : theme.accent, 'theme accent'),
+      accentDark: color(theme.accentDark === undefined ? '#6ea8e5' : theme.accentDark, 'theme accentDark'),
     },
     branding: {
       ...(branding.favicon === undefined ? {} : { favicon: imagePath(branding.favicon, ['svg', 'png', 'ico', 'webp'], 'favicon') }),
