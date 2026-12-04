@@ -15,7 +15,7 @@ The Coordinator holds no names, pseudonyms, directory authentication keys or boa
 
 ## Member client and key hierarchy
 
-[pwa/community.json](../pwa/community.json) selects the deployment ID, origins, pinned manifest fingerprint, enabled modules and categories. The PWA uses the shared [member client](../sdk/member.mjs) for enrollment/history and [community client](../sdk/community.mjs) for encrypted activity. Password-based AES-GCM wrapping and phrase confirmation are implemented in [browser.mjs](../pwa/browser.mjs); [pins.mjs](../pwa/pins.mjs) advances IndexedDB checkpoint pins using compare-and-swap.
+[pwa/community.json](../pwa/community.json) selects the deployment ID, origins, pinned manifest fingerprint, enabled modules, link policy (`links`: `"plain"` default or `"disallow"`), and categories. The PWA uses the shared [member client](../sdk/member.mjs) for enrollment/history and [community client](../sdk/community.mjs) for encrypted activity. User-authored posts, comments, polls and messages render strictly as plain text with zero link previews; [links.mjs](../sdk/links.mjs) provides pure client-side URL detection and tracking-parameter cleanup for composer privacy guardrails. Password-based AES-GCM wrapping and phrase confirmation are implemented in [browser.mjs](../pwa/browser.mjs); [pins.mjs](../pwa/pins.mjs) advances IndexedDB checkpoint pins using compare-and-swap.
 
 A twelve-word English BIP-39 phrase encodes 16 entropy bytes. HKDF-SHA256 uses the existing salt `SHA256(UTF8("introducer/hkdf/v1"))` and compact JSON context arrays:
 

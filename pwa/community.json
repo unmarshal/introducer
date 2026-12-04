@@ -7,5 +7,6 @@
   "tagline": "A place to connect and exchange.",
   "theme": { "mode": "auto" },
   "unlockMethods": ["passkey", "password"],
+  "links": "plain",
   "categories": ["Hiring", "Founders", "Mentorship", "Housing", "General"]
 }

@@ -1,9 +1,12 @@
+import { LinkPolicy } from '../sdk/config.mjs';
 import {
   Availability, availabilityLabel, ExperienceBand, experienceLabel, filterJobCards, isJobActive,
   JOB_TRACKS, JobCardKind, JobStatus, jobStatusLabel, JobVisibility, parseJobPayload,
   WorkType, workTypeLabel,
 } from '../sdk/jobs.mjs';
+import { LinkSurface } from '../sdk/links.mjs';
 import { byId, node } from '../sdk/ui.mjs';
+import { attachLinkGuard } from './link-guard.mjs';
 
 function button(label, handler, className = 'secondary compact') {
   const control = node('button', label, className);
@@ -65,6 +68,7 @@ export function jobsUi({
   run,
   getClient,
   getVisibleEpoch,
+  linkPolicy = LinkPolicy.Plain,
   reloadBoard,
   openIntro,
   allowsAnonymousPosts,
@@ -225,6 +229,13 @@ export function jobsUi({
     actions.append(submit);
     if (onCancel) actions.append(button('Cancel', onCancel));
     form.append(actions);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [titleObj.input, bodyObj.area],
+      policy: linkPolicy,
+      surface: LinkSurface.Board,
+      insertBefore: errBox,
+    });
 
     form.addEventListener('submit', event => {
       event.preventDefault();
@@ -235,6 +246,7 @@ export function jobsUi({
         submit.disabled = true;
         submit.textContent = 'Saving…';
         try {
+          linkGuard.assertAllowed();
           const job = parseJobPayload({
             v: 1,
             kind,
@@ -310,6 +322,13 @@ export function jobsUi({
     const submit = node('button', submitLabel);
     submit.type = 'submit';
     form.append(attrLabel, noteField.label, errBox, submit);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [noteField.area],
+      policy: linkPolicy,
+      surface: LinkSurface.Message,
+      insertBefore: errBox,
+    });
     form.addEventListener('submit', event => {
       event.preventDefault();
       const data = Object.fromEntries(new FormData(form));
@@ -319,6 +338,7 @@ export function jobsUi({
         submit.disabled = true;
         submit.textContent = 'Sending…';
         try {
+          linkGuard.assertAllowed();
           await active.respond(post, data.text.trim(), { attribution: data.attribution });
           if (!post.own) await recordResponded(active, post.post_id);
           // Close the inline composer immediately so a slow refresh cannot invite duplicate submits.

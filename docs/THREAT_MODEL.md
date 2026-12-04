@@ -12,6 +12,7 @@ The reference implementation separates member devices, the Coordinator, the Stan
 | Mutually consented contact release | Both parties must deposit and accept before release commits. Correct Coordinator execution is required; release cannot be undone. |
 | Private category selection | The Member PWA downloads content and filters locally. Category preferences are not sent to the Coordinator. |
 | Auditable membership history | Clients replay ordered LeanIMT history, verify strict Ed25519 checkpoints and advance local pins using compare-and-swap. Detecting split views requires independent comparison. |
+| Plain-text content rendering | User-authored posts, comments, polls and messages render strictly as plain text (`textContent`) with no auto-linkification, no client- or server-side link previews, and `Referrer-Policy: no-referrer`. |
 
 ## Compromise boundaries
 
@@ -36,6 +37,7 @@ The local demo stores all five disposable steward shares in one data directory. 
 - A pinned Coordinator signature authenticates a history but does not prove that all members received the same history.
 - Contact disclosure depends on correct transactional execution and can be retained by recipients after release.
 - Phrase-only restoration still requires an authenticated deployment configuration and public history. There is no operator phrase reset.
+- Copying and opening an external URL from boards or messages exposes the visitor's IP address, user-agent and existing destination cookies (a deanonymization or canary-trap vector, especially in 1-to-1 messages). Client-side composer warnings, tracking-parameter cleanup ([sdk/links.mjs](../sdk/links.mjs)), and the optional `links: "disallow"` setting in [community.json](../pwa/community.json) are privacy guardrails and community norms rather than server-enforced restrictions, because the Coordinator only sees encrypted fixed-size payloads.
 
 ## Verification evidence
 

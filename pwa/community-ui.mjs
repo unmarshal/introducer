@@ -1,8 +1,11 @@
 import { adminUi } from './admin-ui.mjs';
 import { availablePersonActions, PersonActionKind } from './author-actions.mjs';
+import { LinkPolicy } from '../sdk/config.mjs';
 import { PostingPolicy } from '../sdk/history.mjs';
 import { formatRevealPacket, JobCardKind, parseRevealPacket } from '../sdk/jobs.mjs';
 import { jobsUi } from './jobs-ui.mjs';
+import { attachLinkGuard } from './link-guard.mjs';
+import { LinkSurface } from '../sdk/links.mjs';
 import { ConversationKind, emptyContactsVault } from '../sdk/messages.mjs';
 import { normalizeHandle, rollHandle } from '../sdk/persona.mjs';
 import { byId, node } from '../sdk/ui.mjs';
@@ -87,6 +90,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     refreshMembership,
     onPolicyChange: nextPolicy => applyPostingPolicy(nextPolicy),
   });
+  const linkPolicy = config.links ?? LinkPolicy.Plain;
   const jobsEnabled = Boolean(config.features?.jobs);
   if (byId('tab-jobs')) byId('tab-jobs').hidden = !jobsEnabled;
   const jobsPanel = jobsEnabled
@@ -94,6 +98,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       run: (...args) => run(...args),
       getClient: () => client,
       getVisibleEpoch: () => visibleEpoch,
+      linkPolicy,
       reloadBoard: () => loadBoard(),
       openIntro: (post, response) => openIntro(post, response),
       allowsAnonymousPosts: () => allowsAnonymousPosts(),
@@ -364,10 +369,19 @@ export function communityUi(config, changeBusy, refreshMembership) {
     select.removeAttribute('id');
     select.name = 'attribution';
     attribution.append(select);
+    const bodyField = formText('Reply', 'body', 3);
     const submit = node('button', 'Post reply');
     submit.type = 'submit';
-    form.append(attribution, formText('Reply', 'body', 3), submit);
+    form.append(attribution, bodyField, submit);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [bodyField.querySelector('textarea')],
+      policy: linkPolicy,
+      surface: LinkSurface.Board,
+      insertBefore: submit,
+    });
     onSubmit(form, async ({ body, attribution }) => {
+      linkGuard.assertAllowed();
       await active.postComment(post, { body, parentId: parent?.comment_id, attribution });
       await loadBoard();
     }, 'Posting reply…', 'Reply posted.');
@@ -449,11 +463,20 @@ export function communityUi(config, changeBusy, refreshMembership) {
     Object.assign(title, { name: 'title', value: post.title, maxLength: 160, required: true });
     titleLabel.append(title);
     const body = formText('Post', 'body', 4);
-    body.querySelector('textarea').value = post.body;
+    const bodyInput = body.querySelector('textarea');
+    bodyInput.value = post.body;
     const save = node('button', 'Save changes');
     save.type = 'submit';
     form.append(categoryLabel, titleLabel, body, save);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [title, bodyInput],
+      policy: linkPolicy,
+      surface: LinkSurface.Board,
+      insertBefore: save,
+    });
     onSubmit(form, async data => {
+      linkGuard.assertAllowed();
       await active.editBoard(post, data);
       await loadBoard();
     }, 'Saving changes…', 'Post updated.');
@@ -464,11 +487,20 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const active = client;
     const form = node('form', undefined, 'stack edit-comment-form');
     const body = formText('Reply', 'body', 3);
-    body.querySelector('textarea').value = comment.body;
+    const bodyInput = body.querySelector('textarea');
+    bodyInput.value = comment.body;
     const save = node('button', 'Save changes');
     save.type = 'submit';
     form.append(body, save);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [bodyInput],
+      policy: linkPolicy,
+      surface: LinkSurface.Board,
+      insertBefore: save,
+    });
     onSubmit(form, async data => {
+      linkGuard.assertAllowed();
       await active.editComment(post, comment, data);
       await loadBoard();
     }, 'Saving reply…', 'Reply updated.');
@@ -480,11 +512,20 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const attributionLabel = node('label', 'Attribution');
     attributionLabel.append(responseAttributionSelect());
     const textField = formText('Response', 'text');
-    textField.querySelector('textarea').maxLength = 400;
+    const textInput = textField.querySelector('textarea');
+    textInput.maxLength = 400;
     const submit = node('button', 'Send encrypted response');
     submit.type = 'submit';
     form.append(attributionLabel, textField, submit);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [textInput],
+      policy: linkPolicy,
+      surface: LinkSurface.Message,
+      insertBefore: submit,
+    });
     onSubmit(form, async ({ text, attribution }) => {
+      linkGuard.assertAllowed();
       await active.respond(post, text.trim(), { attribution });
       if (client !== active) return;
       if (!post.own) await rememberRespondedPost(active, post.post_id);
@@ -505,11 +546,20 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     const form = node('form', undefined, 'stack direct-message-form');
     const textField = formText('Direct message to @' + author.handle, 'text', 2);
-    textField.querySelector('textarea').maxLength = 1200;
+    const textInput = textField.querySelector('textarea');
+    textInput.maxLength = 1200;
     const submit = node('button', 'Send encrypted DM');
     submit.type = 'submit';
     form.append(textField, submit);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [textInput],
+      policy: linkPolicy,
+      surface: LinkSurface.Message,
+      insertBefore: submit,
+    });
     onSubmit(form, async ({ text }) => {
+      linkGuard.assertAllowed();
       await active.sendDirectMessage(peerPersona, text.trim());
       if (client !== active) return;
       await rememberDmPeer(peerPersona.persona_pk_hash);
@@ -547,7 +597,15 @@ export function communityUi(config, changeBusy, refreshMembership) {
       submit.textContent = isResponse ? 'Send encrypted response' : 'Send encrypted DM';
     });
     form.append(modeLabel, attributionLabel, textField, submit);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [textarea],
+      policy: linkPolicy,
+      surface: LinkSurface.Message,
+      insertBefore: submit,
+    });
     onSubmit(form, async ({ channel, text, attribution }) => {
+      linkGuard.assertAllowed();
       if (channel === 'response') {
         await active.respond(post, text.trim(), { attribution });
         if (client !== active) return;
@@ -1629,7 +1687,15 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const submit = node('button', 'Send encrypted DM');
     submit.type = 'submit';
     form.append(textField, submit);
+    const linkGuard = attachLinkGuard({
+      form,
+      fields: [area],
+      policy: linkPolicy,
+      surface: LinkSurface.Message,
+      insertBefore: submit,
+    });
     onSubmit(form, async ({ text }) => {
+      linkGuard.assertAllowed();
       await active.sendDirectMessage(peer, text.trim());
       if (client !== active) return;
       await rememberDmPeer(peer.persona_pk_hash);
@@ -2052,7 +2118,15 @@ export function communityUi(config, changeBusy, refreshMembership) {
       sendBtn.type = 'submit';
       chatForm.append(field, sendBtn);
       detailNodes.push(chatForm);
+      const linkGuard = attachLinkGuard({
+        form: chatForm,
+        fields: [area],
+        policy: linkPolicy,
+        surface: LinkSurface.Message,
+        insertBefore: sendBtn,
+      });
       onSubmit(chatForm, async ({ text }) => {
+        linkGuard.assertAllowed();
         if (isDirect) {
           await service.sendDirectMessage(current.peer, text.trim());
           await rememberDmPeer(current.peer.persona_pk_hash);
@@ -2144,14 +2218,30 @@ export function communityUi(config, changeBusy, refreshMembership) {
   }
   byId('toggle-compose')?.addEventListener('click', () => toggleCompose());
   byId('close-compose')?.addEventListener('click', () => toggleCompose(false));
-  onSubmit(byId('new-post'), async ({ category, title, body, attribution }) => {
+  const newPostForm = byId('new-post');
+  const newPostLinkGuard = attachLinkGuard({
+    form: newPostForm,
+    fields: [newPostForm.elements.title, newPostForm.elements.body],
+    policy: linkPolicy,
+    surface: LinkSurface.Board,
+  });
+  onSubmit(newPostForm, async ({ category, title, body, attribution }) => {
     if (!client) throw new Error('Board access is unavailable');
+    newPostLinkGuard.assertAllowed();
     await client.postBoard({ category, title: title.trim(), body: body.trim(), attribution });
     toggleCompose(false);
     await loadBoard();
   }, 'Generating post proof…', 'Post published.');
-  onSubmit(byId('new-poll'), async ({ question, options }) => {
+  const newPollForm = byId('new-poll');
+  const newPollLinkGuard = attachLinkGuard({
+    form: newPollForm,
+    fields: [newPollForm.elements.question, newPollForm.elements.options],
+    policy: linkPolicy,
+    surface: LinkSurface.Board,
+  });
+  onSubmit(newPollForm, async ({ question, options }) => {
     if (!client) throw new Error('Poll access is unavailable');
+    newPollLinkGuard.assertAllowed();
     await client.createPoll(question.trim(), options.split('\n').map(option => option.trim()).filter(Boolean));
     await loadPolls();
   }, 'Generating poll proof…', 'Poll published.');

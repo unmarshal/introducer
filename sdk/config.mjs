@@ -7,6 +7,11 @@ export const OnboardingMode = Object.freeze({
   Open: 'open',
 });
 
+export const LinkPolicy = Object.freeze({
+  Plain: 'plain',
+  Disallow: 'disallow',
+});
+
 export function canGenerateNewPhrase({ onboardingMode, hasPendingInvite }) {
   switch (onboardingMode) {
     case OnboardingMode.InviteOnly:
@@ -49,7 +54,7 @@ function imagePath(raw, extensions, label) {
 
 export function parseCommunityConfig(raw) {
   object(raw, ['deploymentId', 'communityName', 'coordinatorUrl', 'directoryUrl', 'manifestFingerprint',
-    'pqManifestFingerprint', 'categories', 'unlockMethods', 'onboardingMode', 'tagline', 'theme', 'branding', 'features'], 'community config');
+    'pqManifestFingerprint', 'categories', 'unlockMethods', 'onboardingMode', 'links', 'tagline', 'theme', 'branding', 'features'], 'community config');
   requireValue(validDeployment(raw.deploymentId), 'Invalid deploymentId');
   const communityName = text(raw.communityName, 'communityName', 1, 160);
   coordinatorEndpoint(raw.coordinatorUrl, '/manifest');
@@ -68,6 +73,8 @@ export function parseCommunityConfig(raw) {
   requireValue(new Set(unlockMethods).size === unlockMethods.length, 'Duplicate unlockMethods');
   const onboardingMode = raw.onboardingMode === undefined ? OnboardingMode.Manual : raw.onboardingMode;
   requireValue(Object.values(OnboardingMode).includes(onboardingMode), 'Invalid onboardingMode');
+  const links = raw.links === undefined ? LinkPolicy.Plain : raw.links;
+  requireValue(Object.values(LinkPolicy).includes(links), 'Invalid links policy');
 
   const theme = raw.theme === undefined ? {} : object(raw.theme, ['mode', 'accent', 'accentDark'], 'theme');
   const mode = theme.mode === undefined ? 'auto' : theme.mode;
@@ -81,7 +88,7 @@ export function parseCommunityConfig(raw) {
     coordinatorUrl: raw.coordinatorUrl, directoryUrl,
     manifestFingerprint: raw.manifestFingerprint,
     ...(raw.pqManifestFingerprint === undefined ? {} : { pqManifestFingerprint: raw.pqManifestFingerprint }),
-    categories, unlockMethods: [...unlockMethods], onboardingMode,
+    categories, unlockMethods: [...unlockMethods], onboardingMode, links,
     ...(raw.tagline === undefined ? {} : { tagline: text(raw.tagline, 'tagline', 1, 160) }),
     theme: {
       mode,

@@ -10,3 +10,4 @@ export * from './qr.mjs';
 export * from './config.mjs';
 export * from './persona.mjs';
 export * from './messages.mjs';
+export * from './links.mjs';
