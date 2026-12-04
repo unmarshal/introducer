@@ -525,7 +525,8 @@ import { startStewards } from '../stewards/server.mjs';
   {
     const {
       deploymentManifest, pqDeploymentManifest, pqKeyBindingPayload, pqRosterPayload,
-      pqCheckpointPayload, signRoster, trustManifest, verifySnapshot, newEpochState, checkpointPayload,
+      pqCheckpointPayload, signRoster, trustManifest, verifyRosterPinTransition, verifySnapshot,
+      newEpochState, checkpointPayload,
     } = sdk;
     const interopSeed = new Uint8Array(32).fill(7);
     const interopPk = mldsa65PublicKey(interopSeed);
@@ -612,6 +613,34 @@ import { startStewards } from '../stewards/server.mjs';
     const strippedSnap = { ...snap };
     delete strippedSnap.checkpoint_mldsa_sig;
     assert.throws(() => verifySnapshot(snapshotManifest, 1, strippedSnap, '1'), /PQ signed checkpoint/iu);
+
+    // Local roster pin transition: classical pin upgrades to pinned PQ, while rollbacks and PQ mismatches fail closed.
+    const legacyEpochManifest = {
+      ...classicalManifest,
+      active_epoch: 1,
+      epochs: [epochObj],
+      roster_signature: signRoster(edSeed, F, 1, [epochObj]),
+    };
+    const pqPinCfg = { ...baseCfg, pqManifestFingerprint: F_pq };
+    assert.equal(verifyRosterPinTransition(pqPinCfg, legacyEpochManifest, snapshotManifest).F_pq, F_pq);
+    assert.equal(verifyRosterPinTransition(pqPinCfg, snapshotManifest, snapshotManifest).F_pq, F_pq);
+    assert.throws(() => verifyRosterPinTransition(pqPinCfg, { ...legacyEpochManifest, roster_signature: '00'.repeat(64) }, snapshotManifest), /epoch roster signature/iu);
+    assert.throws(() => verifyRosterPinTransition(pqPinCfg, legacyEpochManifest, hybridManifest), /local pin/iu);
+    const alteredEpoch = { ...epochObj, opens: 101 };
+    alteredEpoch.fingerprint = hashValue(['epoch-manifest-v2', D, '1', 'epoch-derived-v1', K, 'RSABSSA-SHA384-PSS-Deterministic', epochObj.key_id, '101', '200']);
+    assert.throws(() => verifyRosterPinTransition(pqPinCfg, { ...legacyEpochManifest, epochs: [alteredEpoch], roster_signature: signRoster(edSeed, F, 1, [alteredEpoch]) }, snapshotManifest), /local pin/iu);
+    const otherMldsaSeed = new Uint8Array(32).fill(13);
+    const otherKPq = mldsa65PublicKey(otherMldsaSeed);
+    const otherFPq = hashValue(pqDeploymentManifest(D, K, otherKPq));
+    const mismatchedPqPin = {
+      ...classicalManifest,
+      K_pq: otherKPq,
+      F_pq: otherFPq,
+      pq_key_binding_sig: signValue(edSeed, pqKeyBindingPayload(D, F, otherFPq)),
+      roster_mldsa_sig: signMldsa65Value(otherMldsaSeed, pqRosterPayload(F, otherFPq, null, 'handle_required', [])),
+    };
+    assert.throws(() => verifyRosterPinTransition(pqPinCfg, mismatchedPqPin, snapshotManifest), /Pinned PQ/iu);
+    assert.throws(() => verifyRosterPinTransition(baseCfg, snapshotManifest, legacyEpochManifest), /downgrade post-quantum/iu);
   }
   function unhexBytes(hexStr) {
     return Uint8Array.from(hexStr.match(/.{2}/gu).map(pair => Number.parseInt(pair, 16)));
@@ -2047,5 +2076,143 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     resume: '8 yrs campaign data engineering\nhttps://example.invalid/cv',
     structured: true,
   });
+}
+// Link policy config parsing and pure link analyzer / tracking-parameter cleaner.
+{
+  const { LinkPolicy, parseCommunityConfig } = await import('../sdk/config.mjs');
+  const {
+    assertLinksAllowed, cleanTrackingParamsInText, ComposerLinkStatus, findLinks,
+    inspectComposerFields, inspectComposerLinks, LinkFlag, LinkSurface,
+  } = await import('../sdk/links.mjs');
+  const sdk = await import('../sdk/index.mjs');
+  for (const name of [
+    'LinkPolicy', 'LinkSurface', 'LinkFlag', 'ComposerLinkStatus',
+    'findLinks', 'cleanTrackingParamsInText', 'inspectComposerFields',
+    'inspectComposerLinks', 'assertLinksAllowed',
+  ]) {
+    assert.notEqual(sdk[name], undefined, name);
+  }
+
+  const baseConfig = JSON.parse(readFileSync(new URL('../pwa/community.json', import.meta.url), 'utf8'));
+  const { links: _omitted, ...withoutLinks } = baseConfig;
+  assert.equal(parseCommunityConfig(withoutLinks).links, LinkPolicy.Plain);
+  assert.equal(parseCommunityConfig({ ...withoutLinks, links: 'plain' }).links, LinkPolicy.Plain);
+  assert.equal(parseCommunityConfig({ ...withoutLinks, links: 'disallow' }).links, LinkPolicy.Disallow);
+  for (const invalidLinks of ['allow', 'auto', '', null, 123, true]) {
+    assert.throws(() => parseCommunityConfig({ ...withoutLinks, links: invalidLinks }));
+  }
+
+  // No false positives on ordinary prose, versions, filenames, handles, or paths.
+  assert.deepEqual(
+    findLinks('Discussing node.js v1.2.3 (e.g. @iron-harbor in docs/readme) and foo/bar.'),
+    [],
+  );
+
+  // Explicit schemes, scheme-less www., balanced vs. unbalanced delimiters, trailing punctuation, and IP literals.
+  const prose = 'See (https://en.wikipedia.org/wiki/Foo_(bar)), [http://192.0.2.10:8080/status?ok=1], and www.example.org/docs!';
+  const detected = findLinks(prose);
+  assert.equal(detected.length, 3);
+  assert.deepEqual(
+    detected.map(item => item.raw),
+    [
+      'https://en.wikipedia.org/wiki/Foo_(bar)',
+      'http://192.0.2.10:8080/status?ok=1',
+      'www.example.org/docs',
+    ],
+  );
+  assert.equal(detected[0].host, 'en.wikipedia.org');
+  assert.equal(detected[1].host, '192.0.2.10');
+  assert.equal(detected[2].href, 'https://www.example.org/docs');
+
+  // Tracking-parameter cleanup preserves functional query parameters, fragments, and surrounding text.
+  const dirtyText = [
+    'Video: https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=share123&feature=share#t=10',
+    'IG: https://www.instagram.com/p/ABC123/?img_index=2&igsh=sharer99',
+    'X: https://x.com/user/status/42?s=20&t=tok123',
+    'Substack: https://writer.substack.com/p/post?r=reader1&triedRedirect=true',
+    'Spotify: https://open.spotify.com/track/123?si=abc',
+    'Reddit: https://www.reddit.com/r/privacy/comments/1/x/?share_id=xyz&rdt=9',
+    'LinkedIn: https://www.linkedin.com/in/someone/?lipi=abc&trk=xyz',
+    'Docs: https://docs.google.com/document/d/123/edit?usp=sharing',
+    'NYT: https://www.nytimes.com/2026/01/01/news.html?unlocked_article_code=keepme&smid=url-share',
+    'Bare: https://example.com?utm_source=newsletter&fbclid=fb1&gclid=g1',
+    'WWW: www.example.org?utm_medium=social',
+  ].join('\n');
+  const cleaned = cleanTrackingParamsInText(dirtyText);
+  assert.equal(cleaned.cleanedUrlCount, 11);
+  assert.equal(cleaned.removedCount, 18);
+  assert.equal(
+    cleaned.text,
+    [
+      'Video: https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=10',
+      'IG: https://www.instagram.com/p/ABC123/?img_index=2',
+      'X: https://x.com/user/status/42',
+      'Substack: https://writer.substack.com/p/post',
+      'Spotify: https://open.spotify.com/track/123',
+      'Reddit: https://www.reddit.com/r/privacy/comments/1/x/',
+      'LinkedIn: https://www.linkedin.com/in/someone/',
+      'Docs: https://docs.google.com/document/d/123/edit',
+      'NYT: https://www.nytimes.com/2026/01/01/news.html?unlocked_article_code=keepme',
+      'Bare: https://example.com',
+      'WWW: www.example.org',
+    ].join('\n'),
+  );
+  assert.deepEqual(cleanTrackingParamsInText('Plain text only'), {
+    text: 'Plain text only',
+    removedCount: 0,
+    cleanedUrlCount: 0,
+  });
+
+  // Composer inspection & policy enforcement across Board and Message surfaces.
+  assert.equal(
+    inspectComposerLinks({ text: 'No links here', policy: LinkPolicy.Plain, surface: LinkSurface.Board }).status,
+    ComposerLinkStatus.Clear,
+  );
+  assert.equal(
+    inspectComposerLinks({ text: 'No links here', policy: LinkPolicy.Disallow, surface: LinkSurface.Board }).status,
+    ComposerLinkStatus.Clear,
+  );
+
+  const riskyInspect = inspectComposerFields({
+    fields: ['Check https://docs.google.com/document/d/1?usp=sharing and https://bit.ly/abc'],
+    policy: LinkPolicy.Plain,
+    surface: LinkSurface.Board,
+  });
+  assert.equal(riskyInspect.status, ComposerLinkStatus.Warn);
+  assert.equal(riskyInspect.removableParamCount, 1);
+  assert.deepEqual(
+    [...riskyInspect.flags].sort(),
+    [LinkFlag.IdentityLeakingHost, LinkFlag.TrackingParams, LinkFlag.UrlShortener].sort(),
+  );
+  assert.match(riskyInspect.message, /not clickable/u);
+
+  const messagePlain = inspectComposerFields({
+    fields: ['Look at https://example.org/notes'],
+    policy: LinkPolicy.Plain,
+    surface: LinkSurface.Message,
+  });
+  assert.equal(messagePlain.status, ComposerLinkStatus.Warn);
+  assert.equal(messagePlain.removableParamCount, 0);
+  assert.match(messagePlain.message, /in messages/u);
+
+  const blockedBoardTitle = inspectComposerFields({
+    fields: ['See https://example.org', 'Plain body'],
+    policy: LinkPolicy.Disallow,
+    surface: LinkSurface.Board,
+  });
+  assert.equal(blockedBoardTitle.status, ComposerLinkStatus.Blocked);
+  assert.throws(
+    () => assertLinksAllowed({ fields: ['See https://example.org', 'Plain body'], policy: LinkPolicy.Disallow, surface: LinkSurface.Board }),
+    /Links are disabled on boards/u,
+  );
+
+  // Messages continue to warn rather than block even when board links are disallowed.
+  const messageUnderDisallow = assertLinksAllowed({
+    fields: ['Resume: https://example.org/cv?utm_source=dm'],
+    policy: LinkPolicy.Disallow,
+    surface: LinkSurface.Message,
+  });
+  assert.equal(messageUnderDisallow.status, ComposerLinkStatus.Warn);
+  assert.equal(messageUnderDisallow.removableParamCount, 1);
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

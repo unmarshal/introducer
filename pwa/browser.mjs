@@ -7,7 +7,7 @@ import {
   getManifestConditional, issueMember, lookupMember,
 } from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
-import { PostingPolicy, trustManifest } from '../sdk/history.mjs';
+import { PostingPolicy, verifyRosterPinTransition } from '../sdk/history.mjs';
 import { rollHandle } from '../sdk/persona.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
@@ -570,15 +570,7 @@ async function pinRoster(manifest) {
   const key = manifest.D + ':roster';
   for (;;) {
     const previous = await readPin(pins, key);
-    const fingerprints = manifest.epochs.map(epoch => epoch.fingerprint);
-    const active = manifest.active_epoch ?? 0;
-    if (previous !== null) {
-      const pin = trustManifest(config, JSON.parse(previous));
-      if ((pin.active_epoch ?? 0) > active ||
-          pin.epochs.some(({ fingerprint }, i) => fingerprint !== fingerprints[i])) {
-        throw new Error('Deployment or epoch roster changed behind a local pin.');
-      }
-    }
+    verifyRosterPinTransition(config, previous === null ? null : JSON.parse(previous), manifest);
     const saved = await savePin(pins, key, previous, JSON.stringify(manifest));
     if (saved !== 'retry') return saved === 'saved';
   }

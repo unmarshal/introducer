@@ -119,6 +119,32 @@ export function trustManifest(config, manifest) {
   return manifest;
 }
 
+export function verifyRosterPinTransition(config, previousManifest, nextManifest) {
+  const verifiedNext = trustManifest(config, nextManifest);
+  if (previousManifest !== null && previousManifest !== undefined) {
+    let pin;
+    switch (resolveManifestPqMode({ ...config, pqManifestFingerprint: undefined }, previousManifest)) {
+      case ManifestPqMode.LegacyClassical:
+        // Allow an already-trusted classical local roster pin to upgrade cleanly when pqManifestFingerprint is pinned.
+        pin = trustManifest({ ...config, pqManifestFingerprint: undefined }, previousManifest);
+        break;
+      case ManifestPqMode.OpportunisticVerify:
+      case ManifestPqMode.PinnedRequired:
+        pin = trustManifest(config, previousManifest);
+        if (verifiedNext.F_pq !== pin.F_pq) {
+          throw new Error('Deployment or epoch roster cannot change or downgrade post-quantum identity behind a local pin.');
+        }
+        break;
+    }
+    const nextEpochs = verifiedNext.epochs;
+    if ((pin.active_epoch ?? 0) > (verifiedNext.active_epoch ?? 0)
+        || pin.epochs.some(({ fingerprint }, i) => fingerprint !== nextEpochs[i]?.fingerprint)) {
+      throw new Error('Deployment or epoch roster changed behind a local pin.');
+    }
+  }
+  return verifiedNext;
+}
+
 // --- Append-only history replay & checkpoints ---
 
 export function newEpochState(fingerprint) {
