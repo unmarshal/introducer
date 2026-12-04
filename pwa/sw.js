@@ -1,5 +1,5 @@
 // Leave community configuration, cross-origin APIs and public snapshots on the network.
-const SHELL = 'proxeny-shell-v3';
+const SHELL = 'proxeny-shell-v4';
 const ZK_CACHE = 'proxeny-zk-v1';
 const KEEP_CACHES = new Set([SHELL, ZK_CACHE]);
 
@@ -17,7 +17,10 @@ const zkAssets = new Set([
 self.addEventListener('install', event => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(SHELL).then(cache => cache.addAll([...shellAssets])),
+    caches.open(SHELL).then(cache => Promise.all([...shellAssets].map(async url => {
+      const response = await fetch(url, { cache: 'no-cache' });
+      if (response.ok) await cache.put(url, response);
+    }))),
   );
 });
 
@@ -48,7 +51,7 @@ self.addEventListener('fetch', event => {
 
   if (!shellAssets.has(request.url)) return;
   event.respondWith(
-    fetch(request)
+    fetch(request, { cache: 'no-cache' })
       .then(response => {
         if (response.ok) {
           const copy = response.clone();

@@ -83,7 +83,7 @@ function badge(text, warning = false) {
   el.classList.toggle('warn', warning);
   el.classList.toggle('neutral', !warning && (text === 'Locked' || text === 'Checking membership…' || text === 'Awaiting onboarding' || text === 'Waiting for an epoch'));
 }
-const THEME_COLORS = { dark: '#080f11', light: '#f4f7f8' };
+const THEME_COLORS = { dark: '#0b0c0e', light: '#f7f6f4' };
 function resolveEffectiveTheme(attribute, prefersLight) {
   if (attribute === 'dark' || attribute === 'light') return attribute;
   return prefersLight ? 'light' : 'dark';
@@ -1460,6 +1460,6 @@ async function initialize() {
     }
   }
 
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
 }
 await initialize().catch(error => message('Could not load community settings. ' + error.message, true));
