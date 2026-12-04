@@ -2,6 +2,7 @@ import { entropyToMnemonic, mnemonicToEntropy } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { Identity } from '@semaphore-protocol/identity';
 import { ed25519 } from '@noble/curves/ed25519.js';
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256, sha384 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
@@ -14,6 +15,9 @@ export const HYBRID_KEM_SEED_BYTES = 32;
 export const HYBRID_KEM_PUBLIC_KEY_BYTES = 1216;
 export const HYBRID_KEM_CIPHERTEXT_BYTES = 1120;
 export const HYBRID_KEM_RAND_BYTES = 64;
+export const MLDSA65_SEED_BYTES = 32;
+export const MLDSA65_PUBLIC_KEY_BYTES = 1952;
+export const MLDSA65_SIGNATURE_BYTES = 3309;
 
 const HASH_BYTES = 48;
 const HKDF_SALT = sha256(utf8ToBytes('introducer/hkdf/v1'));
@@ -212,6 +216,42 @@ export function verifyValue(key, value, signature) {
     // Noble enforces canonical S < L. With both K and R in the prime-order
     // subgroup, verification is equivalent to cofactorless RFC 8032.
     return ed25519.verify(sig, canonical(value), pub, { zip215: false });
+  } catch {
+    return false;
+  }
+}
+
+export const validMldsa65PublicKey = key => isHex(key, MLDSA65_PUBLIC_KEY_BYTES);
+
+export function mldsa65PublicKey(seed) {
+  requireValue(seed instanceof Uint8Array && seed.length === MLDSA65_SEED_BYTES, 'Invalid ML-DSA-65 seed');
+  let secretKey;
+  try {
+    const pair = ml_dsa65.keygen(seed);
+    secretKey = pair.secretKey;
+    return bytesToHex(pair.publicKey);
+  } finally {
+    secretKey?.fill(0);
+  }
+}
+
+export function signMldsa65Value(seed, value) {
+  requireValue(seed instanceof Uint8Array && seed.length === MLDSA65_SEED_BYTES, 'Invalid ML-DSA-65 seed');
+  let secretKey;
+  try {
+    const pair = ml_dsa65.keygen(seed);
+    secretKey = pair.secretKey;
+    return bytesToHex(ml_dsa65.sign(canonical(value), secretKey, { extraEntropy: false }));
+  } finally {
+    secretKey?.fill(0);
+  }
+}
+
+export function verifyMldsa65Value(key, value, signature) {
+  try {
+    const pub = unhex(key, MLDSA65_PUBLIC_KEY_BYTES);
+    const sig = unhex(signature, MLDSA65_SIGNATURE_BYTES);
+    return ml_dsa65.verify(sig, canonical(value), pub);
   } catch {
     return false;
   }

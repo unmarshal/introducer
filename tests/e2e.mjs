@@ -225,6 +225,12 @@ try {
     assert(!JSON.stringify(await response.json()).includes(emptyContent.board_key));
   }
   assert.throws(() => trustManifest({ ...config, manifestFingerprint: '00'.repeat(32) }, manifest), /fingerprint/iu);
+  assert(manifest.K_pq && manifest.F_pq && manifest.pq_key_binding_sig && manifest.roster_mldsa_sig);
+  const pqConfig = { ...config, pqManifestFingerprint: manifest.F_pq };
+  assert.equal(trustManifest(pqConfig, manifest).F_pq, manifest.F_pq);
+  assert.throws(() => trustManifest({ ...config, pqManifestFingerprint: '00'.repeat(32) }, manifest), /PQ manifest/iu);
+  assert.throws(() => trustManifest(pqConfig, { ...manifest, roster_mldsa_sig: '00'.repeat(3309) }), /PQ epoch roster/iu);
+  assert.throws(() => trustManifest(pqConfig, { ...manifest, posting_policy: 'allow_anonymous' }), /PQ epoch roster/iu);
   const wrongSpki = structuredClone(manifest);
   wrongSpki.epochs[0].spki = wrongSpki.epochs[0].spki.replace(/^../u, '00');
   assert.throws(() => trustManifest(config, wrongSpki), /epoch manifest/iu);
@@ -426,7 +432,7 @@ try {
       epoch_read_tokens: ['epoch', 'token_hash'],
       spent: ['epoch', 'token_hash'], pending: ['epoch', 'token_hash', 'commitment'],
       members: ['epoch', 'position', 'commitment'], history: ['epoch', 'sequence', 'entry'],
-      checkpoints: ['epoch', 'sequence', 'envelope'],
+      checkpoints: ['epoch', 'sequence', 'envelope', 'mldsa_sig'],
       nullifiers: ['epoch', 'scope_hash', 'nullifier'],
       personas: ['persona_pk_hash', 'handle_hash', 'status', 'iv_hex', 'ciphertext_hex', 'created_at'],
       persona_epochs: ['epoch', 'persona_pk_hash'],
@@ -513,13 +519,17 @@ try {
   const emptySeal = await seal(1);
   assert.equal(emptySeal.added, 0);
   assert.deepEqual(emptySeal.checkpoint, first.checkpoint);
+  assert.equal(emptySeal.checkpoint_mldsa_sig, first.checkpoint_mldsa_sig);
   assert.equal(coord.query('SELECT COUNT(*) AS n FROM pending').n, 0);
   assert.equal(await redeem(alice1), 'already-enrolled');
   assert.equal(coord.query('SELECT COUNT(*) AS n FROM spent').n, 2);
   // Rust commits history and its checkpoint atomically; verify the durable envelope.
-  const savedCheckpoint = coord.query('SELECT envelope FROM checkpoints WHERE epoch = 1 AND sequence = ?', first.log.length);
+  const savedCheckpoint = coord.query('SELECT envelope, mldsa_sig FROM checkpoints WHERE epoch = 1 AND sequence = ?', first.log.length);
   assert.deepEqual(JSON.parse(savedCheckpoint.envelope), first.checkpoint);
-  assert.deepEqual((await snapshot(1)).checkpoint, first.checkpoint);
+  assert.equal(savedCheckpoint.mldsa_sig, first.checkpoint_mldsa_sig);
+  const rereadFirst = await snapshot(1);
+  assert.deepEqual(rereadFirst.checkpoint, first.checkpoint);
+  assert.equal(rereadFirst.checkpoint_mldsa_sig, first.checkpoint_mldsa_sig);
   console.log('Epoch 1 RSA-PSS blind issuance, lost reply, retry priority, shuffled seal and committed checkpoint passed');
 
   const carolPhrase = generatePhrase();
@@ -577,6 +587,12 @@ try {
   const forgedCheckpoint = structuredClone(rolling);
   forgedCheckpoint.checkpoint[1] = '00'.repeat(64);
   assert.throws(() => verifySnapshot(epoch1, 1, forgedCheckpoint, carol1), /signed checkpoint/u);
+  const forgedPqCheckpoint = structuredClone(rolling);
+  forgedPqCheckpoint.checkpoint_mldsa_sig = '00'.repeat(3309);
+  assert.throws(() => verifySnapshot(epoch1, 1, forgedPqCheckpoint, carol1), /PQ signed checkpoint/u);
+  const strippedPqCheckpoint = structuredClone(rolling);
+  delete strippedPqCheckpoint.checkpoint_mldsa_sig;
+  assert.throws(() => verifySnapshot(epoch1, 1, strippedPqCheckpoint, carol1), /PQ signed checkpoint/u);
   console.log('Carol enrolled mid-epoch. Rolling Append, signed prefix, rollback and tamper checks passed');
 
   const requests = new Map();
@@ -1197,7 +1213,9 @@ try {
   assert.notEqual(epoch2.epochs[1].key_id, epoch2.epochs[0].key_id);
   await assert.rejects(coordinatorAdmin('epochs', { epoch: 2, spki: epoch2.epochs[0].spki }),
     expectHttp(409, /already pinned/u));
-  assert.deepEqual((await snapshot(1)).checkpoint, rolling.checkpoint);
+  const epoch1AfterCutover = await snapshot(1);
+  assert.deepEqual(epoch1AfterCutover.checkpoint, rolling.checkpoint);
+  assert.equal(epoch1AfterCutover.checkpoint_mldsa_sig, rolling.checkpoint_mldsa_sig);
   assert.equal(await redeem({ ...alice1, epoch: 2 }), 'invalid');
   assert.equal(await redeem(alice1), 'already-enrolled');
 
@@ -1302,7 +1320,9 @@ try {
     dataDir: join(root, 'coordinator'), D, clientOrigin: pwa.url, stewardOrigin: directory.url,
     stewardPubkey: publicKey(adminSeed), bind: new URL(coord.url).host,
   });
-  assert.deepEqual((await snapshot(1)).checkpoint, rolling.checkpoint);
+  const epoch1AfterRestart = await snapshot(1);
+  assert.deepEqual(epoch1AfterRestart.checkpoint, rolling.checkpoint);
+  assert.equal(epoch1AfterRestart.checkpoint_mldsa_sig, rolling.checkpoint_mldsa_sig);
   const restored = decodePhrase(alice.phrase);
   assert.equal(directoryIdentity(restored, D).auth_pubkey, alice.auth_pubkey);
   assert.equal((await lookupMember(config, restored, memberFetch)).pseudonym_id, alice.pseudonym_id);

@@ -1,5 +1,7 @@
 use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes, Signer as MldsaSigner, Verifier as MldsaVerifier};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -8,6 +10,9 @@ use super::Rejection;
 pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 pub const RSA_BYTES: usize = 384;
 pub const RSA_SUITE: &str = "RSABSSA-SHA384-PSS-Deterministic";
+pub const MLDSA65_SEED_BYTES: usize = 32;
+pub const MLDSA65_PUBLIC_KEY_BYTES: usize = ml_dsa_65::PK_LEN;
+pub const MLDSA65_SIGNATURE_BYTES: usize = ml_dsa_65::SIG_LEN;
 
 pub fn canonical(value: &Value) -> Vec<u8> {
     let mut out = String::new();
@@ -226,6 +231,81 @@ pub fn public_key(key: &SigningKey) -> String {
     hex::encode(key.verifying_key().to_bytes())
 }
 
+pub fn mldsa65_keypair_from_seed(
+    seed: &[u8; MLDSA65_SEED_BYTES],
+) -> (ml_dsa_65::PublicKey, ml_dsa_65::PrivateKey) {
+    ml_dsa_65::KG::keygen_from_seed(seed)
+}
+
+pub fn mldsa65_public_key_bytes(key: &ml_dsa_65::PublicKey) -> [u8; MLDSA65_PUBLIC_KEY_BYTES] {
+    key.clone().into_bytes()
+}
+
+pub fn mldsa65_public_key(key: &ml_dsa_65::PublicKey) -> String {
+    hex::encode(mldsa65_public_key_bytes(key))
+}
+
+pub struct Mldsa65SigningKey {
+    public: String,
+    public_hash: String,
+    secret: ml_dsa_65::PrivateKey,
+}
+
+impl Mldsa65SigningKey {
+    #[must_use]
+    pub fn from_seed(seed: &[u8; MLDSA65_SEED_BYTES]) -> Self {
+        let (pk, secret) = mldsa65_keypair_from_seed(seed);
+        let pk_bytes = mldsa65_public_key_bytes(&pk);
+        Self {
+            public: hex::encode(pk_bytes),
+            public_hash: digest(&pk_bytes),
+            secret,
+        }
+    }
+
+    #[must_use]
+    pub fn public_key(&self) -> &str {
+        &self.public
+    }
+
+    #[must_use]
+    pub fn public_key_hash(&self) -> &str {
+        &self.public_hash
+    }
+
+    pub fn sign_value(&self, value: &Value, rnd: &[u8; 32]) -> Result<String, Rejection> {
+        mldsa65_sign_value(&self.secret, value, rnd)
+    }
+}
+
+pub fn valid_mldsa65_public_key(key: &str) -> bool {
+    unhex::<MLDSA65_PUBLIC_KEY_BYTES>(key)
+        .is_some_and(|bytes| ml_dsa_65::PublicKey::try_from_bytes(bytes).is_ok())
+}
+
+pub fn mldsa65_sign_value(
+    key: &ml_dsa_65::PrivateKey,
+    value: &Value,
+    rnd: &[u8; 32],
+) -> Result<String, Rejection> {
+    let sig = key
+        .try_sign_with_seed(rnd, &canonical(value), b"")
+        .map_err(|_| Rejection::new(500, "ML-DSA-65 signing failed"))?;
+    Ok(hex::encode(sig))
+}
+
+pub fn mldsa65_verify_value(key: &str, value: &Value, signature: &str) -> bool {
+    let Some(public) = unhex::<MLDSA65_PUBLIC_KEY_BYTES>(key)
+        .and_then(|bytes| ml_dsa_65::PublicKey::try_from_bytes(bytes).ok())
+    else {
+        return false;
+    };
+    let Some(signature) = unhex::<MLDSA65_SIGNATURE_BYTES>(signature) else {
+        return false;
+    };
+    public.verify(&canonical(value), &signature, b"")
+}
+
 pub struct EpochKey {
     spki: String,
     pub key_id: String,
@@ -332,5 +412,44 @@ mod tests {
         assert!(!key.verify_renewal(&[0u8; 32], &decode("signature")));
         assert!(parse_epoch_key(&format!("{spki}00")).is_err());
         assert!(parse_epoch_key(&format!("{}000003", &spki[..spki.len() - 6])).is_err());
+    }
+
+    #[test]
+    fn mldsa65_matches_noble_vector_and_rejects_tampered_inputs() {
+        let (pk, sk) = mldsa65_keypair_from_seed(&[7; MLDSA65_SEED_BYTES]);
+        let pk_bytes = mldsa65_public_key_bytes(&pk);
+        assert_eq!(
+            digest(&pk_bytes),
+            "d3a1e51ecf491b79ca7691bd269271f8d8e8d94313a6abcc6c8ae8bc34b5f9aa"
+        );
+        let raw_sig = sk
+            .try_sign_with_seed(&[0; 32], b"proxeny-mldsa65-interop-v1", b"")
+            .unwrap();
+        assert_eq!(
+            digest(&raw_sig),
+            "e54d44191fcbd78426019a20ccaea552ab16f3cf4ebe5d23dbab00d603d3601a"
+        );
+
+        let pk_hex = mldsa65_public_key(&pk);
+        assert!(valid_mldsa65_public_key(&pk_hex));
+        assert!(!valid_mldsa65_public_key("ab".repeat(32).as_str()));
+        assert!(!valid_mldsa65_public_key(&pk_hex[2..]));
+
+        let payload = json!(["proxeny-epoch-roster-pq-v1", "test"]);
+        let sig = mldsa65_sign_value(&sk, &payload, &[3; 32]).unwrap();
+        assert!(mldsa65_verify_value(&pk_hex, &payload, &sig));
+        assert!(!mldsa65_verify_value(&pk_hex, &json!(["changed"]), &sig));
+        let mutated_sig = format!(
+            "{}{}",
+            if sig.starts_with("00") { "ff" } else { "00" },
+            &sig[2..]
+        );
+        assert!(!mldsa65_verify_value(&pk_hex, &payload, &mutated_sig));
+        let (other_pk, _) = mldsa65_keypair_from_seed(&[8; MLDSA65_SEED_BYTES]);
+        assert!(!mldsa65_verify_value(
+            &mldsa65_public_key(&other_pk),
+            &payload,
+            &sig
+        ));
     }
 }

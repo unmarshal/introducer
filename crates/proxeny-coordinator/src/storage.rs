@@ -10,7 +10,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use proxeny_core::{
-    crypto::{digest, hash_value, public_key, unhex},
+    crypto::{
+        MLDSA65_SEED_BYTES, Mldsa65SigningKey, digest, hash_value, public_key, sign_value, unhex,
+    },
     protocol::{self, AdminRequest, NonceState},
     tree,
 };
@@ -99,9 +101,46 @@ pub fn initialize(db: &mut Connection, deployment: &str) -> Result<Identity> {
         set_setting(&tx, "deployment", deployment)?;
         set_setting(&tx, "seed", &hex::encode(random_seed()?))?;
     }
+    if setting(&tx, "mldsa_seed")?.is_none() {
+        set_setting(&tx, "mldsa_seed", &hex::encode(random_seed()?))?;
+    }
+    let has_checkpoint_mldsa: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('checkpoints') WHERE name = 'mldsa_sig')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_checkpoint_mldsa {
+        tx.execute_batch("ALTER TABLE checkpoints ADD COLUMN mldsa_sig TEXT")?;
+    }
     let identity = Identity::load(&tx, deployment)?;
+    backfill_checkpoint_mldsa(&tx, &identity)?;
     tx.commit()?;
     Ok(identity)
+}
+
+fn backfill_checkpoint_mldsa(tx: &Transaction<'_>, identity: &Identity) -> Result<()> {
+    let pending: Vec<(i64, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT epoch, sequence, envelope FROM checkpoints WHERE mldsa_sig IS NULL ORDER BY epoch, sequence",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (epoch, sequence, raw_envelope) in pending {
+        let envelope: Value = serde_json::from_str(&raw_envelope)?;
+        let payload = envelope
+            .get(0)
+            .context("stored checkpoint envelope missing payload")?;
+        let mldsa_sig = identity.sign_mldsa(&tree::pq_checkpoint_payload(
+            &identity.mldsa_public_key_hash,
+            payload,
+        ))?;
+        tx.execute(
+            "UPDATE checkpoints SET mldsa_sig = ? WHERE epoch = ? AND sequence = ?",
+            params![mldsa_sig, epoch, sequence],
+        )?;
+    }
+    Ok(())
 }
 
 /// Idempotently migrates legacy raw `edit_pubkey` rows to P2PKH-style `edit_pubkey_hash`
@@ -152,7 +191,11 @@ pub struct Identity {
     pub deployment: String,
     pub public_key: String,
     pub fingerprint: String,
+    pub mldsa_public_key: String,
+    pub mldsa_public_key_hash: String,
+    pub pq_fingerprint: String,
     seed: SigningKey,
+    mldsa_key: Mldsa65SigningKey,
 }
 
 impl Identity {
@@ -165,12 +208,48 @@ impl Identity {
         let seed = SigningKey::from_bytes(&unhex(&raw).context("invalid coordinator seed")?);
         let public_key = public_key(&seed);
         let fingerprint = hash_value(&tree::deployment_manifest(deployment, &public_key));
+        let raw_mldsa = setting(db, "mldsa_seed")?.context("missing coordinator mldsa seed")?;
+        let mldsa_seed =
+            unhex::<MLDSA65_SEED_BYTES>(&raw_mldsa).context("invalid coordinator mldsa seed")?;
+        let mldsa_key = Mldsa65SigningKey::from_seed(&mldsa_seed);
+        let mldsa_public_key = mldsa_key.public_key().to_owned();
+        let mldsa_public_key_hash = mldsa_key.public_key_hash().to_owned();
+        let pq_fingerprint = hash_value(&tree::pq_deployment_manifest(
+            deployment,
+            &public_key,
+            &mldsa_public_key,
+        ));
         Ok(Self {
             deployment: deployment.to_owned(),
             public_key,
             fingerprint,
+            mldsa_public_key,
+            mldsa_public_key_hash,
+            pq_fingerprint,
             seed,
+            mldsa_key,
         })
+    }
+
+    pub(crate) fn sign_mldsa(&self, value: &Value) -> Result<String> {
+        let rnd = random_seed()?;
+        Ok(self.mldsa_key.sign_value(value, &rnd)?)
+    }
+
+    // FIPS 204 deterministic signing keeps GET /manifest responses byte-identical for HTTP ETag 304 caching.
+    pub(crate) fn sign_mldsa_deterministic(&self, value: &Value) -> Result<String> {
+        Ok(self.mldsa_key.sign_value(value, &[0; 32])?)
+    }
+
+    pub(crate) fn pq_key_binding_signature(&self) -> String {
+        sign_value(
+            &self.seed,
+            &tree::pq_key_binding_payload(
+                &self.deployment,
+                &self.fingerprint,
+                &self.pq_fingerprint,
+            ),
+        )
     }
 }
 

@@ -1,8 +1,8 @@
 import { LeanIMT } from '@zk-kit/lean-imt';
 import { poseidon2 } from 'poseidon-lite/poseidon2';
 import {
-  digest, hashValue, isHex, requireValue, RSA_SUITE, signValue, unhex, unsigned, validDeployment, validEpoch,
-  validPublicKey, verifyValue,
+  digest, hashValue, isHex, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, requireValue, RSA_SUITE, signValue,
+  unhex, unsigned, validDeployment, validEpoch, validMldsa65PublicKey, validPublicKey, verifyMldsa65Value, verifyValue,
 } from './crypto.mjs';
 
 export const PROFILE = 'epoch-derived-v1';
@@ -11,6 +11,11 @@ export const FIELD = 21888242871839275222246405745257275088548364400416034343698
 export const PostingPolicy = Object.freeze({
   HandleRequired: 'handle_required',
   AllowAnonymous: 'allow_anonymous',
+});
+export const ManifestPqMode = Object.freeze({
+  PinnedRequired: 'pinned_required',
+  OpportunisticVerify: 'opportunistic_verify',
+  LegacyClassical: 'legacy_classical',
 });
 
 const MAX_ENTRIES = 10000;
@@ -23,6 +28,12 @@ export const commitmentValue = value => unsigned(value, FIELD - 1n, 1n);
 export const deploymentManifest = (D, K) =>
   ['introducer-manifest-v1', D, 'introducer-identity-tree-v1', K];
 
+export const pqDeploymentManifest = (D, K, K_pq) =>
+  ['introducer-manifest-pq-v1', D, 'introducer-identity-tree-v1', K, K_pq];
+
+export const pqKeyBindingPayload = (D, F, F_pq) =>
+  ['proxeny-pq-key-binding-v1', D, F, F_pq];
+
 export const epochManifest = (D, K, { epoch, key_id, opens, closes }) => [
   'epoch-manifest-v2', D, String(epoch), PROFILE, K, RSA_SUITE, key_id, String(opens), String(closes),
 ];
@@ -31,8 +42,24 @@ function rosterPayload(F, active, epochs) {
   return ['proxeny-epoch-roster-v1', F, String(active ?? 0), epochs.map(({ fingerprint }) => fingerprint)];
 }
 
+export function pqRosterPayload(F, F_pq, active, postingPolicy, epochs) {
+  return ['proxeny-epoch-roster-pq-v1', F, F_pq, String(active ?? 0), postingPolicy, epochs.map(({ fingerprint }) => fingerprint)];
+}
+
+export const pqCheckpointPayload = (mldsaPubkeyHash, payload) =>
+  ['proxeny-checkpoint-mldsa65-v1', mldsaPubkeyHash, payload];
+
 export const signRoster = (seed, F, active, epochs) =>
   signValue(seed, rosterPayload(F, active, epochs));
+
+export function resolveManifestPqMode(config, manifest) {
+  if (config?.pqManifestFingerprint !== undefined) return ManifestPqMode.PinnedRequired;
+  if (manifest?.K_pq !== undefined || manifest?.F_pq !== undefined
+    || manifest?.pq_key_binding_sig !== undefined || manifest?.roster_mldsa_sig !== undefined) {
+    return ManifestPqMode.OpportunisticVerify;
+  }
+  return ManifestPqMode.LegacyClassical;
+}
 
 // --- Manifest & epoch roster authentication ---
 
@@ -62,6 +89,33 @@ export function trustManifest(config, manifest) {
     'Invalid Coordinator posting policy',
   );
   requireValue(verifyValue(K, rosterPayload(F, active_epoch, epochs), roster_signature), 'Invalid epoch roster signature');
+
+  switch (resolveManifestPqMode(config, manifest)) {
+    case ManifestPqMode.PinnedRequired:
+    case ManifestPqMode.OpportunisticVerify: {
+      const { K_pq, F_pq, pq_key_binding_sig, roster_mldsa_sig, posting_policy } = manifest;
+      requireValue(validMldsa65PublicKey(K_pq), 'Invalid Coordinator ML-DSA-65 public key');
+      requireValue(
+        isHex(F_pq, 32) && hashValue(pqDeploymentManifest(D, K, K_pq)) === F_pq,
+        'PQ manifest fingerprint mismatch',
+      );
+      if (config.pqManifestFingerprint !== undefined) {
+        requireValue(F_pq === config.pqManifestFingerprint, 'Pinned PQ manifest fingerprint mismatch');
+      }
+      requireValue(
+        verifyValue(K, pqKeyBindingPayload(D, F, F_pq), pq_key_binding_sig),
+        'Invalid Coordinator PQ key binding signature',
+      );
+      requireValue(Object.values(PostingPolicy).includes(posting_policy), 'Invalid Coordinator posting policy');
+      requireValue(
+        verifyMldsa65Value(K_pq, pqRosterPayload(F, F_pq, active_epoch, posting_policy, epochs), roster_mldsa_sig),
+        'Invalid PQ epoch roster signature',
+      );
+      break;
+    }
+    case ManifestPqMode.LegacyClassical:
+      break;
+  }
   return manifest;
 }
 
@@ -184,6 +238,15 @@ export function verifySnapshot(manifest, epoch, snapshot, commitment, pin = null
 
   const { fingerprint } = config;
   const length = verifyCheckpointEnvelope(D, K, fingerprint, snapshot.checkpoint);
+  if (manifest.K_pq !== undefined) {
+    requireValue(validMldsa65PublicKey(manifest.K_pq), 'Invalid Coordinator ML-DSA-65 public key');
+    const kPqHash = digest(unhex(manifest.K_pq, MLDSA65_PUBLIC_KEY_BYTES));
+    requireValue(
+      isHex(snapshot.checkpoint_mldsa_sig, MLDSA65_SIGNATURE_BYTES)
+        && verifyMldsa65Value(manifest.K_pq, pqCheckpointPayload(kPqHash, snapshot.checkpoint[0]), snapshot.checkpoint_mldsa_sig),
+      'Invalid PQ signed checkpoint',
+    );
+  }
   const pinnedLength = pin ? verifyCheckpointEnvelope(D, K, fingerprint, pin) : undefined;
   const { state, prefix } = replayHistory(D, fingerprint, snapshot.log, pinnedLength);
 

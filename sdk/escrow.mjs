@@ -2,7 +2,8 @@ import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import {
-  canonical, concatBytes, digest, hex, isHex, publicKey, randomBytes,
+  canonical, concatBytes, digest, hex, isHex, MLDSA65_PUBLIC_KEY_BYTES as MLDSA_PUBLIC_KEY_BYTES,
+  MLDSA65_SEED_BYTES as MLDSA_SEED_BYTES, MLDSA65_SIGNATURE_BYTES as MLDSA_SIGNATURE_BYTES, publicKey, randomBytes,
   requireValue, signValue, unhex, validPublicKey, verifyValue,
 } from './crypto.mjs';
 
@@ -14,9 +15,6 @@ const KEM_SEED_BYTES = 32;
 const KEM_PUBLIC_KEY_BYTES = 1216;
 const KEM_CIPHERTEXT_BYTES = 1120;
 const WRAPPED_SHARE_BYTES = DEK_BYTES + 16; // 32-byte GF(256) share + 16-byte AES-GCM tag
-const MLDSA_SEED_BYTES = 32;
-const MLDSA_PUBLIC_KEY_BYTES = 1952;
-const MLDSA_SIGNATURE_BYTES = 3309;
 
 export function parseQuorumPolicy({ threshold = 3, total = 5 } = {}) {
   requireValue(Number.isInteger(threshold), 'Invalid steward threshold: expected an integer');

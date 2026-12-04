@@ -49,13 +49,16 @@ function imagePath(raw, extensions, label) {
 
 export function parseCommunityConfig(raw) {
   object(raw, ['deploymentId', 'communityName', 'coordinatorUrl', 'directoryUrl', 'manifestFingerprint',
-    'categories', 'unlockMethods', 'onboardingMode', 'tagline', 'theme', 'branding', 'features'], 'community config');
+    'pqManifestFingerprint', 'categories', 'unlockMethods', 'onboardingMode', 'tagline', 'theme', 'branding', 'features'], 'community config');
   requireValue(validDeployment(raw.deploymentId), 'Invalid deploymentId');
   const communityName = text(raw.communityName, 'communityName', 1, 160);
   coordinatorEndpoint(raw.coordinatorUrl, '/manifest');
   coordinatorEndpoint(raw.directoryUrl, '/api/directory/status');
   const directoryUrl = raw.directoryUrl.replace(/\/+$/u, '');
   requireValue(isHex(raw.manifestFingerprint, 32), 'Invalid manifestFingerprint');
+  if (raw.pqManifestFingerprint !== undefined) {
+    requireValue(isHex(raw.pqManifestFingerprint, 32), 'Invalid pqManifestFingerprint');
+  }
   requireValue(Array.isArray(raw.categories) && raw.categories.length > 0, 'Invalid categories');
   const categories = raw.categories.map(value => text(value, 'category', 1, 160));
   requireValue(new Set(categories).size === categories.length, 'Duplicate categories');
@@ -76,7 +79,9 @@ export function parseCommunityConfig(raw) {
   return {
     deploymentId: raw.deploymentId, communityName,
     coordinatorUrl: raw.coordinatorUrl, directoryUrl,
-    manifestFingerprint: raw.manifestFingerprint, categories, unlockMethods: [...unlockMethods], onboardingMode,
+    manifestFingerprint: raw.manifestFingerprint,
+    ...(raw.pqManifestFingerprint === undefined ? {} : { pqManifestFingerprint: raw.pqManifestFingerprint }),
+    categories, unlockMethods: [...unlockMethods], onboardingMode,
     ...(raw.tagline === undefined ? {} : { tagline: text(raw.tagline, 'tagline', 1, 160) }),
     theme: {
       mode,

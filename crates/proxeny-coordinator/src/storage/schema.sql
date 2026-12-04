@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     epoch INTEGER NOT NULL REFERENCES epochs,
     sequence INTEGER NOT NULL,
     envelope TEXT NOT NULL,
+    mldsa_sig TEXT,
     PRIMARY KEY (epoch, sequence)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS nullifiers (

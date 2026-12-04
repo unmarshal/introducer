@@ -37,10 +37,29 @@ impl Community<'_> {
             &self.identity.seed,
             &tree::roster_payload(&self.identity.fingerprint, active, &epochs),
         );
-        Ok(
-            json!({"D": &self.identity.deployment, "K": &self.identity.public_key, "F": &self.identity.fingerprint,
-            "active_epoch": active, "posting_policy": policy.as_str(), "epochs": epochs, "roster_signature": signature}),
-        )
+        let pq_key_binding_sig = self.identity.pq_key_binding_signature();
+        let roster_mldsa_sig = self
+            .identity
+            .sign_mldsa_deterministic(&tree::pq_roster_payload(
+                &self.identity.fingerprint,
+                &self.identity.pq_fingerprint,
+                active,
+                policy.as_str(),
+                &epochs,
+            ))?;
+        Ok(json!({
+            "D": &self.identity.deployment,
+            "K": &self.identity.public_key,
+            "F": &self.identity.fingerprint,
+            "K_pq": &self.identity.mldsa_public_key,
+            "F_pq": &self.identity.pq_fingerprint,
+            "pq_key_binding_sig": pq_key_binding_sig,
+            "active_epoch": active,
+            "posting_policy": policy.as_str(),
+            "epochs": epochs,
+            "roster_signature": signature,
+            "roster_mldsa_sig": roster_mldsa_sig,
+        }))
     }
 
     pub fn snapshot(&mut self, epoch: i64) -> Result<Value> {
@@ -49,16 +68,22 @@ impl Community<'_> {
         let log = history(&tx, epoch)?;
         let state = tree::replay_history(&self.identity.deployment, &config.fingerprint, &log)
             .context("replaying persisted history")?;
-        let checkpoint: String = tx.query_row(
-            "SELECT envelope FROM checkpoints WHERE epoch = ? AND sequence = ?",
+        let (checkpoint, checkpoint_mldsa_sig): (String, Option<String>) = tx.query_row(
+            "SELECT envelope, mldsa_sig FROM checkpoints WHERE epoch = ? AND sequence = ?",
             params![epoch, state.length()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         tx.commit()?;
         let checkpoint: Value = serde_json::from_str(&checkpoint)?;
-        Ok(
-            json!({"epoch": epoch, "log": log, "members": state.members(), "checkpoint": checkpoint}),
-        )
+        let checkpoint_mldsa_sig =
+            checkpoint_mldsa_sig.context("missing checkpoint ML-DSA signature")?;
+        Ok(json!({
+            "epoch": epoch,
+            "log": log,
+            "members": state.members(),
+            "checkpoint": checkpoint,
+            "checkpoint_mldsa_sig": checkpoint_mldsa_sig,
+        }))
     }
 
     pub fn register_epoch(&mut self, body: &Value, now: i64) -> Result<Value> {
@@ -239,25 +264,37 @@ fn history(db: &Connection, epoch: i64) -> Result<Vec<Value>> {
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
 
+struct SignedCheckpoint {
+    envelope: Value,
+    mldsa_sig: String,
+}
+
 fn save_update(
     db: &Connection,
     identity: &Identity,
     epoch: i64,
     update: &HistoryUpdate,
-) -> Result<Value> {
+) -> Result<SignedCheckpoint> {
     let envelope = json!([
         update.checkpoint,
         sign_value(&identity.seed, &update.checkpoint)
     ]);
+    let mldsa_sig = identity.sign_mldsa(&tree::pq_checkpoint_payload(
+        &identity.mldsa_public_key_hash,
+        &update.checkpoint,
+    ))?;
     db.execute(
         "INSERT INTO history VALUES (?, ?, ?)",
         params![epoch, update.sequence, update.entry.to_string()],
     )?;
     db.execute(
-        "INSERT INTO checkpoints VALUES (?, ?, ?)",
-        params![epoch, update.sequence, envelope.to_string()],
+        "INSERT INTO checkpoints VALUES (?, ?, ?, ?)",
+        params![epoch, update.sequence, envelope.to_string(), mldsa_sig],
     )?;
-    Ok(envelope)
+    Ok(SignedCheckpoint {
+        envelope,
+        mldsa_sig,
+    })
 }
 
 fn mint_epoch(
@@ -269,9 +306,12 @@ fn mint_epoch(
     let d = &identity.deployment;
     let state = tree::replay_history(d, &config.fingerprint, &history(db, config.epoch)?)
         .context("replaying persisted history")?;
-    protocol::plan_mid_epoch_mint(d, &config.fingerprint, state, capacity)?
-        .map(|update| save_update(db, identity, config.epoch, &update))
-        .transpose()
+    Ok(
+        protocol::plan_mid_epoch_mint(d, &config.fingerprint, state, capacity)?
+            .map(|update| save_update(db, identity, config.epoch, &update))
+            .transpose()?
+            .map(|saved| saved.envelope),
+    )
 }
 
 pub fn mint_capacity(
@@ -300,23 +340,30 @@ fn seal(db: &Connection, identity: &Identity, config: &Epoch) -> Result<Value> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     batch.shuffle(&mut OsRng);
     let plan = protocol::plan_seal(&identity.deployment, &config.fingerprint, state, batch)?;
-    let checkpoint = if let Some(update) = &plan.update {
+    let (checkpoint, checkpoint_mldsa_sig) = if let Some(update) = &plan.update {
         let mut insert = db.prepare("INSERT INTO members VALUES (?, ?, ?)")?;
         for (position, commitment) in &plan.members {
             insert.execute(params![epoch, position, commitment])?;
         }
         db.execute("DELETE FROM pending WHERE epoch = ?", [epoch])?;
-        save_update(db, identity, epoch, update)?
+        let saved = save_update(db, identity, epoch, update)?;
+        (saved.envelope, saved.mldsa_sig)
     } else {
-        let saved: String = db.query_row(
-            "SELECT envelope FROM checkpoints WHERE epoch = ? AND sequence = ?",
+        let (saved, mldsa_sig): (String, Option<String>) = db.query_row(
+            "SELECT envelope, mldsa_sig FROM checkpoints WHERE epoch = ? AND sequence = ?",
             params![epoch, sequence],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        serde_json::from_str(&saved)?
+        let mldsa_sig = mldsa_sig.context("missing checkpoint ML-DSA signature")?;
+        (serde_json::from_str(&saved)?, mldsa_sig)
     };
     debug_assert_eq!(checkpoint[0], plan.checkpoint);
-    Ok(json!({"epoch": epoch, "added": plan.members.len(), "checkpoint": checkpoint}))
+    Ok(json!({
+        "epoch": epoch,
+        "added": plan.members.len(),
+        "checkpoint": checkpoint,
+        "checkpoint_mldsa_sig": checkpoint_mldsa_sig,
+    }))
 }
 
 pub(super) fn read_token_hash(db: &Connection, epoch: i64) -> Result<Option<String>> {

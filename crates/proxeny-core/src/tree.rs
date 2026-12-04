@@ -107,6 +107,46 @@ pub fn roster_payload(fingerprint: &str, active: Option<i64>, epochs: &[Epoch]) 
     ])
 }
 
+pub fn pq_deployment_manifest(d: &str, key: &str, mldsa_key: &str) -> Value {
+    json!([
+        "introducer-manifest-pq-v1",
+        d,
+        "introducer-identity-tree-v1",
+        key,
+        mldsa_key
+    ])
+}
+
+pub fn pq_key_binding_payload(d: &str, fingerprint: &str, pq_fingerprint: &str) -> Value {
+    json!(["proxeny-pq-key-binding-v1", d, fingerprint, pq_fingerprint])
+}
+
+pub fn pq_roster_payload(
+    fingerprint: &str,
+    pq_fingerprint: &str,
+    active: Option<i64>,
+    posting_policy: &str,
+    epochs: &[Epoch],
+) -> Value {
+    let fingerprints: Vec<_> = epochs.iter().map(|e| &e.fingerprint).collect();
+    json!([
+        "proxeny-epoch-roster-pq-v1",
+        fingerprint,
+        pq_fingerprint,
+        active.unwrap_or(0).to_string(),
+        posting_policy,
+        fingerprints
+    ])
+}
+
+pub fn pq_checkpoint_payload(mldsa_pubkey_hash: &str, checkpoint: &Value) -> Value {
+    json!([
+        "proxeny-checkpoint-mldsa65-v1",
+        mldsa_pubkey_hash,
+        checkpoint
+    ])
+}
+
 #[derive(Clone)]
 pub struct History {
     head: String,

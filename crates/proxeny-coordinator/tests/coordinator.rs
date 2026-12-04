@@ -18,7 +18,10 @@ use proxeny_coordinator::{
     storage, transport,
 };
 use proxeny_core::{
-    crypto::{digest, hash_value, public_key, sign_value, verify_value},
+    crypto::{
+        MLDSA65_PUBLIC_KEY_BYTES, digest, hash_value, mldsa65_verify_value, public_key, sign_value,
+        unhex, valid_mldsa65_public_key, verify_value,
+    },
     protocol::{AdminRequest, admin_payload},
     tree,
 };
@@ -159,10 +162,24 @@ fn serves_a_persistent_signed_manifest_with_split_cors() -> Result<()> {
         let key = manifest["K"].as_str().unwrap();
         let fingerprint = hash_value(&tree::deployment_manifest(DEPLOYMENT, key));
         assert_eq!(manifest["F"], fingerprint);
+        let pq_key = manifest["K_pq"].as_str().unwrap();
+        assert!(valid_mldsa65_public_key(pq_key));
+        let pq_fingerprint = hash_value(&tree::pq_deployment_manifest(DEPLOYMENT, key, pq_key));
+        assert_eq!(manifest["F_pq"], pq_fingerprint);
+        assert!(verify_value(
+            key,
+            &tree::pq_key_binding_payload(DEPLOYMENT, &fingerprint, &pq_fingerprint),
+            manifest["pq_key_binding_sig"].as_str().unwrap(),
+        ));
         assert!(verify_value(
             key,
             &tree::roster_payload(&fingerprint, None, &[]),
             manifest["roster_signature"].as_str().unwrap(),
+        ));
+        assert!(mldsa65_verify_value(
+            pq_key,
+            &tree::pq_roster_payload(&fingerprint, &pq_fingerprint, None, "handle_required", &[]),
+            manifest["roster_mldsa_sig"].as_str().unwrap(),
         ));
 
         let reopened = coordinator(&data.0, &steward)?;
@@ -306,6 +323,17 @@ fn opens_redeems_seals_and_verifies_a_real_board_post() -> Result<()> {
             manifest["K"].as_str().unwrap(),
             &snapshot["checkpoint"][0],
             snapshot["checkpoint"][1].as_str().unwrap(),
+        ));
+        let pq_key = manifest["K_pq"].as_str().unwrap();
+        let pq_key_hash = digest(&unhex::<MLDSA65_PUBLIC_KEY_BYTES>(pq_key).unwrap());
+        assert_eq!(
+            snapshot["checkpoint_mldsa_sig"],
+            sealed["checkpoint_mldsa_sig"]
+        );
+        assert!(mldsa65_verify_value(
+            pq_key,
+            &tree::pq_checkpoint_payload(&pq_key_hash, &snapshot["checkpoint"][0]),
+            snapshot["checkpoint_mldsa_sig"].as_str().unwrap(),
         ));
         let enrolled = client(&service, "/v1/redeem", Some(token), StatusCode::OK).await?;
         assert_eq!(enrolled["status"], "already-enrolled");
@@ -1873,6 +1901,116 @@ fn private_message_delete_across_active_and_archived_epochs() -> Result<()> {
             read(format!("/v1/epochs/1/mailbox?tag={mail_tag}")).await?,
             json!([])
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn migrates_legacy_db_with_mldsa_key_and_backfills_checkpoint_signatures() -> Result<()> {
+    run(async {
+        let data = DataDir::new()?;
+        let steward = SigningKey::from_bytes(&[9; 32]);
+        let service = coordinator(&data.0, &steward)?;
+        let rsa: Value =
+            serde_json::from_str(include_str!("../../proxeny-core/fixtures/rsa-pss.json"))?;
+        admin(
+            &service,
+            &steward,
+            "/v1/admin/epochs",
+            json!({
+                "epoch": 1,
+                "spki": rsa["spki"],
+                "opens": NOW - 60,
+                "closes": NOW + 60,
+                "read_token_hash": digest(&[0xab; 32]),
+            }),
+            1,
+            StatusCode::OK,
+        )
+        .await?;
+        let before_manifest = client(&service, "/v1/manifest", None, StatusCode::OK).await?;
+        let before_snapshot =
+            client(&service, "/v1/epochs/1/snapshot", None, StatusCode::OK).await?;
+
+        // Simulate a legacy coordinator database created before mldsa_seed and checkpoints.mldsa_sig.
+        drop(service);
+        let db_path = data.0.join("coordinator.sqlite");
+        let conn = storage::connect(&db_path)?;
+        conn.execute("DELETE FROM settings WHERE name = 'mldsa_seed'", [])?;
+        conn.execute(
+            "CREATE TABLE checkpoints_legacy (
+                epoch INTEGER NOT NULL REFERENCES epochs,
+                sequence INTEGER NOT NULL,
+                envelope TEXT NOT NULL,
+                PRIMARY KEY (epoch, sequence)
+            ) STRICT",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO checkpoints_legacy (epoch, sequence, envelope)
+             SELECT epoch, sequence, envelope FROM checkpoints",
+            [],
+        )?;
+        conn.execute("DROP TABLE checkpoints", [])?;
+        conn.execute("ALTER TABLE checkpoints_legacy RENAME TO checkpoints", [])?;
+        drop(conn);
+
+        let reopened = coordinator(&data.0, &steward)?;
+        let after_manifest = client(&reopened, "/v1/manifest", None, StatusCode::OK).await?;
+        assert_eq!(after_manifest["K"], before_manifest["K"]);
+        assert_eq!(after_manifest["F"], before_manifest["F"]);
+        assert_ne!(after_manifest["K_pq"], before_manifest["K_pq"]);
+        assert_ne!(after_manifest["F_pq"], before_manifest["F_pq"]);
+
+        let pq_key = after_manifest["K_pq"].as_str().unwrap();
+        let pq_fingerprint = after_manifest["F_pq"].as_str().unwrap();
+        assert!(verify_value(
+            after_manifest["K"].as_str().unwrap(),
+            &tree::pq_key_binding_payload(
+                DEPLOYMENT,
+                after_manifest["F"].as_str().unwrap(),
+                pq_fingerprint,
+            ),
+            after_manifest["pq_key_binding_sig"].as_str().unwrap(),
+        ));
+        let epoch_row = tree::Epoch {
+            epoch: 1,
+            spki: after_manifest["epochs"][0]["spki"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            key_id: after_manifest["epochs"][0]["key_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            opens: after_manifest["epochs"][0]["opens"].as_i64().unwrap(),
+            closes: after_manifest["epochs"][0]["closes"].as_i64().unwrap(),
+            fingerprint: after_manifest["epochs"][0]["fingerprint"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        };
+        assert!(mldsa65_verify_value(
+            pq_key,
+            &tree::pq_roster_payload(
+                after_manifest["F"].as_str().unwrap(),
+                pq_fingerprint,
+                Some(1),
+                "handle_required",
+                &[epoch_row],
+            ),
+            after_manifest["roster_mldsa_sig"].as_str().unwrap(),
+        ));
+
+        let after_snapshot =
+            client(&reopened, "/v1/epochs/1/snapshot", None, StatusCode::OK).await?;
+        assert_eq!(after_snapshot["checkpoint"], before_snapshot["checkpoint"]);
+        let pq_key_hash = digest(&unhex::<MLDSA65_PUBLIC_KEY_BYTES>(pq_key).unwrap());
+        assert!(mldsa65_verify_value(
+            pq_key,
+            &tree::pq_checkpoint_payload(&pq_key_hash, &after_snapshot["checkpoint"][0]),
+            after_snapshot["checkpoint_mldsa_sig"].as_str().unwrap(),
+        ));
         Ok(())
     })
 }

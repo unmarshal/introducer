@@ -6,8 +6,10 @@ import { join } from 'node:path';
 import {
   base64, claimRequest, directoryIdentity, inviteCodeHash, hashValue, digest, hex,
   HYBRID_KEM_CIPHERTEXT_BYTES, HYBRID_KEM_PUBLIC_KEY_BYTES,
-  isValidHybridKemCiphertext, isValidHybridKemPub, publicKey, randomBytes,
-  signValue, signAdminRequest, unbase64, utf8ToBytes, verifyValue,
+  isValidHybridKemCiphertext, isValidHybridKemPub, mldsa65PublicKey,
+  MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, publicKey, randomBytes,
+  signMldsa65Value, signValue, signAdminRequest, unbase64, utf8ToBytes,
+  validMldsa65PublicKey, verifyMldsa65Value, verifyValue,
 } from '../sdk/crypto.mjs';
 import { adminClient, api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
@@ -510,11 +512,110 @@ import { startStewards } from '../stewards/server.mjs';
     { ...minimal, tagline: '' }, { ...minimal, tagline: 'x'.repeat(161) },
     { ...minimal, branding: { imageAlt: 'x'.repeat(121) } }, { ...minimal, categories: ['General', 'General'] },
     { ...minimal, categories: [] }, { ...minimal, unlockMethods: null }, { ...minimal, unlockMethods: ['unknown'] },
-    { ...minimal, manifestFingerprint: '' }, { ...minimal, deploymentId: '' },
+    { ...minimal, manifestFingerprint: '' }, { ...minimal, pqManifestFingerprint: '' },
+    { ...minimal, pqManifestFingerprint: 'zz'.repeat(32) }, { ...minimal, deploymentId: '' },
     { ...minimal, directoryUrl: 'javascript:alert(1)' }]) {
     assert.throws(() => parseCommunityConfig(patch));
   }
+  const withPqPin = parseCommunityConfig({ ...minimal, pqManifestFingerprint: 'cd'.repeat(32) });
+  assert.equal(withPqPin.pqManifestFingerprint, 'cd'.repeat(32));
   assert.doesNotThrow(() => parseCommunityConfig(JSON.parse(readFileSync(new URL('../pwa/community.json', import.meta.url)))));
+
+  // Hybrid ML-DSA-65 + Ed25519 manifest and checkpoint verification (pinned, opportunistic, and legacy modes).
+  {
+    const {
+      deploymentManifest, pqDeploymentManifest, pqKeyBindingPayload, pqRosterPayload,
+      pqCheckpointPayload, signRoster, trustManifest, verifySnapshot, newEpochState, checkpointPayload,
+    } = sdk;
+    const interopSeed = new Uint8Array(32).fill(7);
+    const interopPk = mldsa65PublicKey(interopSeed);
+    assert.equal(validMldsa65PublicKey(interopPk), true);
+    assert.equal(validMldsa65PublicKey('ab'.repeat(32)), false);
+    assert.equal(digest(unhexBytes(interopPk)), 'd3a1e51ecf491b79ca7691bd269271f8d8e8d94313a6abcc6c8ae8bc34b5f9aa');
+    const interopSig = signMldsa65Value(interopSeed, ['ml-dsa-65-check']);
+    assert.equal(interopSig.length, MLDSA65_SIGNATURE_BYTES * 2);
+    assert.equal(verifyMldsa65Value(interopPk, ['ml-dsa-65-check'], interopSig), true);
+    assert.equal(verifyMldsa65Value(interopPk, ['mutated'], interopSig), false);
+
+    const edSeed = new Uint8Array(32).fill(11);
+    const mldsaSeed = new Uint8Array(32).fill(12);
+    const K = publicKey(edSeed);
+    const K_pq = mldsa65PublicKey(mldsaSeed);
+    const D = 'sample';
+    const F = hashValue(deploymentManifest(D, K));
+    const F_pq = hashValue(pqDeploymentManifest(D, K, K_pq));
+    const baseCfg = { ...minimal, deploymentId: D, manifestFingerprint: F };
+    const pqCfg = { ...baseCfg, pqManifestFingerprint: F_pq };
+    const classicalManifest = {
+      D,
+      K,
+      F,
+      active_epoch: null,
+      posting_policy: 'handle_required',
+      epochs: [],
+      roster_signature: signRoster(edSeed, F, null, []),
+    };
+    assert.equal(trustManifest(baseCfg, classicalManifest).F, F);
+    assert.throws(() => trustManifest(pqCfg, classicalManifest), /ML-DSA-65 public key/iu);
+
+    const hybridManifest = {
+      ...classicalManifest,
+      K_pq,
+      F_pq,
+      pq_key_binding_sig: signValue(edSeed, pqKeyBindingPayload(D, F, F_pq)),
+      roster_mldsa_sig: signMldsa65Value(mldsaSeed, pqRosterPayload(F, F_pq, null, 'handle_required', [])),
+    };
+    assert.equal(trustManifest(pqCfg, hybridManifest).F_pq, F_pq);
+    assert.equal(trustManifest(baseCfg, hybridManifest).F_pq, F_pq);
+    assert.throws(() => trustManifest({ ...baseCfg, pqManifestFingerprint: 'ee'.repeat(32) }, hybridManifest), /Pinned PQ/iu);
+    for (const mutated of [
+      { ...hybridManifest, pq_key_binding_sig: '00'.repeat(64) },
+      { ...hybridManifest, roster_mldsa_sig: '00'.repeat(MLDSA65_SIGNATURE_BYTES) },
+      { ...hybridManifest, posting_policy: 'allow_anonymous' },
+      (() => { const m = { ...hybridManifest }; delete m.K_pq; return m; })(),
+    ]) {
+      assert.throws(() => trustManifest(pqCfg, mutated));
+      assert.throws(() => trustManifest(baseCfg, mutated));
+    }
+
+    const epochSpki = 'ab'.repeat(422);
+    const epochObj = {
+      epoch: 1,
+      spki: epochSpki,
+      key_id: digest(unhexBytes(epochSpki)),
+      opens: 100,
+      closes: 200,
+      fingerprint: '',
+    };
+    epochObj.fingerprint = hashValue(['epoch-manifest-v2', D, '1', 'epoch-derived-v1', K, 'RSABSSA-SHA384-PSS-Deterministic', epochObj.key_id, '100', '200']);
+    const snapshotManifest = {
+      ...classicalManifest,
+      K_pq,
+      F_pq,
+      active_epoch: 1,
+      epochs: [epochObj],
+      roster_signature: signRoster(edSeed, F, 1, [epochObj]),
+      pq_key_binding_sig: signValue(edSeed, pqKeyBindingPayload(D, F, F_pq)),
+      roster_mldsa_sig: signMldsa65Value(mldsaSeed, pqRosterPayload(F, F_pq, 1, 'handle_required', [epochObj])),
+    };
+    const cpPayload = checkpointPayload(D, epochObj.fingerprint, newEpochState(epochObj.fingerprint));
+    const kPqHash = digest(unhexBytes(K_pq));
+    const snap = {
+      epoch: 1,
+      log: [],
+      members: [],
+      checkpoint: [cpPayload, signValue(edSeed, cpPayload)],
+      checkpoint_mldsa_sig: signMldsa65Value(mldsaSeed, pqCheckpointPayload(kPqHash, cpPayload)),
+    };
+    assert.equal(verifySnapshot(snapshotManifest, 1, snap, '1').count, 0);
+    assert.throws(() => verifySnapshot(snapshotManifest, 1, { ...snap, checkpoint_mldsa_sig: '00'.repeat(MLDSA65_SIGNATURE_BYTES) }, '1'), /PQ signed checkpoint/iu);
+    const strippedSnap = { ...snap };
+    delete strippedSnap.checkpoint_mldsa_sig;
+    assert.throws(() => verifySnapshot(snapshotManifest, 1, strippedSnap, '1'), /PQ signed checkpoint/iu);
+  }
+  function unhexBytes(hexStr) {
+    return Uint8Array.from(hexStr.match(/.{2}/gu).map(pair => Number.parseInt(pair, 16)));
+  }
 
   const { OnboardingMode, canGenerateNewPhrase, RedemptionCodeKind, parseRedemptionCode } = sdk;
   assert.equal(parsed.onboardingMode, OnboardingMode.Manual);
