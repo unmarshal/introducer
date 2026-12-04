@@ -1,6 +1,6 @@
 import { ed25519 } from '@noble/curves/ed25519.js';
 import {
-  derive, digest, hashValue, hex, isHex, requireValue, unhex, utf8ToBytes,
+  derive, digest, hashValue, hex, isHex, isValidHybridKemPub, requireValue, unhex, utf8ToBytes,
   validDeployment, validEpoch, validPublicKey, verifyValue,
 } from './crypto.mjs';
 
@@ -89,11 +89,16 @@ export function dmPairId(D, epoch, pkHashA, pkHashB) {
 }
 
 export const dmMessageSigValue = (
-  D, epoch, msgId, senderPersonaPk, recipientPersonaPkHash, introKemPub, introSigPub, text,
-) => [
-  'proxeny-dm-msg-v1', D, String(epoch), msgId, senderPersonaPk,
-  recipientPersonaPkHash, introKemPub, introSigPub, digest(utf8ToBytes(text)),
-];
+  D, epoch, msgId, senderPersonaPk, recipientPersonaPkHash, introKemPub, introSigPub, text, introPqKemPub,
+) => introPqKemPub === undefined
+  ? [
+    'proxeny-dm-msg-v1', D, String(epoch), msgId, senderPersonaPk,
+    recipientPersonaPkHash, introKemPub, introSigPub, digest(utf8ToBytes(text)),
+  ]
+  : [
+    'proxeny-dm-msg-v2', D, String(epoch), msgId, senderPersonaPk,
+    recipientPersonaPkHash, introKemPub, introSigPub, introPqKemPub, digest(utf8ToBytes(text)),
+  ];
 
 export function personaKemPublicKey(personaPk) {
   requireValue(validPublicKey(personaPk), 'Invalid persona public key');
@@ -105,7 +110,24 @@ export function personaKemSecretKey(personaSeed) {
   return ed25519.utils.toMontgomerySecret(personaSeed);
 }
 
-// Deterministic per-message X25519 scalar lets the sender re-derive and decrypt sent DMs on any device.
+// Deterministic 64-byte hybrid randomness (32 ML-KEM coins + 32 X25519 scalar) lets senders re-derive and decrypt sent ciphertexts on any device.
+export function deriveDmKemRand(senderPersonaSeed, D, epoch, recipientPersonaPkHash, msgId) {
+  requireValue(senderPersonaSeed instanceof Uint8Array && senderPersonaSeed.length === 32, 'Invalid persona seed');
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(recipientPersonaPkHash, 32), 'Invalid recipient persona hash');
+  requireValue(isHex(msgId, 16), 'Invalid message ID');
+  return derive(senderPersonaSeed, ['proxeny-dm-kem-rand-v2', D, String(epoch), recipientPersonaPkHash, msgId], 64);
+}
+
+export function deriveIntroMsgKemRand(ownPqSeed, D, epoch, tagHex, msgId) {
+  requireValue(ownPqSeed instanceof Uint8Array && ownPqSeed.length === 32, 'Invalid PQ seed');
+  requireValue(validDeployment(D), 'Invalid deployment ID');
+  requireValue(validEpoch(epoch), 'Invalid epoch');
+  requireValue(isHex(tagHex, 32), 'Invalid mailbox tag');
+  requireValue(isHex(msgId, 16), 'Invalid message ID');
+  return derive(ownPqSeed, ['proxeny-intro-msg-kem-rand-v2', D, String(epoch), tagHex, msgId], 64);
+}
 export function deriveDmEphemeral(senderPersonaSeed, D, epoch, recipientPersonaPkHash, msgId) {
   requireValue(senderPersonaSeed instanceof Uint8Array && senderPersonaSeed.length === 32, 'Invalid persona seed');
   requireValue(validDeployment(D), 'Invalid deployment ID');
@@ -164,6 +186,9 @@ export function verifyDirectMessage(D, epoch, expectedRecipientHash, row, payloa
     || !isHex(payload.sender_sig, 64)) {
     return { state: MessageVerificationState.Invalid, message: null };
   }
+  if (payload.intro_pq_kem_pub !== undefined && !isValidHybridKemPub(payload.intro_pq_kem_pub)) {
+    return { state: MessageVerificationState.Invalid, message: null };
+  }
   const senderHash = digest(unhex(payload.sender_persona_pk, 32));
   if (senderHash === expectedRecipientHash) {
     return { state: MessageVerificationState.Invalid, message: null };
@@ -174,7 +199,7 @@ export function verifyDirectMessage(D, epoch, expectedRecipientHash, row, payloa
   }
   const signed = dmMessageSigValue(
     D, epoch, row.msg_id, payload.sender_persona_pk, expectedRecipientHash,
-    payload.intro_kem_pub, payload.intro_sig_pub, payload.text,
+    payload.intro_kem_pub, payload.intro_sig_pub, payload.text, payload.intro_pq_kem_pub,
   );
   if (!verifyValue(payload.sender_persona_pk, signed, payload.sender_sig)) {
     return { state: MessageVerificationState.Invalid, message: null };
@@ -193,6 +218,7 @@ export function verifyDirectMessage(D, epoch, expectedRecipientHash, row, payloa
       recipient_persona_pk_hash: expectedRecipientHash,
       intro_kem_pub: payload.intro_kem_pub,
       intro_sig_pub: payload.intro_sig_pub,
+      ...(payload.intro_pq_kem_pub === undefined ? {} : { intro_pq_kem_pub: payload.intro_pq_kem_pub }),
       text: payload.text,
       created_at: row.created_at,
     },

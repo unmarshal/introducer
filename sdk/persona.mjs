@@ -1,4 +1,8 @@
-import { derive, digest, hashValue, isHex, publicKey, requireValue, unhex, utf8ToBytes, validDeployment, validPublicKey, verifyValue } from './crypto.mjs';
+import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
+import {
+  base64, derive, digest, hashValue, isHex, isValidHybridKemPub, publicKey, requireValue,
+  unhex, utf8ToBytes, validDeployment, validPublicKey, verifyValue,
+} from './crypto.mjs';
 
 export const MAX_PERSONA_SLOTS = 2;
 
@@ -64,6 +68,18 @@ export function derivePersonaKey(entropy, deploymentId, generation) {
   return { seed, persona_pk, persona_pk_hash: digest(unhex(persona_pk, 32)) };
 }
 
+export function derivePersonaDmKem(entropy, deploymentId, generation) {
+  requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
+  requireValue(Number.isSafeInteger(generation) && generation >= 0, 'Invalid persona generation');
+  const seed = derive(entropy, ['proxeny-persona-dm-kem-v1', deploymentId, String(generation)], 32);
+  try {
+    const keys = ml_kem768_x25519.keygen(seed);
+    return { dm_pq_kem_pub: base64(keys.publicKey), secretKey: keys.secretKey };
+  } finally {
+    seed.fill(0);
+  }
+}
+
 function validateLogInputs(deploymentId, handleSalt) {
   requireValue(validDeployment(deploymentId), 'Invalid deployment ID');
   requireValue(isHex(handleSalt, 32), 'Invalid handle salt');
@@ -100,8 +116,17 @@ export function parsePersonaRecord(D, handleSalt, row, payload) {
   requireValue(deriveHandleHash(D, handleSalt, handle) === row.handle_hash, 'Persona handle hash mismatch');
   requireValue(['active', 'burned', 'muted'].includes(row.status), 'Invalid persona status');
   requireValue([0, 1, false, true].includes(row.active_in_epoch), 'Invalid persona epoch membership');
-  return { persona_pk_hash: row.persona_pk_hash, persona_pk: payload.persona_pk, handle,
-    status: row.status, active_in_epoch: Boolean(row.active_in_epoch) };
+  if (payload.dm_pq_kem_pub !== undefined) {
+    requireValue(isValidHybridKemPub(payload.dm_pq_kem_pub), 'Invalid persona PQ KEM public key');
+  }
+  return {
+    persona_pk_hash: row.persona_pk_hash,
+    persona_pk: payload.persona_pk,
+    handle,
+    status: row.status,
+    active_in_epoch: Boolean(row.active_in_epoch),
+    ...(payload.dm_pq_kem_pub === undefined ? {} : { dm_pq_kem_pub: payload.dm_pq_kem_pub }),
+  };
 }
 
 export const modHideSigValue = (D, epoch, objectType, objectId, timestamp, nonce) =>
@@ -119,11 +144,16 @@ export const ResponseAttributionState = Object.freeze({
 
 // Binding post, response, intro keys and message digest prevents handle impersonation and signature transplantation.
 export const responsePersonaSigValue = (
-  D, epoch, postId, responseId, responderIntroKemPub, responderIntroSigPub, text,
-) => [
-  'proxeny-response-persona-v1', D, String(epoch), postId, responseId,
-  responderIntroKemPub, responderIntroSigPub, digest(utf8ToBytes(text)),
-];
+  D, epoch, postId, responseId, responderIntroKemPub, responderIntroSigPub, text, responderIntroPqKemPub,
+) => responderIntroPqKemPub === undefined
+  ? [
+    'proxeny-response-persona-v1', D, String(epoch), postId, responseId,
+    responderIntroKemPub, responderIntroSigPub, digest(utf8ToBytes(text)),
+  ]
+  : [
+    'proxeny-response-persona-v2', D, String(epoch), postId, responseId,
+    responderIntroKemPub, responderIntroSigPub, responderIntroPqKemPub, digest(utf8ToBytes(text)),
+  ];
 
 // Fail closed on any partial, unknown, inactive-in-epoch, or invalidly signed attribution.
 export function verifyResponsePersona(D, epoch, value, authorsByHash) {
@@ -138,6 +168,9 @@ export function verifyResponsePersona(D, epoch, value, authorsByHash) {
   if (!validPublicKey(value.persona_pk) || !isHex(value.persona_sig, 64)) {
     return { state: ResponseAttributionState.Invalid, author: null };
   }
+  if (value.responder_intro_pq_kem_pub !== undefined && !isValidHybridKemPub(value.responder_intro_pq_kem_pub)) {
+    return { state: ResponseAttributionState.Invalid, author: null };
+  }
   const personaPkHash = digest(unhex(value.persona_pk, 32));
   const persona = authorsByHash.get(personaPkHash);
   if (!persona || !persona.active_in_epoch || persona.persona_pk !== value.persona_pk) {
@@ -146,6 +179,7 @@ export function verifyResponsePersona(D, epoch, value, authorsByHash) {
   const signed = responsePersonaSigValue(
     D, epoch, value.post_id, value.response_id,
     value.responder_intro_kem_pub, value.responder_intro_sig_pub, value.text,
+    value.responder_intro_pq_kem_pub,
   );
   if (!verifyValue(value.persona_pk, signed, value.persona_sig)) {
     return { state: ResponseAttributionState.Invalid, author: null };

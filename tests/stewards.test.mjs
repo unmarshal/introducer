@@ -3,11 +3,16 @@ import { createHmac } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claimRequest, directoryIdentity, inviteCodeHash, hashValue, digest, hex, publicKey, randomBytes, signValue, signAdminRequest, utf8ToBytes, verifyValue } from '../sdk/crypto.mjs';
+import {
+  base64, claimRequest, directoryIdentity, inviteCodeHash, hashValue, digest, hex,
+  HYBRID_KEM_CIPHERTEXT_BYTES, HYBRID_KEM_PUBLIC_KEY_BYTES,
+  isValidHybridKemCiphertext, isValidHybridKemPub, publicKey, randomBytes,
+  signValue, signAdminRequest, unbase64, utf8ToBytes, verifyValue,
+} from '../sdk/crypto.mjs';
 import { adminClient, api, claimInvite, extractInviteCode, coordinatorEndpoint } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import {
-  MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
+  MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, derivePersonaDmKem, deriveHandleHash,
   derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
   personaBurnSigValue, boardPersonaSigValue, boardPersonaPayloadDigest, parsePersonaRecord,
   ResponseAttributionState, responsePersonaSigValue, verifyResponsePersona,
@@ -80,9 +85,26 @@ import { startStewards } from '../stewards/server.mjs';
     { persona_pk_hash: 'ab'.repeat(31) }, { persona_pk_hash: key.persona_pk_hash, extra: 1 }]) {
     assert.throws(() => parseMutePersonaRequest(body));
   }
+  const dmKem = derivePersonaDmKem(entropy, 'sample', 0);
+  assert(isValidHybridKemPub(dmKem.dm_pq_kem_pub));
+  assert.equal(unbase64(dmKem.dm_pq_kem_pub, HYBRID_KEM_PUBLIC_KEY_BYTES).length, HYBRID_KEM_PUBLIC_KEY_BYTES);
+  const zeroSuffixPub = base64(new Uint8Array(HYBRID_KEM_PUBLIC_KEY_BYTES).fill(1).map((v, i) => (i >= HYBRID_KEM_PUBLIC_KEY_BYTES - 32 ? 0 : v)));
+  assert.equal(isValidHybridKemPub(zeroSuffixPub), false);
+  assert.equal(isValidHybridKemPub(dmKem.dm_pq_kem_pub.slice(0, -1)), false);
+  assert.throws(() => unbase64('not valid!!', 4));
+  const validCt = 'aa'.repeat(HYBRID_KEM_CIPHERTEXT_BYTES - 32) + '11'.repeat(32);
+  const zeroCtSuffix = 'aa'.repeat(HYBRID_KEM_CIPHERTEXT_BYTES - 32) + '00'.repeat(32);
+  assert.equal(isValidHybridKemCiphertext(validCt), true);
+  assert.equal(isValidHybridKemCiphertext(zeroCtSuffix), false);
+  assert.equal(isValidHybridKemCiphertext('11'.repeat(32)), false);
+
   const row = { persona_pk_hash: key.persona_pk_hash, handle_hash: handleHash, status: 'active', active_in_epoch: 1 };
   const payload = { persona_pk: key.persona_pk, handle: first };
   assert.equal(parsePersonaRecord('sample', salt, row, payload).handle, first);
+  const pqParsed = parsePersonaRecord('sample', salt, row, { ...payload, dm_pq_kem_pub: dmKem.dm_pq_kem_pub });
+  assert.equal(pqParsed.dm_pq_kem_pub, dmKem.dm_pq_kem_pub);
+  assert.throws(() => parsePersonaRecord('sample', salt, row, { ...payload, dm_pq_kem_pub: zeroSuffixPub }));
+  dmKem.secretKey.fill(0);
   for (const changed of [{ ...row, persona_pk_hash: salt }, { ...row, handle_hash: salt },
     { ...row, status: 'unknown' }, { ...row, active_in_epoch: 2 }]) {
     assert.throws(() => parsePersonaRecord('sample', salt, changed, payload));
@@ -195,6 +217,18 @@ import { startStewards } from '../stewards/server.mjs';
   };
   assert.equal(verifyDirectMessage('sample', 2, attackerKey.persona_pk_hash, msgRow, validDm, authors).state,
     MessageVerificationState.Verified);
+  const pqDm = {
+    ...validDm,
+    intro_pq_kem_pub: dmKem.dm_pq_kem_pub,
+    sender_sig: signValue(key.seed, dmMessageSigValue(
+      'sample', 2, msgRow.msg_id, key.persona_pk, attackerKey.persona_pk_hash,
+      dmKemPub, dmSigPub, 'Direct hello.', dmKem.dm_pq_kem_pub,
+    )),
+  };
+  assert.equal(verifyDirectMessage('sample', 2, attackerKey.persona_pk_hash, msgRow, pqDm, authors).state,
+    MessageVerificationState.Verified);
+  assert.equal(verifyDirectMessage('sample', 2, attackerKey.persona_pk_hash, msgRow, { ...pqDm, intro_pq_kem_pub: zeroSuffixPub }, authors).state,
+    MessageVerificationState.Invalid);
   for (const bad of [
     { ...validDm, text: 'Forged' },
     { ...validDm, intro_kem_pub: '00'.repeat(32) },

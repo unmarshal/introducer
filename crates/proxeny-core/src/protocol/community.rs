@@ -44,11 +44,12 @@ impl ObjectKind {
         }
     }
 
-    const fn padded_size(self) -> usize {
+    const fn allowed_padded_sizes(self) -> &'static [usize] {
         match self {
-            Self::Board => 4096,
-            Self::Response => 1024,
-            Self::Comment | Self::Mailbox | Self::Poll => 2048,
+            Self::Board => &[4096, 8192],
+            Self::Response => &[1024, 4096],
+            Self::Mailbox => &[2048, 4096],
+            Self::Comment | Self::Poll => &[2048],
         }
     }
 
@@ -164,7 +165,8 @@ impl<'a> EncryptedWrite<'a> {
             ObjectKind::Response | ObjectKind::Mailbox => EnvelopeKind::Ephemeral,
             ObjectKind::Board | ObjectKind::Comment | ObjectKind::Poll => EnvelopeKind::Symmetric,
         };
-        let envelope = protocol::validate_envelope(body, kind.padded_size(), envelope_kind)?;
+        let envelope =
+            protocol::validate_envelope(body, kind.allowed_padded_sizes(), envelope_kind)?;
         let options = if matches!(kind, ObjectKind::Poll) {
             Some(
                 protocol::integer(&body["option_count"])
@@ -414,7 +416,7 @@ impl<'a> IntroDeposit<'a> {
         )?;
         let epoch = write_epoch(body)?;
         protocol::active_epoch(epoch.get(), active)?;
-        let envelope = protocol::validate_envelope(body, CONTACT_SIZE, EnvelopeKind::Ephemeral)?;
+        let envelope = protocol::validate_envelope(body, &[CONTACT_SIZE], EnvelopeKind::Ephemeral)?;
         let hid = hex_field(&body["hid"], 32, "Invalid introduction")?;
         let intro_salt = hex_field(&body["intro_salt"], 32, "Invalid introduction salt")?;
         let role = Role::parse(&body["role"])?;
@@ -590,10 +592,10 @@ impl BoardItemKind {
             Self::Comment => "proxeny-comment-delete-v1",
         }
     }
-    pub const fn padded_size(self) -> usize {
+    pub const fn allowed_padded_sizes(self) -> &'static [usize] {
         match self {
-            Self::Post => 4096,
-            Self::Comment => 2048,
+            Self::Post => &[4096, 8192],
+            Self::Comment => &[2048],
         }
     }
 }
@@ -698,7 +700,7 @@ impl<'a> BoardEditRequest<'a> {
             revision: BoardRevision::new(revision)?,
             envelope: protocol::validate_envelope(
                 body,
-                kind.padded_size(),
+                kind.allowed_padded_sizes(),
                 EnvelopeKind::Symmetric,
             )?,
             edit_pubkey,
@@ -1769,6 +1771,93 @@ mod private_message_delete_tests {
                     request: &request,
                 }),
                 Ok(PrivateMessageDeleteDecision::DeleteRow)
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_pq_envelopes_accept_legacy_and_v2_sizes_and_reject_malformed() {
+        let valid_x25519 = "11".repeat(32);
+        let valid_xwing = format!("{}{}", "aa".repeat(1088), "22".repeat(32));
+        let zero_xwing_suffix = format!("{}{}", "aa".repeat(1088), "00".repeat(32));
+
+        // Legacy and v2 ciphertext sizes for board posts, responses, mailbox messages, and personas.
+        for padded_size in [4096_usize, 8192] {
+            let body = json!({
+                "iv_hex": "ab".repeat(12),
+                "ciphertext_hex": "cd".repeat(padded_size + 16),
+            });
+            assert!(
+                protocol::validate_envelope(
+                    &body,
+                    ObjectKind::Board.allowed_padded_sizes(),
+                    EnvelopeKind::Symmetric,
+                )
+                .is_ok()
+            );
+        }
+        let intermediate = json!({
+            "iv_hex": "ab".repeat(12),
+            "ciphertext_hex": "cd".repeat(6144 + 16),
+        });
+        assert!(
+            protocol::validate_envelope(
+                &intermediate,
+                ObjectKind::Board.allowed_padded_sizes(),
+                EnvelopeKind::Symmetric,
+            )
+            .is_err()
+        );
+
+        for (ephem_pub, size) in [(&valid_x25519, 1024), (&valid_xwing, 4096)] {
+            let resp = json!({
+                "ephem_pub": ephem_pub,
+                "iv_hex": "ab".repeat(12),
+                "ciphertext_hex": "cd".repeat(size + 16),
+            });
+            assert!(
+                protocol::validate_envelope(
+                    &resp,
+                    ObjectKind::Response.allowed_padded_sizes(),
+                    EnvelopeKind::Ephemeral,
+                )
+                .is_ok()
+            );
+        }
+
+        for bad_ephem in [
+            "00".repeat(32),
+            "11".repeat(64),
+            zero_xwing_suffix,
+            "11".repeat(1121),
+        ] {
+            let mail = json!({
+                "ephem_pub": bad_ephem,
+                "iv_hex": "ab".repeat(12),
+                "ciphertext_hex": "cd".repeat(4096 + 16),
+            });
+            assert!(
+                protocol::validate_envelope(
+                    &mail,
+                    ObjectKind::Mailbox.allowed_padded_sizes(),
+                    EnvelopeKind::Ephemeral,
+                )
+                .is_err()
+            );
+        }
+
+        for size in [256_usize, 2048] {
+            let persona = json!({
+                "iv_hex": "ab".repeat(12),
+                "ciphertext_hex": "cd".repeat(size + 16),
+            });
+            assert!(
+                protocol::validate_envelope(
+                    &persona,
+                    protocol::persona::PERSONA_SIZES,
+                    EnvelopeKind::Symmetric,
+                )
+                .is_ok()
             );
         }
     }

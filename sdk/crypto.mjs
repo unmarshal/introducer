@@ -10,6 +10,10 @@ export { bytesToHex as hex, concatBytes, utf8ToBytes };
 
 export const RSA_BYTES = 384;
 export const RSA_SUITE = 'RSABSSA-SHA384-PSS-Deterministic';
+export const HYBRID_KEM_SEED_BYTES = 32;
+export const HYBRID_KEM_PUBLIC_KEY_BYTES = 1216;
+export const HYBRID_KEM_CIPHERTEXT_BYTES = 1120;
+export const HYBRID_KEM_RAND_BYTES = 64;
 
 const HASH_BYTES = 48;
 const HKDF_SALT = sha256(utf8ToBytes('introducer/hkdf/v1'));
@@ -38,6 +42,51 @@ export function isHex(value, size) {
 export function unhex(value, size) {
   requireValue(isHex(value, size), 'Invalid hex encoding');
   return hexToBytes(value);
+}
+
+export function base64(bytes) {
+  requireValue(bytes instanceof Uint8Array, 'Invalid binary value');
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+export function unbase64(value, expectedBytes) {
+  requireValue(
+    typeof value === 'string' && !/\s/u.test(value) && /^[A-Za-z0-9+/]+={0,2}$/u.test(value),
+    'Invalid base64 encoding',
+  );
+  let binary;
+  try {
+    binary = atob(value);
+  } catch {
+    throw new Error('Invalid base64 encoding');
+  }
+  requireValue(binary.length === expectedBytes, 'Invalid base64 byte length');
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  requireValue(base64(out) === value, 'Noncanonical base64 encoding');
+  return out;
+}
+
+export function isValidHybridKemPub(value) {
+  try {
+    const bytes = unbase64(value, HYBRID_KEM_PUBLIC_KEY_BYTES);
+    // X-Wing places the 32-byte X25519 public key at bytes [1184..1216].
+    return bytes.subarray(HYBRID_KEM_PUBLIC_KEY_BYTES - 32).some(byte => byte !== 0);
+  } catch {
+    return false;
+  }
+}
+
+export function isValidHybridKemCiphertext(value) {
+  if (!isHex(value, HYBRID_KEM_CIPHERTEXT_BYTES)) return false;
+  // X-Wing appends the 32-byte X25519 ephemeral public key at bytes [1088..1120].
+  return /[^0]/u.test(value.slice((HYBRID_KEM_CIPHERTEXT_BYTES - 32) * 2));
 }
 
 export function unsigned(value, max, min = 0n) {

@@ -25,7 +25,7 @@ use tokio::{net::TcpListener, sync::Semaphore, task, time};
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
-pub const BODY_LIMIT: usize = 24 * 1024;
+pub const BODY_LIMIT: usize = 32 * 1024;
 pub const ALLOWED_PUBLIC_READ_HEADERS: &str = "Content-Type, If-None-Match";
 pub const ALLOWED_READ_HEADERS: &str = "Content-Type, X-Proxeny-Read-Token, If-None-Match";
 pub const ALLOWED_ADMIN_HEADERS: &str =

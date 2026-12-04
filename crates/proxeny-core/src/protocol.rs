@@ -609,15 +609,29 @@ pub struct Envelope {
     pub ciphertext_hex: String,
 }
 
+pub const HYBRID_KEM_CIPHERTEXT_BYTES: usize = 1120;
+
 #[derive(Clone, Copy)]
 pub(crate) enum EnvelopeKind {
     Symmetric,
     Ephemeral,
 }
 
+fn is_valid_ephem_pub(raw: &str) -> bool {
+    let non_zero = |slice: &str| slice.as_bytes().iter().any(|ch| *ch != b'0');
+    if is_hex(raw, 32) {
+        return non_zero(raw);
+    }
+    if is_hex(raw, HYBRID_KEM_CIPHERTEXT_BYTES) {
+        // X-Wing appends the 32-byte X25519 ephemeral public key at bytes [1088..1120].
+        return non_zero(&raw[(1088 * 2)..]);
+    }
+    false
+}
+
 pub(crate) fn validate_envelope(
     body: &Value,
-    padded_size: usize,
+    allowed_padded_sizes: &[usize],
     kind: EnvelopeKind,
 ) -> Result<Envelope, Rejection> {
     let iv = body["iv_hex"]
@@ -626,13 +640,17 @@ pub(crate) fn validate_envelope(
         .ok_or(Rejection::bad("Invalid encrypted envelope IV"))?;
     let ciphertext = body["ciphertext_hex"]
         .as_str()
-        .filter(|s| is_hex(s, padded_size + 16))
+        .filter(|s| {
+            allowed_padded_sizes
+                .iter()
+                .any(|&size| is_hex(s, size + 16))
+        })
         .ok_or(Rejection::bad("Invalid encrypted envelope ciphertext"))?;
     let ephem_pub = match kind {
         EnvelopeKind::Ephemeral => {
             let key = body["ephem_pub"]
                 .as_str()
-                .filter(|s| is_hex(s, 32) && s.as_bytes().iter().any(|ch| *ch != b'0'))
+                .filter(|s| is_valid_ephem_pub(s))
                 .ok_or(Rejection::bad("Invalid encrypted envelope ephemeral key"))?;
             Some(key.to_owned())
         }

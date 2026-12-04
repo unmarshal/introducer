@@ -1,17 +1,23 @@
 import { x25519 } from '@noble/curves/ed25519.js';
+import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
 import {
-  canonical, derive, digest, directoryIdentity, hashValue, hex, isHex, publicKey, randomBytes, requireValue, signValue, unhex, validDeployment, validEpoch, validPublicKey,
+  base64, canonical, derive, digest, directoryIdentity, hashValue, hex,
+  HYBRID_KEM_CIPHERTEXT_BYTES, HYBRID_KEM_PUBLIC_KEY_BYTES,
+  isHex, isValidHybridKemCiphertext, isValidHybridKemPub, publicKey, randomBytes,
+  requireValue, signValue, unbase64, unhex, validDeployment, validEpoch, validPublicKey,
 } from './crypto.mjs';
 import {
-  MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, deriveHandleHash,
-  derivePersonaLogKey, personaClaimAad, personaClaimSigValue, personaActivateSigValue,
-  personaBurnSigValue, parsePersonaRecord, modHideSigValue, modMuteSigValue, modUnmuteSigValue,
-  ResponseAttributionState, responsePersonaSigValue, verifyResponsePersona,
+  MAX_PERSONA_SLOTS, normalizeHandle, rollHandle, derivePersonaKey, derivePersonaDmKem,
+  deriveHandleHash, derivePersonaLogKey, personaClaimAad, personaClaimSigValue,
+  personaActivateSigValue, personaBurnSigValue, parsePersonaRecord, modHideSigValue,
+  modMuteSigValue, modUnmuteSigValue, ResponseAttributionState, responsePersonaSigValue,
+  verifyResponsePersona,
 } from './persona.mjs';
 import {
   ConversationKind, MessageVerificationState, mailboxPayloadDigest, mailboxAad,
   responsePayloadDigest, responseDeleteSigValue, mailboxDeleteSigValue,
   deriveResponseDeleteSeed, deriveIntroMessageDeleteSeed, deriveDmDeleteSeed,
+  deriveDmKemRand, deriveIntroMsgKemRand,
   introChatTag, introMessageSigValue, deriveIntroMessageKey,
   dmInboxTag, dmPairId, dmMessageSigValue, personaKemPublicKey, personaKemSecretKey,
   deriveDmEphemeral, verifyIntroMessage, verifyDirectMessage,
@@ -37,7 +43,12 @@ export function deriveReadTokenHash(deploymentId, epoch, boardKey) {
   return digest(unhex(deriveReadToken(deploymentId, epoch, boardKey), 32));
 }
 
-// --- Fixed-size padded AES-256-GCM & ephemeral X25519 sealing ---
+// --- Fixed-size padded AES-256-GCM & hybrid PQ (X-Wing) / legacy X25519 sealing ---
+
+const KemMode = Object.freeze({
+  HybridXWing: 'xwing',
+  LegacyX25519: 'x25519',
+});
 
 export async function encryptPadded(secret, value, size, aad) {
   const encoded = canonical(value);
@@ -59,19 +70,32 @@ export async function encryptPadded(secret, value, size, aad) {
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
-export async function decryptPadded(secretOrKey, envelope, size, aad) {
+export async function decryptPadded(secretOrKey, envelope, sizeOrSizes, aad) {
+  const allowedSizes = Array.isArray(sizeOrSizes) ? sizeOrSizes : [sizeOrSizes];
+  requireValue(typeof envelope?.ciphertext_hex === 'string' && envelope.ciphertext_hex.length >= 32,
+    'Invalid encrypted package ciphertext');
+  const byteLength = envelope.ciphertext_hex.length / 2;
+  const matchedSize = allowedSizes.find(size => byteLength === size + 16);
+  requireValue(matchedSize !== undefined, 'Invalid encrypted package size');
+
   const key = secretOrKey instanceof Uint8Array
     ? await crypto.subtle.importKey('raw', secretOrKey, 'AES-GCM', false, ['decrypt'])
     : secretOrKey;
   const padded = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: unhex(envelope.iv_hex, 12), additionalData: canonical(aad) },
     key,
-    unhex(envelope.ciphertext_hex, size + 16),
+    unhex(envelope.ciphertext_hex, matchedSize + 16),
   );
 
   const length = new DataView(padded).getUint32(0);
-  requireValue(length <= size - 4, 'Invalid encrypted package length');
+  requireValue(length <= matchedSize - 4, 'Invalid encrypted package length');
   return JSON.parse(utf8Decoder.decode(new Uint8Array(padded, 4, length)));
+}
+
+function resolveKemMode(ephemPub) {
+  if (isValidHybridKemCiphertext(ephemPub)) return KemMode.HybridXWing;
+  if (isValidKemPub(ephemPub)) return KemMode.LegacyX25519;
+  return null;
 }
 
 function deriveBoxKey(secret, peerPublicHex, aad) {
@@ -80,6 +104,34 @@ function deriveBoxKey(secret, peerPublicHex, aad) {
     return derive(shared, aad, 32);
   } finally {
     shared.fill(0);
+  }
+}
+
+function encapsulateShared(peerPqKemPubB64, msgRand) {
+  const recipientPub = unbase64(peerPqKemPubB64, HYBRID_KEM_PUBLIC_KEY_BYTES);
+  const { cipherText, sharedSecret } = msgRand === undefined
+    ? ml_kem768_x25519.encapsulate(recipientPub)
+    : ml_kem768_x25519.encapsulate(recipientPub, msgRand);
+  return {
+    ephem_pub: hex(cipherText),
+    sharedSecret,
+  };
+}
+
+function decapsulateShared(secretKey, cipherTextHex) {
+  return ml_kem768_x25519.decapsulate(unhex(cipherTextHex, HYBRID_KEM_CIPHERTEXT_BYTES), secretKey);
+}
+
+async function decapsulateBox(secretKey, envelope, sizeOrSizes, context) {
+  const aad = [...context, envelope.ephem_pub];
+  const shared = decapsulateShared(secretKey, envelope.ephem_pub);
+  let key;
+  try {
+    key = derive(shared, aad, 32);
+    return await decryptPadded(key, envelope, sizeOrSizes, aad);
+  } finally {
+    shared.fill(0);
+    key?.fill(0);
   }
 }
 
@@ -99,11 +151,11 @@ async function sealBox(recipientPubHex, value, size, context) {
   }
 }
 
-async function openBox(recipientSecret, envelope, size, context) {
+async function openBox(recipientSecret, envelope, sizeOrSizes, context) {
   const aad = [...context, envelope.ephem_pub];
   const key = deriveBoxKey(recipientSecret, envelope.ephem_pub, aad);
   try {
-    return await decryptPadded(key, envelope, size, aad);
+    return await decryptPadded(key, envelope, sizeOrSizes, aad);
   } finally {
     key.fill(0);
   }
@@ -122,9 +174,24 @@ function deriveRoleKeys(entropy, D, epoch, purpose, postId, ...role) {
   };
 }
 
+function deriveHybridKemKeys(entropy, D, epoch, purpose, postId, ...role) {
+  const seed = derive(entropy, [D, purpose + '-xwing', 1, epoch, postId, ...role], 32);
+  const { publicKey: kemPk, secretKey } = ml_kem768_x25519.keygen(seed);
+  return {
+    seed,
+    secretKey,
+    kemPub: base64(kemPk),
+  };
+}
+
 function zeroizeKeys(keys) {
-  keys.kem.fill(0);
-  keys.sig.fill(0);
+  keys?.kem?.fill(0);
+  keys?.sig?.fill(0);
+}
+
+function zeroizeHybridKeys(keys) {
+  keys?.seed?.fill(0);
+  keys?.secretKey?.fill(0);
 }
 
 const ciphertextDigest = (box, size) => digest(unhex(box.ciphertext_hex, size + 16));
@@ -322,14 +389,15 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       let base = personaRecordCache.get(cacheKey);
       if (base === undefined) {
         try {
-          const payload = await decryptPadded(key, row, paddedSizes.persona,
+          const payload = await decryptPadded(key, row, [paddedSizes.persona, paddedSizes.personaPq],
             personaClaimAad(D, row.persona_pk_hash, row.handle_hash));
           const parsed = parsePersonaRecord(D, handleSalt, row, payload);
           base = {
             persona_pk_hash: parsed.persona_pk_hash,
-            handle_hash: parsed.handle_hash,
+            handle_hash: row.handle_hash,
             persona_pk: parsed.persona_pk,
             handle: parsed.handle,
+            ...(parsed.dm_pq_kem_pub === undefined ? {} : { dm_pq_kem_pub: parsed.dm_pq_kem_pub }),
           };
           personaRecordCache.set(cacheKey, base);
         } catch {
@@ -411,20 +479,32 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const next = nextPersona(await personas());
     const normalized = normalizeHandle(handle ?? next.handle);
     const key = ownPersonaKey(next);
+    const dmKem = derivePersonaDmKem(entropy, D, next.generation);
     let logKey;
     try {
       logKey = derivePersonaLogKey(D, handleSalt);
       const handle_hash = deriveHandleHash(D, handleSalt, normalized);
-      const box = await encryptPadded(logKey, { handle: normalized, persona_pk: key.persona_pk },
-        paddedSizes.persona, personaClaimAad(D, key.persona_pk_hash, handle_hash));
-      const ciphertextHash = ciphertextDigest(box, paddedSizes.persona);
+      const box = await encryptPadded(
+        logKey,
+        { handle: normalized, persona_pk: key.persona_pk, dm_pq_kem_pub: dmKem.dm_pq_kem_pub },
+        paddedSizes.personaPq,
+        personaClaimAad(D, key.persona_pk_hash, handle_hash),
+      );
+      const ciphertextHash = ciphertextDigest(box, paddedSizes.personaPq);
       const persona_sig = signValue(key.seed,
         personaClaimSigValue(D, epoch, key.persona_pk, handle_hash, ciphertextHash));
       await submitPersona('/personas/claim', { persona_pk: key.persona_pk, handle_hash, ...box, persona_sig },
         personaClaimMessage(D, epoch, key.persona_pk_hash, handle_hash, ciphertextHash), slot);
-      return { ...next, handle: normalized, status: 'active', active_in_epoch: true };
+      return {
+        ...next,
+        handle: normalized,
+        status: 'active',
+        active_in_epoch: true,
+        dm_pq_kem_pub: dmKem.dm_pq_kem_pub,
+      };
     } finally {
       key.seed.fill(0);
+      dmKem.secretKey.fill(0);
       logKey?.fill(0);
     }
   }
@@ -533,25 +613,36 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const post_id = hex(randomBytes(16));
     const reqKeys = requestKeys(post_id);
     const intro = introKeys(post_id, 'requester');
-    const payload = {
-      ...(persona ? { persona_pk: persona.persona_pk } : {}),
-      ...(parsedJob ? { job: parsedJob } : {}),
-      category: effectiveCategory,
-      title,
-      body,
-      request_kem_pub: reqKeys.kemPub,
-      request_sig_pub: reqKeys.sigPub,
-      req_intro_kem_pub: intro.kemPub,
-      req_intro_sig_pub: intro.sigPub,
-    };
-    zeroizeKeys(reqKeys);
-    zeroizeKeys(intro);
+    const reqPq = deriveHybridKemKeys(entropy, D, epoch, 'request', post_id);
+    const introPq = deriveHybridKemKeys(entropy, D, epoch, 'intro', post_id, 'requester');
+    let payload;
+    let edit_pubkey_hash;
+    try {
+      payload = {
+        ...(persona ? { persona_pk: persona.persona_pk } : {}),
+        ...(parsedJob ? { job: parsedJob } : {}),
+        category: effectiveCategory,
+        title,
+        body,
+        request_kem_pub: reqKeys.kemPub,
+        request_sig_pub: reqKeys.sigPub,
+        req_intro_kem_pub: intro.kemPub,
+        req_intro_sig_pub: intro.sigPub,
+        request_pq_kem_pub: reqPq.kemPub,
+        req_intro_pq_kem_pub: introPq.kemPub,
+      };
+      edit_pubkey_hash = editPubkeyHash(reqKeys.sigPub);
+    } finally {
+      zeroizeKeys(reqKeys);
+      zeroizeKeys(intro);
+      zeroizeHybridKeys(reqPq);
+      zeroizeHybridKeys(introPq);
+    }
 
     const box = await withBoardKey(key =>
-      encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post_id)),
+      encryptPadded(key, payload, paddedSizes.boardPq, domainTag('proxeny-board-v1', post_id)),
     );
-    const ciphertextHash = ciphertextDigest(box, paddedSizes.board);
-    const edit_pubkey_hash = editPubkeyHash(reqKeys.sigPub);
+    const ciphertextHash = ciphertextDigest(box, paddedSizes.boardPq);
     if (!persona) return submitRateLimited('/board/posts', { post_id, ...box, edit_pubkey_hash },
       'request', boardAnonV2PayloadDigest(post_id, edit_pubkey_hash, ciphertextHash));
     const key = ownPersonaKey(persona);
@@ -585,7 +676,12 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
           const cacheKey = `${targetEpoch}:${post_id}:${revision}:${row.iv_hex}:${row.ciphertext_hex}`;
           let cached = postRecordCache.get(cacheKey);
           if (cached === undefined) {
-            const post = await decryptPadded(key, row, paddedSizes.board, domainTagFor(targetEpoch, 'proxeny-board-v1', post_id));
+            const post = await decryptPadded(
+              key,
+              row,
+              [paddedSizes.board, paddedSizes.boardPq],
+              domainTagFor(targetEpoch, 'proxeny-board-v1', post_id),
+            );
             let parsedJob;
             if (post.job !== undefined) {
               try {
@@ -595,13 +691,17 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
                 continue;
               }
             }
+            const hasPqPair = post.request_pq_kem_pub !== undefined || post.req_intro_pq_kem_pub !== undefined;
+            const validPq = !hasPqPair
+              || (isValidHybridKemPub(post.request_pq_kem_pub) && isValidHybridKemPub(post.req_intro_pq_kem_pub));
             const validPost = isNonEmptyText(post.category)
               && isNonEmptyText(post.title)
               && isNonEmptyText(post.body)
               && isValidKemPub(post.request_kem_pub)
               && isValidKemPub(post.req_intro_kem_pub)
               && validPublicKey(post.request_sig_pub)
-              && validPublicKey(post.req_intro_sig_pub);
+              && validPublicKey(post.req_intro_sig_pub)
+              && validPq;
             if (!validPost) {
               postRecordCache.set(cacheKey, null);
               continue;
@@ -615,6 +715,14 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
               const intro = introKeysForEpoch(targetEpoch, post_id, 'requester');
               own = intro.kemPub === validatedPost.req_intro_kem_pub && intro.sigPub === validatedPost.req_intro_sig_pub;
               zeroizeKeys(intro);
+            }
+            if (own && hasPqPair) {
+              const reqPq = deriveHybridKemKeys(entropy, D, targetEpoch, 'request', post_id);
+              const introPq = deriveHybridKemKeys(entropy, D, targetEpoch, 'intro', post_id, 'requester');
+              own = reqPq.kemPub === validatedPost.request_pq_kem_pub
+                && introPq.kemPub === validatedPost.req_intro_pq_kem_pub;
+              zeroizeHybridKeys(reqPq);
+              zeroizeHybridKeys(introPq);
             }
             cached = { post: validatedPost, own, reqSigPubHash };
             postRecordCache.set(cacheKey, cached);
@@ -658,10 +766,15 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     }
     requireValue(isNonEmptyText(title) && isNonEmptyText(body), 'Enter a category, title and post');
     requireValue(post.own && post.editable, 'Post cannot be edited');
+    const postEpoch = post.epoch ?? epoch;
     const reqKeys = requestKeys(post.post_id);
     let intro;
+    let reqPq;
+    let introPq;
     try {
       intro = introKeys(post.post_id, 'requester');
+      reqPq = deriveHybridKemKeys(entropy, D, postEpoch, 'request', post.post_id);
+      introPq = deriveHybridKemKeys(entropy, D, postEpoch, 'intro', post.post_id, 'requester');
       // Keep the original attribution and deterministic keys: existing responses and intros remain usable.
       const payload = {
         ...(post.persona_pk ? { persona_pk: post.persona_pk } : {}),
@@ -669,18 +782,24 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         category: effectiveCategory, title, body,
         request_kem_pub: reqKeys.kemPub, request_sig_pub: reqKeys.sigPub,
         req_intro_kem_pub: intro.kemPub, req_intro_sig_pub: intro.sigPub,
+        ...(isValidHybridKemPub(post.request_pq_kem_pub)
+          ? { request_pq_kem_pub: reqPq.kemPub, req_intro_pq_kem_pub: introPq.kemPub }
+          : {}),
       };
+      const paddedSize = isValidHybridKemPub(post.request_pq_kem_pub) ? paddedSizes.boardPq : paddedSizes.board;
       const box = await withBoardKey(key =>
-        encryptPadded(key, payload, paddedSizes.board, domainTag('proxeny-board-v1', post.post_id)));
+        encryptPadded(key, payload, paddedSize, domainTag('proxeny-board-v1', post.post_id)));
       const revision = (post.revision ?? 0) + 1;
       const edit_sig = signValue(reqKeys.sig,
-        boardEditSigValue(D, epoch, post.post_id, revision, ciphertextDigest(box, paddedSizes.board)));
+        boardEditSigValue(D, epoch, post.post_id, revision, ciphertextDigest(box, paddedSize)));
       return await callCoordinator('/board/posts/edit', {
         epoch, post_id: post.post_id, revision, ...box, edit_pubkey: reqKeys.sigPub, edit_sig,
       });
     } finally {
       zeroizeKeys(reqKeys);
-      if (intro) zeroizeKeys(intro);
+      zeroizeKeys(intro);
+      zeroizeHybridKeys(reqPq);
+      zeroizeHybridKeys(introPq);
     }
   }
 
@@ -843,17 +962,21 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     if (persona) {
       requireValue(persona.status === 'active' && persona.active_in_epoch, 'Persona is not active in this epoch');
     }
-    const { post_id, request_kem_pub } = post;
+    const { post_id, request_kem_pub, request_pq_kem_pub } = post;
+    const useHybrid = isValidHybridKemPub(request_pq_kem_pub);
     const response_id = hex(randomBytes(16));
     const intro = introKeys(post_id, 'responder');
+    const introPq = useHybrid ? deriveHybridKemKeys(entropy, D, epoch, 'intro', post_id, 'responder') : null;
     const payload = {
       post_id,
       response_id,
       text: responseText,
       responder_intro_kem_pub: intro.kemPub,
       responder_intro_sig_pub: intro.sigPub,
+      ...(introPq ? { responder_intro_pq_kem_pub: introPq.kemPub } : {}),
     };
     zeroizeKeys(intro);
+    zeroizeHybridKeys(introPq);
     if (persona) {
       const key = ownPersonaKey(persona);
       try {
@@ -861,6 +984,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         payload.persona_sig = signValue(key.seed, responsePersonaSigValue(
           D, epoch, post_id, response_id,
           payload.responder_intro_kem_pub, payload.responder_intro_sig_pub, responseText,
+          payload.responder_intro_pq_kem_pub,
         ));
       } finally {
         key.seed.fill(0);
@@ -872,20 +996,28 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     let boxKey;
     let deleteSeed;
     try {
-      ephemeral = randomBytes(32);
-      const ephem_pub = hex(x25519.getPublicKey(ephemeral));
+      let ephem_pub;
+      if (useHybrid) {
+        const enc = encapsulateShared(request_pq_kem_pub);
+        ephem_pub = enc.ephem_pub;
+        shared = enc.sharedSecret;
+      } else {
+        ephemeral = randomBytes(32);
+        ephem_pub = hex(x25519.getPublicKey(ephemeral));
+        shared = x25519.getSharedSecret(ephemeral, unhex(request_kem_pub, 32));
+      }
+      const paddedSize = useHybrid ? paddedSizes.responsePq : paddedSizes.response;
       const aad = [...domainTag('proxeny-response-v1', response_id), ephem_pub];
-      shared = x25519.getSharedSecret(ephemeral, unhex(request_kem_pub, 32));
       boxKey = derive(shared, aad, 32);
       deleteSeed = deriveResponseDeleteSeed(shared, D, epoch, response_id);
       const delete_pubkey_hash = editPubkeyHash(publicKey(deleteSeed));
-      const encrypted = await encryptPadded(boxKey, payload, paddedSizes.response, aad);
+      const encrypted = await encryptPadded(boxKey, payload, paddedSize, aad);
       const box = { ephem_pub, ...encrypted };
       return await submitRateLimited(
         '/responses',
         { response_id, ...box, delete_pubkey_hash },
         'respond',
-        responsePayloadDigest(response_id, ciphertextDigest(box, paddedSizes.response), delete_pubkey_hash),
+        responsePayloadDigest(response_id, ciphertextDigest(box, paddedSize), delete_pubkey_hash),
       );
     } finally {
       ephemeral?.fill(0);
@@ -898,14 +1030,22 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   async function deleteResponse(post, response) {
     requireValue(post?.own, 'Only the post author can delete received responses');
     requireValue(response && response.post_id === post.post_id, 'Response belongs to another post');
-    requireValue(isHex(response.response_id, 16) && isValidKemPub(response.ephem_pub), 'Invalid response reference');
+    const mode = resolveKemMode(response?.ephem_pub);
+    requireValue(isHex(response?.response_id, 16) && mode !== null, 'Invalid response reference');
     const postEpoch = post.epoch ?? epoch;
     const targetEpoch = response.epoch ?? epoch;
-    const reqKeys = requestKeysFor(postEpoch, post.post_id);
+    let reqKeys;
+    let reqPq;
     let shared;
     let deleteSeed;
     try {
-      shared = x25519.getSharedSecret(reqKeys.kem, unhex(response.ephem_pub, 32));
+      if (mode === KemMode.HybridXWing) {
+        reqPq = deriveHybridKemKeys(entropy, D, postEpoch, 'request', post.post_id);
+        shared = decapsulateShared(reqPq.secretKey, response.ephem_pub);
+      } else {
+        reqKeys = requestKeysFor(postEpoch, post.post_id);
+        shared = x25519.getSharedSecret(reqKeys.kem, unhex(response.ephem_pub, 32));
+      }
       deleteSeed = deriveResponseDeleteSeed(shared, D, targetEpoch, response.response_id);
       const delete_sig = signValue(deleteSeed, responseDeleteSigValue(D, targetEpoch, response.response_id));
       return await callCoordinator('/responses/delete', {
@@ -916,6 +1056,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       });
     } finally {
       zeroizeKeys(reqKeys);
+      zeroizeHybridKeys(reqPq);
       shared?.fill(0);
       deleteSeed?.fill(0);
     }
@@ -937,11 +1078,17 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const ownPostsSig = ownPostRows.map(post => `${post.epoch ?? epoch}:${post.post_id}`).sort().join(',');
     let ownPosts;
     const ensureOwnPostKeys = () => {
-      ownPosts ??= ownPostRows.map(post => ({
-        post,
-        postEpoch: post.epoch ?? epoch,
-        keys: requestKeysFor(post.epoch ?? epoch, post.post_id),
-      }));
+      ownPosts ??= ownPostRows.map(post => {
+        const postEpoch = post.epoch ?? epoch;
+        return {
+          post,
+          postEpoch,
+          keys: requestKeysFor(postEpoch, post.post_id),
+          pqKeys: isValidHybridKemPub(post.request_pq_kem_pub)
+            ? deriveHybridKemKeys(entropy, D, postEpoch, 'request', post.post_id)
+            : null,
+        };
+      });
       return ownPosts;
     };
     const results = [];
@@ -954,19 +1101,28 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       }));
       for (const { targetEpoch, rows, authors } of epochData) {
         for (const row of rows) {
+          const mode = resolveKemMode(row.ephem_pub);
+          if (mode === null) continue;
           const cacheKey = `${targetEpoch}:${row.response_id}:${row.ephem_pub}:${row.iv_hex}:${row.ciphertext_hex}:${ownPostsSig}`;
           let value = responseTrialCache.get(cacheKey);
           if (value === undefined) {
             value = null;
-            for (const { post, postEpoch, keys } of ensureOwnPostKeys()) {
+            for (const { post, postEpoch, keys, pqKeys } of ensureOwnPostKeys()) {
               if (postEpoch > targetEpoch) continue;
+              if (mode === KemMode.HybridXWing && !pqKeys) continue;
               try {
-                const candidate = await openBox(keys.kem, row, paddedSizes.response, domainTagFor(targetEpoch, 'proxeny-response-v1', row.response_id));
+                const context = domainTagFor(targetEpoch, 'proxeny-response-v1', row.response_id);
+                const candidate = mode === KemMode.HybridXWing
+                  ? await decapsulateBox(pqKeys.secretKey, row, [paddedSizes.response, paddedSizes.responsePq], context)
+                  : await openBox(keys.kem, row, [paddedSizes.response, paddedSizes.responsePq], context);
+                const validPq = candidate.responder_intro_pq_kem_pub === undefined
+                  || isValidHybridKemPub(candidate.responder_intro_pq_kem_pub);
                 const validReply = candidate.post_id === post.post_id
                   && candidate.response_id === row.response_id
                   && isNonEmptyText(candidate.text)
                   && isValidKemPub(candidate.responder_intro_kem_pub)
-                  && validPublicKey(candidate.responder_intro_sig_pub);
+                  && validPublicKey(candidate.responder_intro_sig_pub)
+                  && validPq;
                 if (!validReply) continue;
                 value = candidate;
                 break;
@@ -994,8 +1150,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       }
     } finally {
       if (ownPosts) {
-        for (const { keys } of ownPosts) {
+        for (const { keys, pqKeys } of ownPosts) {
           zeroizeKeys(keys);
+          zeroizeHybridKeys(pqKeys);
         }
       }
     }
@@ -1007,6 +1164,17 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   const introKeysFor = intro => intro.kind === ConversationKind.Direct
     ? deriveRoleKeys(entropy, D, intro.epoch ?? epoch, 'dm-intro', intro.pair_id, intro.role)
     : introKeysForEpoch(intro.role === 'requester' ? (intro.post_epoch ?? intro.epoch ?? epoch) : (intro.epoch ?? epoch), intro.post_id, intro.role);
+
+  const introPqKeysFor = intro => intro.kind === ConversationKind.Direct
+    ? deriveHybridKemKeys(entropy, D, intro.epoch ?? epoch, 'dm-intro', intro.pair_id, intro.role)
+    : deriveHybridKemKeys(
+      entropy,
+      D,
+      intro.role === 'requester' ? (intro.post_epoch ?? intro.epoch ?? epoch) : (intro.epoch ?? epoch),
+      'intro',
+      intro.post_id,
+      intro.role,
+    );
 
   function introduction(post, response, responseEpoch) {
     const role = response ? 'requester' : 'responder';
@@ -1022,7 +1190,22 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const respKemPub = response?.responder_intro_kem_pub ?? keys.kemPub;
     zeroizeKeys(keys);
 
-    const intro_salt = hashValue(domainTagFor(introEpoch, 'intro-context-v1', post_id, req_intro_kem_pub, respKemPub));
+    const hasPq = isValidHybridKemPub(post.req_intro_pq_kem_pub)
+      && (response ? isValidHybridKemPub(response.responder_intro_pq_kem_pub) : true);
+    let peerPqKemPub;
+    let intro_salt;
+    if (hasPq) {
+      const pqKeys = deriveHybridKemKeys(entropy, D, keyEpoch, 'intro', post_id, role);
+      const respPqKemPub = response?.responder_intro_pq_kem_pub ?? pqKeys.kemPub;
+      peerPqKemPub = response ? respPqKemPub : post.req_intro_pq_kem_pub;
+      zeroizeHybridKeys(pqKeys);
+      intro_salt = hashValue(domainTagFor(
+        introEpoch, 'intro-context-v2', post_id, req_intro_kem_pub, respKemPub,
+        post.req_intro_pq_kem_pub, respPqKemPub,
+      ));
+    } else {
+      intro_salt = hashValue(domainTagFor(introEpoch, 'intro-context-v1', post_id, req_intro_kem_pub, respKemPub));
+    }
     const hid = hashValue(domainTagFor(introEpoch, 'intro-hid-v2', intro_salt, req_sig_pub, resp_sig_pub));
     return {
       kind: ConversationKind.PostIntro,
@@ -1035,6 +1218,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       req_sig_pub,
       resp_sig_pub,
       peerKemPub: response ? respKemPub : req_intro_kem_pub,
+      ...(peerPqKemPub === undefined ? {} : { peerPqKemPub }),
     };
   }
 
@@ -1051,7 +1235,22 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const respKemPub = role === 'responder' ? ownKeys.kemPub : peerIntroKeys.intro_kem_pub;
     const resp_sig_pub = role === 'responder' ? ownKeys.sigPub : peerIntroKeys.intro_sig_pub;
     zeroizeKeys(ownKeys);
-    const intro_salt = hashValue(domainTagFor(introEpoch, 'intro-context-v1', pairId, reqKemPub, respKemPub));
+
+    const hasPq = isValidHybridKemPub(peerIntroKeys?.intro_pq_kem_pub);
+    let peerPqKemPub;
+    let intro_salt;
+    if (hasPq) {
+      const ownPq = deriveHybridKemKeys(entropy, D, introEpoch, 'dm-intro', pairId, role);
+      const reqPqKemPub = role === 'requester' ? ownPq.kemPub : peerIntroKeys.intro_pq_kem_pub;
+      const respPqKemPub = role === 'responder' ? ownPq.kemPub : peerIntroKeys.intro_pq_kem_pub;
+      peerPqKemPub = peerIntroKeys.intro_pq_kem_pub;
+      zeroizeHybridKeys(ownPq);
+      intro_salt = hashValue(domainTagFor(
+        introEpoch, 'intro-context-v2', pairId, reqKemPub, respKemPub, reqPqKemPub, respPqKemPub,
+      ));
+    } else {
+      intro_salt = hashValue(domainTagFor(introEpoch, 'intro-context-v1', pairId, reqKemPub, respKemPub));
+    }
     const hid = hashValue(domainTagFor(introEpoch, 'intro-hid-v2', intro_salt, req_sig_pub, resp_sig_pub));
     return {
       kind: ConversationKind.Direct,
@@ -1063,14 +1262,29 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       req_sig_pub,
       resp_sig_pub,
       peerKemPub: peerIntroKeys.intro_kem_pub,
+      ...(peerPqKemPub === undefined ? {} : { peerPqKemPub }),
     };
   }
 
   async function deposit(intro, contact) {
     requireValue(isNonEmptyText(contact), 'Enter the contact details you want to share');
     const introEpoch = intro.epoch ?? epoch;
-    const { hid, intro_salt, role, req_sig_pub, resp_sig_pub, peerKemPub } = intro;
-    const box = await sealBox(peerKemPub, { contact }, paddedSizes.contact, introContextFor(introEpoch, hid, role));
+    const { hid, intro_salt, role, req_sig_pub, resp_sig_pub, peerKemPub, peerPqKemPub } = intro;
+    let box;
+    if (isValidHybridKemPub(peerPqKemPub)) {
+      const enc = encapsulateShared(peerPqKemPub);
+      const aad = [...introContextFor(introEpoch, hid, role), enc.ephem_pub];
+      let boxKey;
+      try {
+        boxKey = derive(enc.sharedSecret, aad, 32);
+        box = { ephem_pub: enc.ephem_pub, ...(await encryptPadded(boxKey, { contact }, paddedSizes.contact, aad)) };
+      } finally {
+        enc.sharedSecret.fill(0);
+        boxKey?.fill(0);
+      }
+    } else {
+      box = await sealBox(peerKemPub, { contact }, paddedSizes.contact, introContextFor(introEpoch, hid, role));
+    }
     const pkg_hash = packageHash(box);
 
     const keys = introKeysFor(intro);
@@ -1101,14 +1315,21 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       'A committed contact package is unavailable',
     );
 
-    const keys = introKeysFor(intro);
+    const mode = resolveKemMode(pkg.ephem_pub);
+    requireValue(mode !== null, 'Invalid contact package ephemeral key');
+    const peerRole = fromRequester ? 'requester' : 'responder';
+    const context = introContextFor(introEpoch, hid, peerRole);
+    let keys;
+    let pqKeys;
     try {
-      const peerRole = fromRequester ? 'requester' : 'responder';
-      const value = await openBox(keys.kem, pkg, paddedSizes.contact, introContextFor(introEpoch, hid, peerRole));
+      const value = mode === KemMode.HybridXWing
+        ? await decapsulateBox((pqKeys = introPqKeysFor(intro)).secretKey, pkg, paddedSizes.contact, context)
+        : await openBox((keys = introKeysFor(intro)).kem, pkg, paddedSizes.contact, context);
       requireValue(isNonEmptyText(value.contact), 'Invalid contact package');
       return value.contact;
     } finally {
       zeroizeKeys(keys);
+      zeroizeHybridKeys(pqKeys);
     }
   }
 
@@ -1127,21 +1348,34 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     requireValue(introEpoch === epoch, 'Archived conversations are read-only');
     const tag_hex = introChatTag(D, introEpoch, intro.hid);
     const msg_id = hex(randomBytes(16));
-    const ephem = randomBytes(32);
+    const useHybrid = isValidHybridKemPub(intro.peerPqKemPub);
     const keys = introKeysFor(intro);
+    const pqKeys = useHybrid ? introPqKeysFor(intro) : null;
+    let ephem;
+    let msgRand;
     let shared;
     let msgKey;
     let deleteSeed;
     try {
-      const ephem_pub = hex(x25519.getPublicKey(ephem));
-      shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
+      let ephem_pub;
+      if (useHybrid) {
+        msgRand = deriveIntroMsgKemRand(pqKeys.seed, D, introEpoch, tag_hex, msg_id);
+        const enc = encapsulateShared(intro.peerPqKemPub, msgRand);
+        ephem_pub = enc.ephem_pub;
+        shared = enc.sharedSecret;
+      } else {
+        ephem = randomBytes(32);
+        ephem_pub = hex(x25519.getPublicKey(ephem));
+        shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
+      }
+      const paddedSize = useHybrid ? paddedSizes.mailboxPq : paddedSizes.mailbox;
       msgKey = deriveIntroMessageKey(shared, D, introEpoch, tag_hex, msg_id, ephem_pub);
       deleteSeed = deriveIntroMessageDeleteSeed(shared, D, introEpoch, tag_hex, msg_id, ephem_pub);
       const delete_pubkey_hash = editPubkeyHash(publicKey(deleteSeed));
       const sender_sig = signValue(keys.sig, introMessageSigValue(D, introEpoch, intro.hid, msg_id, intro.role, cleanText));
       const payload = { kind: ConversationKind.PostIntro, hid: intro.hid, msg_id, role: intro.role, text: cleanText, sender_sig };
       const aad = mailboxAad(D, introEpoch, msg_id, tag_hex, ephem_pub);
-      const encrypted = await encryptPadded(msgKey, payload, paddedSizes.mailbox, aad);
+      const encrypted = await encryptPadded(msgKey, payload, paddedSize, aad);
       const box = { ephem_pub, ...encrypted };
       return await submitRateLimited(
         '/mailbox',
@@ -1150,11 +1384,33 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         mailboxPayloadDigest(msg_id, tag_hex, box, delete_pubkey_hash),
       );
     } finally {
-      ephem.fill(0);
+      ephem?.fill(0);
+      msgRand?.fill(0);
       zeroizeKeys(keys);
+      zeroizeHybridKeys(pqKeys);
       shared?.fill(0);
       msgKey?.fill(0);
       deleteSeed?.fill(0);
+    }
+  }
+
+  function recoverIntroMessageShared(intro, introEpoch, tag_hex, msg_id, ephem_pub, mode, legacyShared, pqKeys) {
+    if (mode === KemMode.LegacyX25519) return { shared: legacyShared, ownedSecret: false };
+    if (!pqKeys) return { shared: null, ownedSecret: false };
+    if (isValidHybridKemPub(intro.peerPqKemPub)) {
+      const msgRand = deriveIntroMsgKemRand(pqKeys.seed, D, introEpoch, tag_hex, msg_id);
+      try {
+        const enc = encapsulateShared(intro.peerPqKemPub, msgRand);
+        if (enc.ephem_pub === ephem_pub) return { shared: enc.sharedSecret, ownedSecret: true };
+        enc.sharedSecret.fill(0);
+      } finally {
+        msgRand.fill(0);
+      }
+    }
+    try {
+      return { shared: decapsulateShared(pqKeys.secretKey, ephem_pub), ownedSecret: true };
+    } catch {
+      return { shared: null, ownedSecret: false };
     }
   }
 
@@ -1163,16 +1419,22 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const tag_hex = introChatTag(D, introEpoch, intro.hid);
     const rows = await mailboxFor(introEpoch, tag_hex);
     const keys = introKeysFor(intro);
-    let shared;
+    const pqKeys = isValidHybridKemPub(intro.peerPqKemPub) ? introPqKeysFor(intro) : null;
+    let legacyShared;
     const messages = [];
     try {
-      shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
+      legacyShared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
       for (const row of rows) {
-        if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
-        const msgKey = deriveIntroMessageKey(shared, D, introEpoch, tag_hex, row.msg_id, row.ephem_pub);
+        const mode = resolveKemMode(row.ephem_pub);
+        if (!isHex(row.msg_id, 16) || mode === null) continue;
+        const recovered = recoverIntroMessageShared(
+          intro, introEpoch, tag_hex, row.msg_id, row.ephem_pub, mode, legacyShared, pqKeys,
+        );
+        if (!recovered.shared) continue;
+        const msgKey = deriveIntroMessageKey(recovered.shared, D, introEpoch, tag_hex, row.msg_id, row.ephem_pub);
         try {
           const aad = mailboxAad(D, introEpoch, row.msg_id, tag_hex, row.ephem_pub);
-          const payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+          const payload = await decryptPadded(msgKey, row, [paddedSizes.mailbox, paddedSizes.mailboxPq], aad);
           const verified = verifyIntroMessage(D, introEpoch, intro, row, payload);
           if (verified.state === MessageVerificationState.Verified) {
             messages.push({
@@ -1187,25 +1449,38 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
           // Drop undecryptable or forged mailbox rows fail-closed.
         } finally {
           msgKey.fill(0);
+          if (recovered.ownedSecret) recovered.shared.fill(0);
         }
       }
     } finally {
       zeroizeKeys(keys);
-      shared?.fill(0);
+      zeroizeHybridKeys(pqKeys);
+      legacyShared?.fill(0);
     }
     return messages.sort((left, right) => left.created_at - right.created_at || left.msg_id.localeCompare(right.msg_id));
   }
 
   async function deleteIntroMessage(intro, message) {
-    requireValue(intro && isHex(message?.msg_id, 16) && isValidKemPub(message?.ephem_pub), 'Invalid intro message reference');
+    const mode = resolveKemMode(message?.ephem_pub);
+    requireValue(intro && isHex(message?.msg_id, 16) && mode !== null, 'Invalid intro message reference');
     const msgEpoch = message.epoch ?? intro.epoch ?? epoch;
     const tag_hex = message.tag_hex ?? introChatTag(D, msgEpoch, intro.hid);
-    const keys = introKeysFor(intro);
-    let shared;
+    const keys = mode === KemMode.LegacyX25519 ? introKeysFor(intro) : null;
+    const pqKeys = mode === KemMode.HybridXWing ? introPqKeysFor(intro) : null;
+    let legacyShared;
+    let recovered = { shared: null, ownedSecret: false };
     let deleteSeed;
     try {
-      shared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
-      deleteSeed = deriveIntroMessageDeleteSeed(shared, D, msgEpoch, tag_hex, message.msg_id, message.ephem_pub);
+      if (mode === KemMode.LegacyX25519) {
+        legacyShared = x25519.getSharedSecret(keys.kem, unhex(intro.peerKemPub, 32));
+      }
+      recovered = recoverIntroMessageShared(
+        intro, msgEpoch, tag_hex, message.msg_id, message.ephem_pub, mode, legacyShared, pqKeys,
+      );
+      requireValue(recovered.shared instanceof Uint8Array, 'Unable to derive intro message delete key');
+      deleteSeed = deriveIntroMessageDeleteSeed(
+        recovered.shared, D, msgEpoch, tag_hex, message.msg_id, message.ephem_pub,
+      );
       const delete_sig = signValue(deleteSeed, mailboxDeleteSigValue(D, msgEpoch, message.msg_id));
       return await callCoordinator('/mailbox/delete', {
         epoch: msgEpoch,
@@ -1215,7 +1490,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       });
     } finally {
       zeroizeKeys(keys);
-      shared?.fill(0);
+      zeroizeHybridKeys(pqKeys);
+      legacyShared?.fill(0);
+      if (recovered.ownedSecret) recovered.shared?.fill(0);
       deleteSeed?.fill(0);
     }
   }
@@ -1232,27 +1509,41 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     const { pairId, first } = dmPairId(D, epoch, ownPersona.persona_pk_hash, recipientPersona.persona_pk_hash);
     const role = ownPersona.persona_pk_hash === first ? 'requester' : 'responder';
     const dmIntro = deriveRoleKeys(entropy, D, epoch, 'dm-intro', pairId, role);
+    const dmIntroPq = deriveHybridKemKeys(entropy, D, epoch, 'dm-intro', pairId, role);
     const intro_kem_pub = dmIntro.kemPub;
     const intro_sig_pub = dmIntro.sigPub;
+    const intro_pq_kem_pub = dmIntroPq.kemPub;
     zeroizeKeys(dmIntro);
+    zeroizeHybridKeys(dmIntroPq);
 
+    const useHybrid = isValidHybridKemPub(recipientPersona.dm_pq_kem_pub);
     const msg_id = hex(randomBytes(16));
     const tag_hex = dmInboxTag(D, epoch, recipientPersona.persona_pk_hash);
     const key = ownPersonaKey(ownPersona);
     let ephem;
+    let msgRand;
     let shared;
     let msgKey;
     let deleteSeed;
     try {
-      ephem = deriveDmEphemeral(key.seed, D, epoch, recipientPersona.persona_pk_hash, msg_id);
-      const ephem_pub = hex(x25519.getPublicKey(ephem));
+      let ephem_pub;
+      if (useHybrid) {
+        msgRand = deriveDmKemRand(key.seed, D, epoch, recipientPersona.persona_pk_hash, msg_id);
+        const enc = encapsulateShared(recipientPersona.dm_pq_kem_pub, msgRand);
+        ephem_pub = enc.ephem_pub;
+        shared = enc.sharedSecret;
+      } else {
+        ephem = deriveDmEphemeral(key.seed, D, epoch, recipientPersona.persona_pk_hash, msg_id);
+        ephem_pub = hex(x25519.getPublicKey(ephem));
+        shared = x25519.getSharedSecret(ephem, unhex(personaKemPublicKey(recipientPersona.persona_pk), 32));
+      }
       const aad = mailboxAad(D, epoch, msg_id, tag_hex, ephem_pub);
-      shared = x25519.getSharedSecret(ephem, unhex(personaKemPublicKey(recipientPersona.persona_pk), 32));
       msgKey = derive(shared, aad, 32);
       deleteSeed = deriveDmDeleteSeed(shared, D, epoch, tag_hex, msg_id, ephem_pub);
       const delete_pubkey_hash = editPubkeyHash(publicKey(deleteSeed));
       const sender_sig = signValue(key.seed, dmMessageSigValue(
-        D, epoch, msg_id, key.persona_pk, recipientPersona.persona_pk_hash, intro_kem_pub, intro_sig_pub, cleanText,
+        D, epoch, msg_id, key.persona_pk, recipientPersona.persona_pk_hash,
+        intro_kem_pub, intro_sig_pub, cleanText, intro_pq_kem_pub,
       ));
       const payload = {
         kind: ConversationKind.Direct,
@@ -1261,10 +1552,11 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         recipient_persona_pk_hash: recipientPersona.persona_pk_hash,
         intro_kem_pub,
         intro_sig_pub,
+        intro_pq_kem_pub,
         text: cleanText,
         sender_sig,
       };
-      const encrypted = await encryptPadded(msgKey, payload, paddedSizes.mailbox, aad);
+      const encrypted = await encryptPadded(msgKey, payload, paddedSizes.mailboxPq, aad);
       const box = { ephem_pub, ...encrypted };
       return await submitRateLimited(
         '/mailbox',
@@ -1275,6 +1567,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     } finally {
       key.seed.fill(0);
       ephem?.fill(0);
+      msgRand?.fill(0);
       shared?.fill(0);
       msgKey?.fill(0);
       deleteSeed?.fill(0);
@@ -1310,6 +1603,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
     for (const me of ownCandidates) {
       const meKey = ownPersonaKey(me);
       const meKemPriv = personaKemSecretKey(meKey.seed);
+      const mePqKem = derivePersonaDmKem(entropy, D, me.generation);
       try {
         const discoveredPeers = new Set(peerHashes.filter(hash => isHex(hash, 32) && hash !== me.persona_pk_hash));
         const incomingBatches = await Promise.all(orderedEpochs.map(async targetEpoch => {
@@ -1320,18 +1614,26 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         for (const { targetEpoch, incomingTag, incomingRows } of incomingBatches) {
           const epochAuthors = authorsByEpoch.get(targetEpoch);
           for (const row of incomingRows) {
-            if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
+            const mode = resolveKemMode(row.ephem_pub);
+            if (!isHex(row.msg_id, 16) || mode === null) continue;
             const cacheKey = `in:${targetEpoch}:${me.persona_pk_hash}:${row.msg_id}:${row.ephem_pub}:${row.iv_hex}:${row.ciphertext_hex}`;
             let payload = dmDecryptCache.get(cacheKey);
             if (payload === undefined) {
               const aad = mailboxAad(D, targetEpoch, row.msg_id, incomingTag, row.ephem_pub);
+              let shared;
               let msgKey;
               try {
-                msgKey = deriveBoxKey(meKemPriv, row.ephem_pub, aad);
-                payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+                if (mode === KemMode.HybridXWing) {
+                  shared = decapsulateShared(mePqKem.secretKey, row.ephem_pub);
+                  msgKey = derive(shared, aad, 32);
+                } else {
+                  msgKey = deriveBoxKey(meKemPriv, row.ephem_pub, aad);
+                }
+                payload = await decryptPadded(msgKey, row, [paddedSizes.mailbox, paddedSizes.mailboxPq], aad);
               } catch {
                 payload = null;
               } finally {
+                shared?.fill(0);
                 msgKey?.fill(0);
               }
               dmDecryptCache.set(cacheKey, payload);
@@ -1356,6 +1658,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
                 epoch: targetEpoch,
                 intro_kem_pub: verified.message.intro_kem_pub,
                 intro_sig_pub: verified.message.intro_sig_pub,
+                ...(verified.message.intro_pq_kem_pub === undefined
+                  ? {}
+                  : { intro_pq_kem_pub: verified.message.intro_pq_kem_pub }),
               };
             }
           }
@@ -1375,24 +1680,43 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
         for (const { peerHash, peer, peerKemPub, targetEpoch, peerTag, peerRows } of outgoingBatches) {
           const epochAuthors = authorsByEpoch.get(targetEpoch);
           for (const row of peerRows) {
-            if (!isHex(row.msg_id, 16) || !isValidKemPub(row.ephem_pub)) continue;
+            const mode = resolveKemMode(row.ephem_pub);
+            if (!isHex(row.msg_id, 16) || mode === null) continue;
+            if (mode === KemMode.HybridXWing && !isValidHybridKemPub(peer.dm_pq_kem_pub)) continue;
             const cacheKey = `out:${targetEpoch}:${me.persona_pk_hash}:${peerHash}:${row.msg_id}:${row.ephem_pub}:${row.iv_hex}:${row.ciphertext_hex}`;
             let payload = dmDecryptCache.get(cacheKey);
             if (payload === undefined) {
-              const ephem = deriveDmEphemeral(meKey.seed, D, targetEpoch, peerHash, row.msg_id);
+              let ephem;
+              let msgRand;
+              let shared;
               let msgKey;
               try {
-                if (hex(x25519.getPublicKey(ephem)) !== row.ephem_pub) {
-                  payload = null;
+                const aad = mailboxAad(D, targetEpoch, row.msg_id, peerTag, row.ephem_pub);
+                if (mode === KemMode.HybridXWing) {
+                  msgRand = deriveDmKemRand(meKey.seed, D, targetEpoch, peerHash, row.msg_id);
+                  const enc = encapsulateShared(peer.dm_pq_kem_pub, msgRand);
+                  shared = enc.sharedSecret;
+                  if (enc.ephem_pub !== row.ephem_pub) {
+                    payload = null;
+                  } else {
+                    msgKey = derive(shared, aad, 32);
+                    payload = await decryptPadded(msgKey, row, [paddedSizes.mailbox, paddedSizes.mailboxPq], aad);
+                  }
                 } else {
-                  const aad = mailboxAad(D, targetEpoch, row.msg_id, peerTag, row.ephem_pub);
-                  msgKey = deriveBoxKey(ephem, peerKemPub, aad);
-                  payload = await decryptPadded(msgKey, row, paddedSizes.mailbox, aad);
+                  ephem = deriveDmEphemeral(meKey.seed, D, targetEpoch, peerHash, row.msg_id);
+                  if (hex(x25519.getPublicKey(ephem)) !== row.ephem_pub) {
+                    payload = null;
+                  } else {
+                    msgKey = deriveBoxKey(ephem, peerKemPub, aad);
+                    payload = await decryptPadded(msgKey, row, [paddedSizes.mailbox, paddedSizes.mailboxPq], aad);
+                  }
                 }
               } catch {
                 payload = null;
               } finally {
-                ephem.fill(0);
+                ephem?.fill(0);
+                msgRand?.fill(0);
+                shared?.fill(0);
                 msgKey?.fill(0);
               }
               dmDecryptCache.set(cacheKey, payload);
@@ -1414,6 +1738,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       } finally {
         meKey.seed.fill(0);
         meKemPriv.fill(0);
+        mePqKem.secretKey.fill(0);
       }
     }
 
@@ -1435,6 +1760,7 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
             persona_pk_hash: thread.peer.persona_pk_hash,
             active_in_epoch: thread.peer.active_in_epoch,
             own: thread.peer.own,
+            ...(thread.peer.dm_pq_kem_pub === undefined ? {} : { dm_pq_kem_pub: thread.peer.dm_pq_kem_pub }),
           },
           messages: thread.messages,
           intro,
@@ -1444,22 +1770,39 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
   }
 
   async function deleteDirectMessage(ownPersona, peerPersona, message) {
+    const mode = resolveKemMode(message?.ephem_pub);
     requireValue(ownPersona?.own, 'Own persona is required');
     requireValue(peerPersona && validPublicKey(peerPersona.persona_pk), 'Peer persona is required');
-    requireValue(isHex(message?.msg_id, 16) && isValidKemPub(message?.ephem_pub), 'Invalid direct message reference');
+    requireValue(isHex(message?.msg_id, 16) && mode !== null, 'Invalid direct message reference');
     const msgEpoch = message.epoch ?? epoch;
+    const isSender = message.sender?.persona_pk_hash
+      ? message.sender.persona_pk_hash === ownPersona.persona_pk_hash
+      : Boolean(message.own);
     const tag_hex = message.tag_hex ?? dmInboxTag(
       D,
       msgEpoch,
-      message.own ? peerPersona.persona_pk_hash : ownPersona.persona_pk_hash,
+      isSender ? peerPersona.persona_pk_hash : ownPersona.persona_pk_hash,
     );
     const meKey = ownPersonaKey(ownPersona);
+    let mePqKem;
     let ephem;
+    let msgRand;
     let meKemPriv;
     let shared;
     let deleteSeed;
     try {
-      if (message.own) {
+      if (mode === KemMode.HybridXWing) {
+        if (isSender) {
+          requireValue(isValidHybridKemPub(peerPersona.dm_pq_kem_pub), 'Peer PQ DM key unavailable');
+          msgRand = deriveDmKemRand(meKey.seed, D, msgEpoch, peerPersona.persona_pk_hash, message.msg_id);
+          const enc = encapsulateShared(peerPersona.dm_pq_kem_pub, msgRand);
+          shared = enc.sharedSecret;
+          requireValue(enc.ephem_pub === message.ephem_pub, 'Sent DM key mismatch');
+        } else {
+          mePqKem = derivePersonaDmKem(entropy, D, ownPersona.generation);
+          shared = decapsulateShared(mePqKem.secretKey, message.ephem_pub);
+        }
+      } else if (isSender) {
         ephem = deriveDmEphemeral(meKey.seed, D, msgEpoch, peerPersona.persona_pk_hash, message.msg_id);
         shared = x25519.getSharedSecret(ephem, unhex(personaKemPublicKey(peerPersona.persona_pk), 32));
       } else {
@@ -1476,7 +1819,9 @@ export function communityClient(config, manifest, entropy, boardKey, fetcher, {
       });
     } finally {
       meKey.seed.fill(0);
+      mePqKem?.secretKey?.fill(0);
       ephem?.fill(0);
+      msgRand?.fill(0);
       meKemPriv?.fill(0);
       shared?.fill(0);
       deleteSeed?.fill(0);

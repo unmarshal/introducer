@@ -15,7 +15,7 @@ use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use proxeny_coordinator::{
     http::{self, App, Config},
-    storage,
+    storage, transport,
 };
 use proxeny_core::{
     crypto::{digest, hash_value, public_key, sign_value, verify_value},
@@ -208,7 +208,7 @@ fn serves_a_persistent_signed_manifest_with_split_cors() -> Result<()> {
             .call(
                 request(Method::POST, "/v1/redeem", CLIENT)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(vec![b'a'; 24 * 1024 + 1]))?,
+                    .body(Body::from(vec![b'a'; transport::BODY_LIMIT + 1]))?,
             )
             .await?;
         json_response(response, StatusCode::PAYLOAD_TOO_LARGE).await?;
@@ -598,7 +598,7 @@ fn gates_community_reads_and_keeps_public_audits_open() -> Result<()> {
             assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
             assert_eq!(
                 preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
-                proxeny_coordinator::transport::ALLOWED_READ_HEADERS
+                transport::ALLOWED_READ_HEADERS
             );
             assert_eq!(
                 preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
@@ -641,7 +641,7 @@ fn gates_community_reads_and_keeps_public_audits_open() -> Result<()> {
             assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
             assert_eq!(
                 preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
-                proxeny_coordinator::transport::ALLOWED_PUBLIC_READ_HEADERS
+                transport::ALLOWED_PUBLIC_READ_HEADERS
             );
         }
         Ok(())

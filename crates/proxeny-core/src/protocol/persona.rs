@@ -8,6 +8,8 @@ use crate::{
 
 pub const MAX_PERSONA_SLOTS: usize = 2;
 pub const PERSONA_SIZE: usize = 256;
+pub const PERSONA_PQ_SIZE: usize = 2048;
+pub const PERSONA_SIZES: &[usize] = &[PERSONA_SIZE, PERSONA_PQ_SIZE];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PersonaStatus {
@@ -168,7 +170,7 @@ impl<'a> PersonaClaim<'a> {
         let persona_pk_hash = PersonaPkHash::from_key(&key);
         let handle_hash =
             HandleHash::parse(protocol::text(&body["handle_hash"], "Invalid handle hash")?)?;
-        let envelope = protocol::validate_envelope(body, PERSONA_SIZE, EnvelopeKind::Symmetric)?;
+        let envelope = protocol::validate_envelope(body, PERSONA_SIZES, EnvelopeKind::Symmetric)?;
         let ciphertext_digest =
             digest(&hex::decode(&envelope.ciphertext_hex).expect("validated envelope"));
         verify_signature(

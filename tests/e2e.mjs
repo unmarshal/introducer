@@ -705,6 +705,8 @@ try {
   assert(!Object.hasOwn(responseRequest, 'post_id'));
   const [responseRow] = await coordinator('epochs/1/responses');
   assert.equal(responseRow.response_id, response_id);
+  assert.equal(responseRow.ephem_pub.length, 1120 * 2);
+  assert.equal(responseRow.ciphertext_hex.length, (paddedSizes.responsePq + 16) * 2);
   assert(!Object.hasOwn(responseRow, 'post_id'));
   assert(!JSON.stringify(responseRow).includes(post_id));
   assert(!Object.hasOwn(coord.query('SELECT * FROM responses'), 'post_id'));
@@ -723,7 +725,10 @@ try {
   assert.equal(alicePost.body, editedFields.body);
   assert.equal(alicePost.revision, 1);
   assert(Number.isInteger(alicePost.updated_at));
-  for (const field of ['request_kem_pub', 'request_sig_pub', 'req_intro_kem_pub', 'req_intro_sig_pub']) {
+  for (const field of [
+    'request_kem_pub', 'request_sig_pub', 'req_intro_kem_pub', 'req_intro_sig_pub',
+    'request_pq_kem_pub', 'req_intro_pq_kem_pub',
+  ]) {
     assert.equal(alicePost[field], originalPost[field]);
   }
   assert.deepEqual(await aliceCommunity.responses([alicePost]), [response]);
@@ -732,6 +737,7 @@ try {
   const requester = aliceCommunity.introduction(alicePost, response);
   const responder = bobCommunity.introduction(bobPost);
   assert.equal(requester.hid, responder.hid);
+  assert(requester.peerPqKemPub && responder.peerPqKemPub);
   const introMsg1 = 'Before we exchange emails, does Wednesday afternoon work?';
   const introMsg2 = 'Wednesday 3pm works great, ready to swap contacts.';
   communitySecrets.push(introMsg1, introMsg2);
@@ -739,6 +745,7 @@ try {
   await bobCommunity.sendIntroMessage(responder, introMsg2);
   const aliceIntroMsgs = await aliceCommunity.introMessages(requester);
   const bobIntroMsgs = await bobCommunity.introMessages(responder);
+  assert(aliceIntroMsgs.every(m => m.ephem_pub.length === 1120 * 2));
   assert.deepEqual(new Set(aliceIntroMsgs.map(m => `${m.own}:${m.text}`)), new Set([`true:${introMsg1}`, `false:${introMsg2}`]));
   assert.deepEqual(new Set(bobIntroMsgs.map(m => `${m.own}:${m.text}`)), new Set([`false:${introMsg1}`, `true:${introMsg2}`]));
   const contacts = ['alice@example.com', 'bob@example.com'];
@@ -802,6 +809,8 @@ try {
   assert.equal((await bobCommunity.accept(responder, halfAccept)).committed, 1);
   const committed = await aliceCommunity.status(requester);
   assert.equal(committed.committed, 1);
+  assert.equal(committed.req_package.ephem_pub.length, 1120 * 2);
+  assert.equal(committed.resp_package.ephem_pub.length, 1120 * 2);
   assert.equal(await aliceCommunity.reveal(requester, committed), contacts[1]);
   assert.equal(await bobCommunity.reveal(responder, committed), contacts[0]);
   privacy();
@@ -1011,6 +1020,8 @@ try {
   // Alice recovers both her own sent DM and Bob's reply purely from her recovery phrase (no peerHashes cache).
   const [aliceDmThread] = await alicePersonas.directMessages();
   const [bobDmThread] = await bobPersonas.directMessages();
+  assert(aliceDmThread.messages.every(m => m.ephem_pub.length === 1120 * 2));
+  assert(aliceDmThread.intro.peerPqKemPub && bobDmThread.intro.peerPqKemPub);
   assert.deepEqual(new Set(aliceDmThread.messages.map(m => `${m.own}:${m.text}`)), new Set([`true:${dmText1}`, `false:${dmText2}`]));
   assert.deepEqual(new Set(bobDmThread.messages.map(m => `${m.own}:${m.text}`)), new Set([`false:${dmText1}`, `true:${dmText2}`]));
   assert.equal(aliceDmThread.intro.hid, bobDmThread.intro.hid);
