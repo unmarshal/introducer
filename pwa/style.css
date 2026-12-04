@@ -35,10 +35,6 @@
   --ink-2: #b4b1aa;
   --ink-3: #7d7a74;
 
-  --ok: #48b885;
-  --ok-tint: rgba(72, 184, 133, 0.12);
-  --ok-line: rgba(72, 184, 133, 0.40);
-
   --danger: #e07070;
   --danger-tint: rgba(224, 112, 112, 0.12);
   --danger-line: rgba(224, 112, 112, 0.42);
@@ -82,10 +78,6 @@
   --ink-2: #4e5156;
   --ink-3: #686a6d;
 
-  --ok: #157347;
-  --ok-tint: rgba(21, 115, 71, 0.10);
-  --ok-line: rgba(21, 115, 71, 0.35);
-
   --danger: #a63232;
   --danger-tint: rgba(166, 50, 50, 0.09);
   --danger-line: rgba(166, 50, 50, 0.34);
@@ -120,10 +112,6 @@
     --ink: #15171a;
     --ink-2: #4e5156;
     --ink-3: #686a6d;
-
-    --ok: #157347;
-    --ok-tint: rgba(21, 115, 71, 0.10);
-    --ok-line: rgba(21, 115, 71, 0.35);
 
     --danger: #a63232;
     --danger-tint: rgba(166, 50, 50, 0.09);
@@ -509,15 +497,15 @@ code, .mono {
   align-items: center;
   gap: 6px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0.01em;
+  text-transform: none;
   padding: 2px 8px;
   border-radius: var(--r-badge);
-  border: 1px solid var(--ok-line);
-  background: var(--ok-tint);
-  color: var(--ok);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-tint);
+  color: var(--accent);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
@@ -550,6 +538,8 @@ code, .mono {
 
 .mod-tag {
   display: inline-flex;
+  width: fit-content;
+  justify-self: start;
   align-items: center;
   font-family: var(--font-mono);
   font-size: 10.5px;
