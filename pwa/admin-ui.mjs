@@ -3,6 +3,7 @@ import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRe
 import { ApiError } from '../sdk/member.mjs';
 import { renderQrSvg } from '../sdk/qr.mjs';
 import { byId, node } from '../sdk/ui.mjs';
+import { reviewAct } from './guard.mjs';
 import { formatInviteCsv } from './onboarding.mjs';
 
 function button(text, action, className = 'secondary compact') {
@@ -98,7 +99,8 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       const row = node('li');
       const identity = node('div');
       identity.append(node('strong', record.person_ref, 'wrap'), node('small', record.pseudonym_id, 'mono muted'));
-      const revoke = button('Revoke Standing', () => void run(async () => {
+      const review = node('div', undefined, 'inline-composer');
+      const withdraw = () => void run(async () => {
         const shares = quorum.shares.filter(share => selectedShares.has(share.index));
         const signatures = shares.map(share => signRevocation(setup.deploymentId, record.pseudonym_id, share));
         await getAdmin().adminRevokeStanding({ pseudonym_id: record.pseudonym_id, signatures });
@@ -107,8 +109,14 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
         updateQuorumControls();
         await load();
         refreshMembership();
-      }, 'Revoking standing…', 'Standing revoked for ' + record.person_ref + '.'), 'danger compact');
-      row.append(identity, revoke);
+      }, 'Revoking standing…', 'Standing revoked for ' + record.person_ref + '.');
+      const revoke = button('Revoke Standing', () => reviewAct(review, {
+        title: 'Withdraw standing',
+        does: 'Withdraws the standing of ' + record.person_ref + ' (' + record.pseudonym_id + ') at the Directory.',
+        affects: 'They remain on the roll for the present term. The Directory will not renew them into the next.',
+        final: 'This application offers no way to restore standing.',
+      }, 'Withdraw standing of ' + record.person_ref, withdraw, button), 'danger compact');
+      row.append(identity, revoke, review);
       return row;
     }));
   }
@@ -408,7 +416,7 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     form.reset();
   }, 'Hiding item…', 'Item hidden.');
 
-  byId('admin-decrypt').addEventListener('click', () => void run(async () => {
+  const openRecords = () => void run(async () => {
     const blobs = await getAdmin().adminEscrow();
     const shares = quorum.shares.filter(share => selectedShares.has(share.index));
     const records = [];
@@ -421,7 +429,13 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     openedEscrow = records;
     renderRevealed();
     updateQuorumControls();
-  }, 'Decrypting escrow records…', 'Escrow records opened.'));
+  }, 'Decrypting escrow records…', 'Escrow records opened.');
+  byId('admin-decrypt').addEventListener('click', () => reviewAct(byId('admin-decrypt-confirm'), {
+    title: 'Open name records',
+    does: 'Opens the sealed name record of every member with the selected shares, and shows each name beside its Directory ID.',
+    affects: 'The names are shown in this browser only. Members are not told.',
+    final: 'Clearing removes the names from this page; it cannot make them unseen.',
+  }, 'Open all name records', openRecords, button));
 
   byId('admin-clear').addEventListener('click', () => {
     openedEscrow = [];
@@ -439,7 +453,7 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       openedEscrow = [];
       for (const id of [
         'admin-qr-cards', 'admin-members', 'admin-moderators', 'admin-muted', 'admin-batches', 'admin-directory',
-        'admin-revealed', 'admin-epoch-confirm', 'admin-invite-confirm', 'admin-member-confirm', 'admin-mod-confirm',
+        'admin-revealed', 'admin-epoch-confirm', 'admin-invite-confirm', 'admin-member-confirm', 'admin-mod-confirm', 'admin-decrypt-confirm',
       ]) byId(id)?.replaceChildren();
       byId('admin-shares').replaceChildren(node('legend', 'Demo steward shares', 'sr-only'));
       delete byId('admin-shares').dataset.deployment;

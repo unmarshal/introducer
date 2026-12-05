@@ -4,6 +4,7 @@ import { LinkPolicy } from '../sdk/config.mjs';
 import { PostingPolicy } from '../sdk/history.mjs';
 import { formatRevealPacket, JobCardKind, parseRevealPacket } from '../sdk/jobs.mjs';
 import { jobsUi } from './jobs-ui.mjs';
+import { reviewAct } from './guard.mjs';
 import { attachLinkGuard } from './link-guard.mjs';
 import { LinkSurface } from '../sdk/links.mjs';
 import { ConversationKind, emptyContactsVault } from '../sdk/messages.mjs';
@@ -1318,7 +1319,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
     body.append(node('p', 'Burning permanently retires @' + current.handle + ' forever. Its handle cannot be reclaimed. You can claim or activate two handles per epoch. A replacement can fail if that allowance is used.', 'hint'));
     const { label, input } = handleInput('');
     input.placeholder = 'Optional new handle';
-    body.append(label, button('Burn and claim new handle', () => void run(async () => {
+    const burnReview = node('div', undefined, 'inline-composer');
+    const burnAndRotate = () => void run(async () => {
       const handle = input.value.trim() ? normalizeHandle(input.value) : undefined;
       if (handle && (await active.personas()).some(item => item.handle === handle)) {
         throw new Error('Handle already taken');
@@ -1330,7 +1332,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
         // A failed replacement must still show that the old persona was permanently burned.
         await loadBoard();
       }
-    }, 'Burning and rotating persona…'), 'danger compact'));
+    }, 'Burning and rotating persona…');
+    body.append(label, button('Burn and claim new handle', () => reviewAct(burnReview, {
+      title: 'Retire handle',
+      does: 'Retires @' + current.handle + ' permanently and claims a new handle.',
+      affects: 'Members will see @' + current.handle + ' as retired. No one can take it again, including you.',
+      final: 'Retiring cannot be undone.',
+    }, 'Retire @' + current.handle, burnAndRotate, button), 'danger compact'), burnReview);
     details.append(body);
     bar.append(details);
   }
@@ -1870,7 +1878,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     service, epoch, data, state, isDirect = false, peerLabel = 'the other member', jobKind = null,
   }) {
     const requester = data.role === 'requester';
-    const { own, ownDep, peerDep, committed, acked, stages, currentIndex } = revealStages(data, state);
+    const { own, peer, ownDep, peerDep, committed, acked, stages, currentIndex } = revealStages(data, state);
     const bothDeposited = ownDep && peerDep;
     const includeRecruitingFields = jobsEnabled || Boolean(jobKind);
     const grid = node('div', undefined, 'stage-grid');
@@ -1911,21 +1919,29 @@ export function communityUi(config, changeBusy, refreshMembership) {
         resumeArea.placeholder = 'Recent experience, organizations, or a private resume link (shared only if both accept)';
         form.append(resumeField);
       }
-      const submit = node('button', includeRecruitingFields ? 'Deposit encrypted intro details' : 'Deposit encrypted contact');
+      const submit = node('button', includeRecruitingFields ? 'Deposit intro details' : 'Deposit contact details');
       submit.type = 'submit';
-      form.append(submit);
+      form.append(node('p', 'Your details are released to ' + peerLabel + ' only if you both agree. Until then neither '
+        + 'of you can read what the other deposited. To decline later, do nothing.', 'hint'), submit);
       host.append(form);
       onSubmit(form, async ({ name = '', contact, resume = '' }) => {
         const payload = formatRevealPacket({ name, contact, resume });
         await service.deposit(data, payload);
         await loadIntro();
-      }, 'Depositing details…', 'Encrypted intro details deposited.');
+      }, 'Depositing details…', 'Your details are deposited.');
     } else if (!committed) {
       if (bothDeposited && !state[own + '_accepted']) {
-        host.append(button('Accept introduction', () => void run(async () => {
+        const review = node('div', undefined, 'inline-composer');
+        host.append(button('Accept introduction', () => reviewAct(review, {
+          title: 'Agree to release',
+          does: 'Agrees to release the details you deposited to ' + peerLabel + '. Release happens once you have both agreed.',
+          affects: (state[peer + '_accepted'] ? peerLabel.charAt(0).toUpperCase() + peerLabel.slice(1) + ' has already agreed, so '
+            + 'your details are released as soon as you confirm.' : 'If ' + peerLabel + ' never agrees, nothing is released.'),
+          final: 'Released details cannot be recalled.',
+        }, 'Agree and release my details', () => void run(async () => {
           await service.accept(data, state);
           await loadIntro();
-        }, 'Signing acceptance…', 'Acceptance recorded.')));
+        }, 'Signing acceptance…', 'Acceptance recorded.'), button)), review);
       } else {
         const note = !ownDep
           ? (isDirect
@@ -1945,10 +1961,15 @@ export function communityUi(config, changeBusy, refreshMembership) {
         await navigator.clipboard.writeText(revealedContact);
       }, '', 'Details copied. Save them safely off-platform, then click Acknowledge and delete.'));
       copyContact.hidden = true;
-      const acknowledge = button('Acknowledge and delete', () => void run(async () => {
+      const ackReview = node('div', undefined, 'inline-composer');
+      const acknowledge = button('Acknowledge and delete', () => reviewAct(ackReview, {
+        title: 'Delete received details',
+        does: 'Deletes the details ' + peerLabel + ' released to you from the community’s service.',
+        final: 'This application will not show them again. Copy them first.',
+      }, 'Delete the received details', () => void run(async () => {
         await service.ack(data);
         await loadIntro();
-      }, 'Deleting received package…', 'Contact package deleted.'), 'danger compact');
+      }, 'Deleting received package…', 'Contact package deleted.'), button), 'danger compact');
       acknowledge.disabled = true;
       const reveal = button('Reveal contact', () => void run(async () => {
         revealedContact = await service.reveal(data, state);
@@ -1975,7 +1996,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         acknowledge.disabled = false;
       }));
       actions.append(reveal, copyContact, acknowledge);
-      host.append(node('p', 'Both members accepted. Save the revealed details off-platform, then acknowledge to wipe the package.', 'hint'), actions, value);
+      host.append(node('p', 'Both members accepted. Save the revealed details off-platform, then acknowledge to wipe the package.', 'hint'), actions, ackReview, value);
     }
   }
 
@@ -2202,7 +2223,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       card.append(footer, host);
       poll.options.forEach((option, index) => {
         const row = node('div', undefined, 'poll-option');
-        const vote = button(option, () => void run(async () => {
+        const castVote = () => void run(async () => {
           try { await active.vote(poll.poll_id, index); }
           catch (error) {
             if (error.status !== 409 || error.message !== 'Already spent') throw error;
@@ -2214,7 +2235,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
           voted.add(poll.poll_id);
           pollVersion = '';
           await loadPolls();
-        }, 'Generating anonymous vote proof…', 'Vote counted.'));
+        }, 'Generating anonymous vote proof…', 'Vote counted.');
+        const vote = button(option, () => reviewAct(host, {
+          title: 'Cast vote',
+          does: 'Casts your one vote in “' + poll.question + '” for “' + option + '”.',
+          affects: 'It is counted with a proof of membership that does not identify you.',
+          final: 'A vote cannot be changed or withdrawn.',
+        }, 'Cast vote for ' + option, castVote, button));
         vote.disabled = Boolean(poll.archived) || voted.has(poll.poll_id);
         vote.setAttribute('aria-label', 'Vote for ' + option);
         const count = poll.tallies[index];

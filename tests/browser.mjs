@@ -374,6 +374,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#persona-bar summary').click();
     await page.locator('#persona-bar input').fill('quiet-foundry');
     await page.getByRole('button', { name: 'Burn and claim new handle', exact: true }).click();
+    await page.getByRole('button', { name: /^Retire @/u }).click();
     await page.getByText('Posting as @quiet-foundry', { exact: true }).waitFor({ timeout: 60_000 });
     assert.equal((await aliceClient.myPersona()).handle, 'quiet-foundry');
     assert.equal(await page.locator('#post-attribution').inputValue(), 'persona');
@@ -613,6 +614,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#admin-shares input[type=checkbox]').nth(1).check();
     await page.locator('#admin-shares input[type=checkbox]').nth(2).check();
     await page.locator('#admin-decrypt:enabled').click();
+    await page.getByRole('button', { name: 'Open all name records', exact: true }).click();
     await page.locator('#admin-revealed li').first().waitFor();
     await page.locator('#admin-clear:enabled').click();
     assert.equal(await page.locator('#admin-revealed li').count(), 0);
@@ -1128,19 +1130,21 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await candidatePage.locator('#intro-reveal-section textarea[name=contact]').fill('@jordansmith on Signal');
     await candidatePage.locator('#intro-reveal-section textarea[name=resume]').fill('Former national analytics director; Python & Bayesian MRP.');
     await candidatePage.locator('#intro-reveal-section button[type=submit]').click();
-    await candidatePage.getByText('Encrypted intro details deposited.', { exact: true }).waitFor({ timeout: 60_000 });
+    await candidatePage.getByText('Your details are deposited.', { exact: true }).waitFor({ timeout: 60_000 });
 
     await recruiterPage.locator('#tab-introductions').click();
     await recruiterPage.locator('#intro-reveal-section input[name=name]').fill('Taylor Reed · Chief of Staff');
     await recruiterPage.locator('#intro-reveal-section textarea[name=contact]').fill('taylor@campaign.example');
     await recruiterPage.locator('#intro-reveal-section textarea[name=resume]').fill('Hiring for Civic Analytics Action Fund.');
     await recruiterPage.locator('#intro-reveal-section button[type=submit]').click();
-    await recruiterPage.getByText('Encrypted intro details deposited.', { exact: true }).waitFor({ timeout: 60_000 });
+    await recruiterPage.getByText('Your details are deposited.', { exact: true }).waitFor({ timeout: 60_000 });
     await recruiterPage.getByRole('button', { name: 'Accept introduction', exact: true }).click();
+    await recruiterPage.getByRole('button', { name: 'Agree and release my details', exact: true }).click();
     await recruiterPage.getByText('Acceptance recorded.', { exact: true }).waitFor({ timeout: 60_000 });
 
     await candidatePage.locator('#intro-list button').first().click();
     await candidatePage.getByRole('button', { name: 'Accept introduction', exact: true }).click();
+    await candidatePage.getByRole('button', { name: 'Agree and release my details', exact: true }).click();
     await candidatePage.getByRole('button', { name: 'Reveal contact', exact: true }).click();
     await candidatePage.locator('.reveal-packet').getByText('Taylor Reed · Chief of Staff', { exact: true }).waitFor();
     await candidatePage.locator('.reveal-packet').getByText('taylor@campaign.example', { exact: true }).waitFor();
