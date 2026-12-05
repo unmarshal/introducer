@@ -349,8 +349,10 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     const epoch = outOfSync ? active : (active ?? 0) + 1;
     const prompt = outOfSync
       ? 'Send the Term ' + epoch + ' key to the Coordinator again?'
-      : 'Open Term ' + epoch + '? Every member in good standing is renewed under a fresh entry, writing pauses for each '
-        + 'member until their renewal is on the roll, and posts from Term ' + active + ' can no longer be edited or deleted.';
+      : active
+        ? 'Open Term ' + epoch + '? Every member in good standing is renewed under a fresh entry, writing pauses for each '
+          + 'member until their renewal is on the roll, and posts from Term ' + active + ' can no longer be edited or deleted.'
+        : 'Open Term ' + epoch + '? Registered members in good standing will be able to join the roll.';
     confirm(byId('admin-epoch-confirm'), prompt, () => getAdmin().adminOpenEpoch(epoch), 'Term ' + epoch + ' is open.');
   });
 
@@ -379,7 +381,7 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     }
     form.reset();
     await load();
-  }, 'Encrypting and registering member…', 'Member registered. Their name is held in a sealed record.');
+  }, 'Registering member…', 'Member registered. Their name is held in a sealed record.');
 
   submit('admin-mint-invites', async data => {
     mintedBatch = await getAdmin().adminMintInvites({

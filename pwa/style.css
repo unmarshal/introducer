@@ -1997,6 +1997,35 @@ tr:last-child td { border-bottom: 0; }
 .mod-control { font-size: 11px; }
 .inline-confirmation:empty, #admin-mod-note:empty { display: none; }
 
+.act-review {
+  border: 1px solid var(--line-strong);
+  border-left: 2px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  padding: 12px 14px;
+  gap: 8px;
+}
+
+.act-review.is-destructive {
+  border-color: var(--danger-line);
+  border-left-color: var(--danger);
+  background: var(--danger-tint);
+}
+
+.act-review p {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.act-review .actions {
+  margin-top: 4px;
+}
+
+.history li > .inline-composer {
+  flex: 1 0 100%;
+}
+
 .admin-form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 220px));

@@ -83,6 +83,7 @@ export function jobsUi({
   responseAttributionSelect,
   recordResponded,
   onDeleteResponse,
+  canWrite = () => true,
 }) {
   let subview = JobCardKind.Talent;
   let activeComposer = null; // null | JobCardKind.Talent | JobCardKind.Role
@@ -271,7 +272,7 @@ export function jobsUi({
           submit.textContent = submitLabel;
           throw error;
         }
-      }, 'Encrypting & publishing…', isTalent ? 'Talent profile saved.' : 'Role saved.');
+      }, 'Publishing…', isTalent ? 'Talent profile saved.' : 'Role saved.');
     });
 
     return form;
@@ -279,7 +280,7 @@ export function jobsUi({
 
   function renderComposeForm(host, kind) {
     const active = getClient();
-    const canSubmit = Boolean(active) && (allowsAnonymousPosts() || hasActivePersona());
+    const canSubmit = Boolean(active) && canWrite() && (allowsAnonymousPosts() || hasActivePersona());
     const form = buildJobForm({
       kind,
       submitLabel: kind === JobCardKind.Talent ? 'Publish talent profile' : 'Publish open role',

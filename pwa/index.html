@@ -295,8 +295,8 @@
               <label>Post <textarea name="body" rows="4" required placeholder="Write your post"></textarea></label>
               <div class="actions">
                 <button type="submit" disabled>Publish post</button>
-                <p class="hint audience">Readable by every member of this community, past and future, and by whoever runs its Directory.</p>
               </div>
+              <p class="hint audience">Readable by every member of this community, past and future, and by whoever runs its Directory.</p>
             </form>
           </div>
         </section>
@@ -452,7 +452,7 @@
                 <label for="save-passphrase">Save on this device (optional)
                   <input type="password" id="save-passphrase" required minlength="8" autocomplete="new-password" placeholder="Create a device passphrase">
                 </label>
-                <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
+                <div class="actions"><button type="submit" class="secondary">Lock and save</button></div>
               </form>
               <form id="redeem-code-form" class="stack divider">
                 <label for="redeem-code-input">Use an invitation or appointment link
@@ -625,7 +625,7 @@
           <fieldset id="admin-shares" class="shares"><legend class="sr-only">Demo steward shares</legend></fieldset>
           <div class="actions">
             <button type="button" id="admin-decrypt" disabled>Open name records…</button>
-            <button type="button" id="admin-clear" class="secondary" disabled>Clear decrypted records</button>
+            <button type="button" id="admin-clear" class="secondary" disabled>Clear opened records</button>
           </div>
           <div id="admin-decrypt-confirm"></div>
           <ul id="admin-revealed" class="history" aria-live="polite"></ul>

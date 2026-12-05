@@ -18,6 +18,6 @@ Follow these engineering standards in all code written or reviewed in this repos
    - Write concise comments explaining *why* on cryptographic, concurrency, and transactional invariants.
 
 4. **Object vs. Person UX Separation:**
-   - Keep content-targeted actions (`Reply`, `Edit`, `Delete`, `Hide`) on the content object (post, comment, or poll footer).
-   - Keep person-targeted actions on the Board (`Direct message`, `Private reply`, `Appoint moderator` / `Remove moderator`, `Mute` / `Unmute`) inside the person's `@handle` / author menu; keep contact exchanges inside the `Messages` tab.
+   - Keep content-targeted actions (`Reply`, `Private reply` on posts, `Edit`, `Delete`, `Hide`) on the content object (post, comment, or poll footer).
+   - Keep person-targeted actions on the Board (`Direct message`, `Appoint moderator` / `Remove moderator`, `Mute` / `Unmute`) inside the person's `@handle` / author menu; keep contact exchanges inside the `Messages` tab.
    - Never expose self-targeted moderation actions (`Mute`, `Unmute`, `Appoint moderator`, `Remove moderator`) on the viewer's own handle.

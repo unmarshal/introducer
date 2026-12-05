@@ -1,5 +1,5 @@
 // Leave community configuration, cross-origin APIs and public snapshots on the network.
-const SHELL = 'proxeny-shell-v7';
+const SHELL = 'proxeny-shell-v8';
 const ZK_CACHE = 'proxeny-zk-v1';
 const KEEP_CACHES = new Set([SHELL, ZK_CACHE]);
 

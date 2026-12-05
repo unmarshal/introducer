@@ -5,7 +5,7 @@ import { PostingPolicy, VerificationError } from '../sdk/history.mjs';
 import { formatRevealPacket, JobCardKind, parseRevealPacket } from '../sdk/jobs.mjs';
 import { jobsUi } from './jobs-ui.mjs';
 import { classifyCheckFailure, describeCheckFailure } from './check-failure.mjs';
-import { reviewAct } from './guard.mjs';
+import { ActTone, reviewAct } from './guard.mjs';
 import { attachLinkGuard } from './link-guard.mjs';
 import { LinkSurface } from '../sdk/links.mjs';
 import { ConversationKind, emptyContactsVault } from '../sdk/messages.mjs';
@@ -121,6 +121,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       responseAttributionSelect: () => responseAttributionSelect(),
       recordResponded: (active, postId) => rememberRespondedPost(active, postId),
       onDeleteResponse: (post, response) => deleteReceivedResponse(post, response),
+      canWrite: () => canWrite(),
     })
     : null;
   let client;
@@ -551,6 +552,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
   }
 
   function buildPrivateResponseForm(post, active) {
+    if (!canWrite()) {
+      const box = node('div', undefined, 'stack');
+      box.append(node('p', heldForTermText(), 'hint'));
+      return box;
+    }
     const form = node('form', undefined, 'stack private-response-form');
     const attributionLabel = node('label', 'Post as');
     attributionLabel.append(responseAttributionSelect());
@@ -585,6 +591,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
   const audienceLine = text => node('p', text, 'hint audience');
 
   function buildDirectMessageForm(author, peerPersona, active) {
+    if (!canWrite()) {
+      const box = node('div', undefined, 'stack');
+      box.append(node('p', heldForTermText(), 'hint'));
+      return box;
+    }
     if (!hasActivePersona()) {
       const box = node('div', undefined, 'stack direct-message-form');
       box.append(
@@ -619,6 +630,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
   }
 
   function buildDualContactForm(post, peerPersona, active) {
+    if (!canWrite()) {
+      const box = node('div', undefined, 'stack');
+      box.append(node('p', heldForTermText(), 'hint'));
+      return box;
+    }
     const form = node('form', undefined, 'stack private-contact-form');
     const modeLabel = node('label', 'Private message mode');
     const modeSelect = node('select');
@@ -1957,7 +1973,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         }, 'Agree and release my details', () => void run(async () => {
           await service.accept(data, state);
           await loadIntro();
-        }, 'Signing acceptance…', 'Acceptance recorded.'), button)), review);
+        }, 'Signing acceptance…', 'Acceptance recorded.'), button, ActTone.Normal)), review);
       } else {
         const note = !ownDep
           ? (isDirect
@@ -2070,6 +2086,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       persona?.persona_pk_hash ?? null,
       persona?.status ?? null,
       Boolean(persona?.active_in_epoch),
+      canWrite(),
       Boolean(data),
       state,
       isDirect ? current.messages : chatMessages,
@@ -2187,6 +2204,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       area.placeholder = 'Write a message (up to 8 per day)…';
       const sendBtn = node('button', 'Send message');
       sendBtn.type = 'submit';
+      sendBtn.disabled = !canWrite();
       chatForm.append(field, sendBtn);
       detailNodes.push(chatForm);
       const linkGuard = attachLinkGuard({
@@ -2220,7 +2238,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const active = client;
     const [, polls] = active ? await Promise.all([loadPersonas(), active.polls()]) : [null, []];
     if (client !== active) return;
-    const version = JSON.stringify([polls, canModerate(), persona?.persona_pk_hash]);
+    const version = JSON.stringify([polls, canModerate(), persona?.persona_pk_hash, canWrite()]);
     if (version === pollVersion) return;
     pollVersion = version;
     const cards = polls.map(poll => {
@@ -2257,8 +2275,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
           does: 'Casts your one vote in “' + poll.question + '” for “' + option + '”.',
           affects: 'It is counted with a proof of membership that does not identify you.',
           final: 'A vote cannot be changed or withdrawn.',
-        }, 'Cast vote for ' + option, castVote, button));
-        vote.disabled = Boolean(poll.archived) || voted.has(poll.poll_id);
+        }, 'Cast vote for ' + option, castVote, button, ActTone.Normal));
+        vote.disabled = Boolean(poll.archived) || voted.has(poll.poll_id) || !canWrite();
         vote.setAttribute('aria-label', 'Vote for ' + option);
         const count = poll.tallies[index];
         const meter = node('progress');
@@ -2651,6 +2669,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
       select('membership');
       byId('member-tabs').hidden = true;
       byId('lock').hidden = true;
+      writesHeldForTerm = undefined;
+      termHold = TermHold.Renewing;
+      termNotice('');
     },
     holdForTerm(epoch, reason) {
       if (!client || visibleEpoch === epoch) return;
@@ -2659,6 +2680,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
       termHold = reason;
       enable('new-post', false);
       enable('new-poll', false);
+      for (const control of document.querySelectorAll(
+        '#poll-list .poll-option button, #chat-form button[type=submit], #talent-compose-body button[type=submit], #role-compose-body button[type=submit]',
+      )) {
+        control.disabled = true;
+      }
       termNotice(heldForTermText());
     },
     update(next, epoch) {
