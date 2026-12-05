@@ -2214,5 +2214,83 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   });
   assert.equal(messageUnderDisallow.status, ComposerLinkStatus.Warn);
   assert.equal(messageUnderDisallow.removableParamCount, 1);
+
+  // Static IANA TLD list + all scheme:// URIs + bare domains with prose/file-extension guards.
+  const { IANA_TLDS, isIanaTld } = await import('../sdk/tlds.mjs');
+  assert(IANA_TLDS.size > 1000);
+  assert.equal(isIanaTld('com'), true);
+  assert.equal(isIanaTld('coffee'), true);
+  assert.equal(isIanaTld('js'), false);
+  assert.equal(isIanaTld('notatld'), false);
+
+  for (const nonHttp of [
+    'ftp://www.google.com',
+    'tg://resolve?domain=test',
+    'sgnl://addstickers/?pack_id=1',
+    'file:///etc/hosts',
+  ]) {
+    const found = findLinks('Check ' + nonHttp + ' now');
+    assert.equal(found.length, 1, nonHttp);
+    assert.equal(found[0].raw, nonHttp);
+    const withUtm = nonHttp + (nonHttp.includes('?') ? '&' : '?') + 'utm_source=x';
+    assert.deepEqual(cleanTrackingParamsInText(withUtm), {
+      text: withUtm,
+      removedCount: 0,
+      cleanedUrlCount: 0,
+    });
+    assert.throws(
+      () => assertLinksAllowed({ fields: [nonHttp], policy: LinkPolicy.Disallow, surface: LinkSurface.Board }),
+      /Links are disabled on boards/u,
+    );
+  }
+
+  for (const bare of [
+    'google.com',
+    'Google.com',
+    'proxeny.net',
+    'bit.ly/abc',
+    'docs.google.com/document/d/1?usp=sharing',
+    'notion.so',
+    'youtu.be/abc?si=share1',
+    'bbc.co.uk',
+    'shop.coffee',
+  ]) {
+    const found = findLinks('Visit ' + bare + '.');
+    assert.equal(found.length, 1, bare);
+    assert.equal(found[0].raw, bare);
+    assert.throws(
+      () => assertLinksAllowed({ fields: [bare], policy: LinkPolicy.Disallow, surface: LinkSurface.Board }),
+      /Links are disabled on boards/u,
+    );
+  }
+  assert.equal(
+    cleanTrackingParamsInText('Read docs.google.com/document/d/1?usp=sharing and youtu.be/abc?si=share1').text,
+    'Read docs.google.com/document/d/1 and youtu.be/abc',
+  );
+
+  // Zero false positives on filenames, capitalized prose typos, English ccTLDs without paths, and emails.
+  for (const safeProse of [
+    'README.md',
+    'main.rs',
+    'script.py',
+    'deploy.sh',
+    'archive.zip',
+    'clip.mov',
+    'node.js',
+    'index.html',
+    'v1.2.3',
+    'e.g.',
+    'Agreed.It',
+    'Done.Now',
+    'Hello.World',
+    'Dr.Love',
+    'worked.in',
+    'end.it',
+    'tell.me',
+    'alice@google.com',
+    'john.lee@gmail.com',
+  ]) {
+    assert.deepEqual(findLinks('Note: ' + safeProse + ' works'), [], safeProse);
+  }
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

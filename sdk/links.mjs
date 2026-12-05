@@ -1,5 +1,6 @@
 import { requireValue } from './crypto.mjs';
 import { LinkPolicy } from './config.mjs';
+import { IANA_TLDS } from './tlds.mjs';
 
 export const LinkSurface = Object.freeze({
   Board: 'board',
@@ -107,8 +108,15 @@ const URL_SHORTENER_HOSTS = Object.freeze([
   'goo.gl',
 ]);
 
-// Match explicit http(s) URLs or scheme-less www. hostnames preceded by a safe delimiter.
-const URL_CANDIDATE_RE = /(https?:\/\/[^\s<>"{}|\\^`[\]]+)|((?:^|[\s(\[<])(www\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?(?:[/?#][^\s<>"{}|\\^`[\]]*)?))/giu;
+// Bare TLDs that commonly collide with filenames or English words when there is no path/port/query.
+const AMBIGUOUS_BARE_TLDS = new Set([
+  'md', 'py', 'rs', 'sh', 'pl', 'ml', 'so', 'zip', 'mov', 'cc', 'as', 'id',
+  're', 'st', 'la', 'th', 'fm', 'am', 'in', 'is', 'it', 'me', 'at', 'by',
+  'do', 'my', 'no', 'to', 'us', 'be',
+]);
+
+// Match (1) any explicit scheme:// URI, (2) scheme-less www.<host>, or (3) bare <host>.<tld>.
+const URL_CANDIDATE_RE = /([a-z][a-z0-9+.-]*:\/\/[^\s<>"{}|\\^`[\]]+)|((?:^|[\s(\[<])(www\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?::\d{1,5})?(?:[/?#][^\s<>"{}|\\^`[\]]*)?))|((?:^|[\s(\[<])((?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}(?::\d{1,5})?(?:[/?#][^\s<>"{}|\\^`[\]]*)?))/giu;
 
 const SIMPLE_TRAILING_PUNCTUATION = new Set(['.', ',', ';', ':', '!', '?', "'", '"']);
 
@@ -186,8 +194,67 @@ function classifyHostFlags(host, trackingParams) {
   return flags;
 }
 
+function isKnownSpecialHost(host) {
+  return IDENTITY_LEAKING_HOSTS.some(domain => hostMatches(host, domain))
+    || URL_SHORTENER_HOSTS.some(domain => hostMatches(host, domain));
+}
+
+function isPlausibleBareDomain(raw) {
+  const hostPart = raw.split(/[:/?#]/u, 1)[0];
+  const labels = hostPart.split('.');
+  if (labels.length < 2) return false;
+
+  const rawTld = labels.at(-1);
+  const tldLower = rawTld.toLowerCase();
+  if (!IANA_TLDS.has(tldLower)) return false;
+
+  const hasExplicitSuffix = /[:/?#]/u.test(raw);
+  if (!hasExplicitSuffix && rawTld !== tldLower) return false;
+
+  if (!hasExplicitSuffix && labels.length === 2 && AMBIGUOUS_BARE_TLDS.has(tldLower)) {
+    return isKnownSpecialHost(hostPart.toLowerCase());
+  }
+  return true;
+}
+
+function parseCandidate(match, text) {
+  let hasScheme = false;
+  let isBareDomain = false;
+  let candidate;
+  let start;
+
+  if (match[1] !== undefined) {
+    hasScheme = true;
+    candidate = match[1];
+    start = match.index;
+  } else if (match[3] !== undefined) {
+    candidate = match[3];
+    start = match.index + match[2].length - match[3].length;
+  } else {
+    isBareDomain = true;
+    candidate = match[5];
+    start = match.index + match[4].length - match[5].length;
+  }
+
+  const raw = trimTrailingPunctuation(candidate);
+  if (!raw) return null;
+  if (!hasScheme && text[start + raw.length] === '@') return null;
+  if (isBareDomain && !isPlausibleBareDomain(raw)) return null;
+
+  let url;
+  try {
+    url = new URL(hasScheme ? raw : 'https://' + raw);
+  } catch {
+    return null;
+  }
+  if (hasScheme && raw.length <= url.protocol.length + 2) return null;
+  if (!hasScheme && !url.hostname) return null;
+
+  return { raw, start, hasScheme, url };
+}
+
 /**
- * Scan plain text for http(s) and scheme-less www. URLs and classify privacy risks.
+ * Scan plain text for scheme:// URIs, www. domains, and IANA-TLD bare domains.
  */
 export function findLinks(text) {
   if (typeof text !== 'string' || text.length === 0) return [];
@@ -196,31 +263,22 @@ export function findLinks(text) {
 
   let match;
   while ((match = URL_CANDIDATE_RE.exec(text)) !== null) {
-    const hasScheme = match[1] !== undefined;
-    const candidate = hasScheme ? match[1] : match[3];
-    const start = hasScheme
-      ? match.index
-      : match.index + match[2].length - match[3].length;
-    const raw = trimTrailingPunctuation(candidate);
-    if (!raw) continue;
+    const parsed = parseCandidate(match, text);
+    if (!parsed) continue;
 
-    let url;
-    try {
-      url = new URL(hasScheme ? raw : 'https://' + raw);
-    } catch {
-      continue;
-    }
-    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || !url.hostname) {
-      continue;
-    }
-
+    const { raw, start, hasScheme, url } = parsed;
     const host = url.hostname.toLowerCase();
+    const isWebHttp = url.protocol === 'http:' || url.protocol === 'https:';
     const trackingParams = [];
-    for (const [key] of url.searchParams) {
-      if (isTrackingParam(host, key)) trackingParams.push(key);
+    if (isWebHttp) {
+      for (const [key] of url.searchParams) {
+        if (isTrackingParam(host, key)) trackingParams.push(key);
+      }
     }
 
-    const cleanedRaw = formatCleanedRaw(raw, hasScheme, url, trackingParams);
+    const cleanedRaw = isWebHttp
+      ? formatCleanedRaw(raw, hasScheme, url, trackingParams)
+      : raw;
     const flags = classifyHostFlags(host, trackingParams);
     results.push({
       raw,
