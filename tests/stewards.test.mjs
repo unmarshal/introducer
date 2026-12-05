@@ -1822,7 +1822,7 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   const ids = ['a1', 'b2', 'c3'].map(byte => byte.repeat(16));
   const routes = ['setup', 'members', 'quorum', 'content', 'onboard', 'escrow', 'revoke', 'seal', 'epochs/open',
     'invites/mint', 'invites/revoke', 'moderators/grant', 'moderators/revoke', 'hide', 'mute-persona',
-    'grants/mint', 'admins/revoke'];
+    'guide', 'grants/mint', 'admins/revoke'];
   const forwarded = [];
   let service;
   let beforePersonas;
@@ -1962,7 +1962,33 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     assert.equal((await admin.adminSetup()).admins.length, 2);
     await assert.rejects(call(path, future), { status: 403 });
     assert.equal(service.db.prepare('SELECT status FROM admin_grants WHERE code_hash = ?').get(stored.code_hash).status, 'claimed');
+
+    const guideSaved = await admin.adminUpdateGuide({
+      front_door: { welcome_heading: 'Welcome', welcome_body: 'Short note.', invite_only_note: 'By invite.' },
+      member_guide: { title: 'Charter', body: '## Rules\n\n- Be civil\n\nWelcome aboard.' },
+      motd: 'Term 1 is open.',
+    });
+    assert.equal(guideSaved.community_copy.version, 1);
+    const statusJson = await api(service.url, '/api/directory/status');
+    assert.deepEqual(statusJson.front_door, {
+      welcome_heading: 'Welcome', welcome_body: 'Short note.', invite_only_note: 'By invite.',
+    });
+    assert.equal(statusJson.copy_version, 1);
+    assert.equal(Object.hasOwn(statusJson, 'member_guide'), false);
+    assert.equal(Object.hasOwn(statusJson, 'motd'), false);
+    const activeCopyLookup = await lookupMember(config, materials[1], undefined, { knownCopyVersion: 0 });
+    assert.equal(activeCopyLookup.copy_version, 1);
+    assert.deepEqual(activeCopyLookup.member_guide, { title: 'Charter', body: '## Rules\n\n- Be civil\n\nWelcome aboard.' });
+    assert.equal(activeCopyLookup.motd, 'Term 1 is open.');
+    const freshLookup = await lookupMember(config, materials[1], undefined, { knownCopyVersion: 1 });
+    assert.equal(Object.hasOwn(freshLookup, 'member_guide'), false);
+    assert.equal(Object.hasOwn(freshLookup, 'motd'), false);
+
     service.db.prepare("UPDATE members SET standing = 'revoked' WHERE pseudonym_id = ?").run(ids[0]);
+    const revokedLookup = await lookupMember(config, materials[0], undefined, { knownCopyVersion: 0 });
+    assert.equal(revokedLookup.standing, 'revoked');
+    assert.equal(Object.hasOwn(revokedLookup, 'member_guide'), false);
+    assert.equal(Object.hasOwn(revokedLookup, 'motd'), false);
     for (const route of routes) {
       const routePath = '/api/admin/' + route;
       await assert.rejects(call(routePath, signed(routePath)), { status: 403 });
@@ -2038,8 +2064,8 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   assert.equal(rows[2], '2,' + 'cd'.repeat(16) + ',"https://example.org/?note=a,b#invite=' + 'cd'.repeat(16) + '","batch,""quoted""",2023-11-14T22:13:20.000Z');
 
   assert.equal(recoveryKeyFilename('Community PoC'), 'community-poc-recovery-key.txt');
-  assert.equal(recoveryKeyFilename(''), 'proxeny-recovery-key.txt');
-  assert.equal(recoveryKeyFilename('!!!'), 'proxeny-recovery-key.txt');
+  assert.equal(recoveryKeyFilename(''), 'community-recovery-key.txt');
+  assert.equal(recoveryKeyFilename('!!!'), 'community-recovery-key.txt');
   assert.equal(recoveryKeyFilename('  Civic Jobs & Mutual Aid Network 2026!!! '), 'civic-jobs-mutual-aid-network-2026-recovery-key.txt');
   assert.equal(recoveryKeyFilename('a'.repeat(50) + '---tail'), 'a'.repeat(40) + '-recovery-key.txt');
 
@@ -2344,5 +2370,49 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   ]) {
     assert.deepEqual(findLinks('Note: ' + safeProse + ' works'), [], safeProse);
   }
+  // Pure guide/copy validation and build-time branding chrome checks.
+  const {
+    GuideBlockKind, parseFrontDoor, parseMemberGuide, parseMotd, parseCommunityCopyUpdate,
+    parseGuideBlocks, motdDismissalKey, DEFAULT_GUIDE_TITLE, MAX_MOTD,
+  } = await import('../sdk/guide.mjs');
+  const { applyBrandingToChrome } = await import('../scripts/build.mjs');
+
+  assert.deepEqual(parseFrontDoor({ welcome_heading: '  Hello \r\n', welcome_body: 'Line 1\r\nLine 2' }), {
+    welcome_heading: 'Hello',
+    welcome_body: 'Line 1\nLine 2',
+    invite_only_note: '',
+  });
+  assert.deepEqual(parseMemberGuide({ title: '  ', body: '## Rules\n- One\n- Two\n\nClose.' }), {
+    title: DEFAULT_GUIDE_TITLE,
+    body: '## Rules\n- One\n- Two\n\nClose.',
+  });
+  assert.equal(parseMotd('  Notice  '), 'Notice');
+  assert.throws(() => parseMotd('x'.repeat(MAX_MOTD + 1)), /exceeds maximum length/u);
+  assert.throws(() => parseFrontDoor({ welcome_heading: 'bad\nnewline' }), /Invalid welcome heading/u);
+  assert.throws(() => parseMemberGuide({ body: 'bad\x07bell' }), /Invalid guide body/u);
+  assert.throws(() => parseCommunityCopyUpdate({ front_door: {}, member_guide: {}, motd: '', extra: 1 }), /Unknown/u);
+
+  assert.deepEqual(parseGuideBlocks('## Heading\n\nFirst para\nline 2\n\n- Alpha\n- Beta\n\nFinal para'), [
+    { kind: GuideBlockKind.Heading, text: 'Heading' },
+    { kind: GuideBlockKind.Paragraph, text: 'First para\nline 2' },
+    { kind: GuideBlockKind.List, items: ['Alpha', 'Beta'] },
+    { kind: GuideBlockKind.Paragraph, text: 'Final para' },
+  ]);
+
+  const motdKey1 = motdDismissalKey(D, 'Notice A');
+  const motdKey2 = motdDismissalKey(D, 'Notice B');
+  assert.notEqual(motdKey1, motdKey2);
+  assert.throws(() => motdDismissalKey(D, '   '), /Empty MOTD/u);
+
+  const branded = applyBrandingToChrome({
+    indexHtml: '<meta name="apple-mobile-web-app-title" content="Proxeny"><title>Member · Proxeny</title>',
+    manifestText: JSON.stringify({ name: 'Proxeny Membership', short_name: 'Proxeny' }),
+    communityName: 'Civic & Guild <Test>',
+  });
+  assert(branded.indexHtml.includes('<title>Civic &amp; Guild &lt;Test&gt;</title>'));
+  assert(branded.indexHtml.includes('<meta name="apple-mobile-web-app-title" content="Civic &amp; Guild &lt;Test&gt;">'));
+  const parsedManifest = JSON.parse(branded.manifestText);
+  assert.equal(parsedManifest.name, 'Civic & Guild <Test>');
+  assert.equal(parsedManifest.short_name, 'Civic & Guild <Test>');
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

@@ -272,15 +272,6 @@ code, .mono {
   text-overflow: ellipsis;
 }
 
-.brand-proto {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--ink-3);
-  flex: none;
-}
-
 .member-tabs {
   display: flex;
   align-items: stretch;
@@ -2144,6 +2135,120 @@ tr:last-child td { border-bottom: 0; }
   gap: 8px;
 }
 
+.auth-intro-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.motd-banner {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-top: 2px solid var(--line-strong);
+  border-radius: var(--r-md);
+  padding: 12px 16px;
+  display: grid;
+  gap: 6px;
+}
+
+.motd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.motd-body {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-line;
+}
+
+.community-prose {
+  display: grid;
+  gap: 10px;
+  color: var(--ink-2);
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+.community-prose p {
+  margin: 0;
+  white-space: pre-line;
+}
+
+.community-prose h4 {
+  margin: 6px 0 0;
+  font-family: var(--font-display, var(--font-sans));
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.community-prose ul {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+}
+
+.admin-copy-section {
+  gap: 10px;
+}
+
+dialog.info-dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-height: calc(100vh - 48px);
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  color: var(--ink);
+  box-shadow: var(--shadow-card, 0 18px 48px rgba(0, 0, 0, 0.35));
+}
+
+dialog.info-dialog::backdrop {
+  background: rgba(11, 12, 14, 0.58);
+}
+
+.info-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.info-dialog-head h3 {
+  margin: 4px 0 0;
+  font-family: var(--font-display, var(--font-sans));
+  font-size: 19px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.info-dialog-body {
+  padding: 16px 18px 20px;
+  overflow-y: auto;
+  max-height: calc(100vh - 140px);
+}
+
+.info-dialog-proto {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-3);
+}
+
+.info-dialog-proto a {
+  color: var(--ink);
+}
+
 @media (max-width: 920px) {
   .jobs-filters {
     grid-template-columns: 1fr;
@@ -2164,7 +2269,6 @@ tr:last-child td { border-bottom: 0; }
   .rail-controls {
     padding: 12px 14px 12px 8px;
   }
-  .brand-proto { display: none; }
   .member-tabs {
     order: 3;
     flex: 1 0 100%;

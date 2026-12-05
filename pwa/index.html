@@ -26,7 +26,6 @@
         <img id="community-image" class="brand-image" alt="" hidden>
         <div class="brand-text">
           <h1 id="community" class="brand-name">Community membership</h1>
-          <span class="brand-proto">Proxeny</span>
         </div>
       </div>
 
@@ -40,6 +39,7 @@
       </nav>
 
       <div class="rail-controls">
+        <button id="open-guide-btn" type="button" class="ghost compact" hidden>About</button>
         <button id="theme-toggle" type="button" class="ghost compact" aria-label="Toggle color theme">Light</button>
         <button id="lock" type="button" class="ghost compact" hidden>Lock</button>
       </div>
@@ -94,6 +94,7 @@
             <span class="eyebrow">Step 1 of 4 · Welcome</span>
             <h2 id="onboarding-community-name">You're invited</h2>
             <p id="onboarding-tagline" class="hint" hidden></p>
+            <div id="onboarding-welcome-body" class="community-prose" hidden></div>
           </div>
           <ul class="onboarding-list">
             <li>Other members know you by a handle you choose, never by your name.</li>
@@ -103,6 +104,7 @@
           <button type="button" id="onboarding-accept" class="onboarding-cta">Accept invitation</button>
           <div class="onboarding-footer">
             <button type="button" id="onboarding-signin-link" class="ghost compact">Already a member? Unlock</button>
+            <button type="button" id="onboarding-how-it-works" class="ghost compact">How does this work?</button>
             <button type="button" id="onboarding-copy-code" class="ghost compact" hidden>Using the Home Screen app? Copy code</button>
           </div>
         </div>
@@ -203,8 +205,13 @@
     <section id="auth-screen" class="auth-screen" aria-label="Unlock membership">
       <div class="auth-intro">
         <span class="eyebrow">Private Community Access</span>
-        <h2>Unlock your membership</h2>
+        <h2 id="auth-heading">Unlock your membership</h2>
+        <div id="auth-welcome-body" class="community-prose" hidden></div>
+        <p id="auth-invite-only-note" class="hint" hidden></p>
         <p class="hint">Keys stay on your device. Unlock with Face ID, a device passphrase, or your 12-word recovery phrase.</p>
+        <div class="auth-intro-actions">
+          <button type="button" id="auth-how-it-works" class="ghost compact">How does this work?</button>
+        </div>
       </div>
 
       <section class="card" id="access">
@@ -214,7 +221,7 @@
             <span id="invite-banner-text">Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</span>
             <button type="button" id="copy-invite-code" class="secondary compact">Copy code for app</button>
           </div>
-          <p id="ios-install-hint" class="hint" hidden>On iPhone, Safari tabs and Home Screen apps keep separate local storage. After joining, keep your 12-word phrase handy if you also add Proxeny to your Home Screen.</p>
+          <p id="ios-install-hint" class="hint" hidden>On iPhone, Safari tabs and Home Screen apps keep separate local storage. After joining, keep your 12-word phrase handy if you also add this app to your Home Screen.</p>
           <div id="unlock-passkey" class="stack passkey-unlock" hidden>
             <button type="button" id="unlock-passkey-btn">Unlock with passkey</button>
             <p class="hint">Uses Face ID, Touch ID, or your device passkey to decrypt your locally saved recovery phrase.</p>
@@ -273,6 +280,14 @@
         <div id="board-shortcuts" class="shortcuts-drawer" hidden>
           <code>j</code>/<code>k</code> move · <code>o</code>/<code>Enter</code> toggle · <code>h</code> collapse · <code>r</code> reply · <code>e</code> edit · <code>n</code> new post · <code>gg</code>/<code>G</code> top/bottom · <code>R</code> refresh · <code>1</code>–<code>5</code> tabs · <code>Esc</code> close
         </div>
+
+        <aside id="board-motd" class="motd-banner" aria-label="Community notice" hidden>
+          <div class="motd-head">
+            <span class="eyebrow">Notice</span>
+            <button type="button" id="board-motd-dismiss" class="ghost compact">Dismiss</button>
+          </div>
+          <p id="board-motd-body" class="motd-body"></p>
+        </aside>
 
         <section id="handle-onboarding-banner" class="card handle-onboarding" aria-live="polite" hidden></section>
 
@@ -411,11 +426,19 @@
         </div>
         <div class="view-actions">
           <span id="active-epoch" class="eyebrow"></span>
+          <button type="button" id="membership-how-it-works" class="ghost compact">How does this work?</button>
         </div>
       </div>
 
       <div class="panel-grid">
         <div class="panel-stack">
+          <section class="card" id="membership-guide-card" hidden>
+            <div class="panel-head"><h3 id="membership-guide-title">About</h3></div>
+            <div class="panel-body">
+              <div id="membership-guide-body" class="community-prose"></div>
+            </div>
+          </section>
+
           <section class="card" id="persona-card" hidden>
             <div class="panel-head"><h3>Community handle</h3></div>
             <div class="panel-body">
@@ -616,6 +639,65 @@
         </div>
       </section>
 
+      <section class="card wide" id="admin-copy-card">
+        <div class="panel-head"><h3>Community copy, guide &amp; notice</h3></div>
+        <div class="panel-body">
+          <form id="admin-copy-form" class="stack">
+            <div class="admin-copy-section stack">
+              <div class="field-row">
+                <span class="eyebrow">Message of the day</span>
+                <span class="badge neutral">Members in good standing</span>
+              </div>
+              <label for="admin-motd">Current notice on Boards (leave blank to clear)
+                <textarea id="admin-motd" name="motd" rows="2" maxlength="600" placeholder="Shown quietly at the top of Boards until updated or dismissed."></textarea>
+              </label>
+              <div class="actions">
+                <button type="button" id="admin-motd-clear" class="ghost compact">Clear notice</button>
+              </div>
+            </div>
+
+            <div class="admin-copy-section stack divider">
+              <div class="field-row">
+                <span class="eyebrow">Front door</span>
+                <span class="badge neutral">Visible before unlock</span>
+              </div>
+              <p class="hint">Keep private society details out of the front door; anyone who reaches this URL can read it before unlocking.</p>
+              <label for="admin-welcome-heading">Welcome heading (optional)
+                <input id="admin-welcome-heading" name="welcome_heading" maxlength="120" placeholder="e.g. Welcome to this private society">
+              </label>
+              <label for="admin-welcome-body">Welcome introduction (optional)
+                <textarea id="admin-welcome-body" name="welcome_body" rows="3" maxlength="1200" placeholder="Short explanation shown before unlock and on invitation links."></textarea>
+              </label>
+              <label for="admin-invite-only-note">Invite-only note (optional)
+                <textarea id="admin-invite-only-note" name="invite_only_note" rows="2" maxlength="400" placeholder="Shown on the unlock screen when invite-only mode is active."></textarea>
+              </label>
+            </div>
+
+            <div class="admin-copy-section stack divider">
+              <div class="field-row">
+                <span class="eyebrow">Member guide</span>
+                <span class="badge neutral">Members in good standing</span>
+              </div>
+              <p class="hint">Delivered only to members in good standing after authentication. Plain text only: use <code>## Heading</code> for sections, <code>- item</code> for lists, and blank lines between paragraphs.</p>
+              <label for="admin-guide-title">Guide title
+                <input id="admin-guide-title" name="guide_title" maxlength="80" placeholder="About">
+              </label>
+              <label for="admin-guide-body">Charter / explanation
+                <textarea id="admin-guide-body" name="guide_body" rows="8" maxlength="16000" placeholder="## Purpose&#10;&#10;Explain what this community is for, its norms, and how to use categories and private replies."></textarea>
+              </label>
+              <details>
+                <summary>Preview guide</summary>
+                <div id="admin-guide-preview" class="community-prose details-body"></div>
+              </details>
+            </div>
+
+            <div class="actions">
+              <button type="submit">Save copy</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
       <section class="card wide">
         <div class="panel-head">
           <h3>Stewards</h3>
@@ -699,5 +781,37 @@
       </div>
     </div>
   </main>
+
+  <dialog id="how-it-works-dialog" class="info-dialog" aria-labelledby="how-it-works-title">
+    <div class="info-dialog-head">
+      <div>
+        <span class="eyebrow">Architecture &amp; privacy</span>
+        <h3 id="how-it-works-title">How this private community works</h3>
+      </div>
+      <button type="button" id="how-it-works-close" class="ghost compact">Close</button>
+    </div>
+    <div class="info-dialog-body community-prose">
+      <p>Your membership is held as a twelve-word recovery phrase generated on your device. No email address, phone number, or central password is kept, and no administrator can reset your phrase.</p>
+      <h4>Two separated roles</h4>
+      <ul>
+        <li><strong>The Standing Directory</strong> records who is in good standing and issues blind-signed passes for each term. It cannot see what you post, reply to, or vote on.</li>
+        <li><strong>The Coordinator</strong> stores encrypted posts, replies, polls, and messages, and checks zero-knowledge membership proofs on each action. It never sees your name or directory identity.</li>
+      </ul>
+      <h4>Reading, handles &amp; private replies</h4>
+      <p>Everything posted in a term is encrypted for members on that term’s roll and verified on your device against signed checkpoints. You choose a handle (or post without one when allowed) and can exchange encrypted private replies without revealing who you are until you choose to.</p>
+      <p class="info-dialog-proto">This private community runs on the open <a href="https://proxeny.net" target="_blank" rel="noopener noreferrer">proxeny.net</a> protocol.</p>
+    </div>
+  </dialog>
+
+  <dialog id="member-guide-dialog" class="info-dialog" aria-labelledby="member-guide-dialog-title">
+    <div class="info-dialog-head">
+      <div>
+        <span class="eyebrow">Members in good standing</span>
+        <h3 id="member-guide-dialog-title">About</h3>
+      </div>
+      <button type="button" id="member-guide-close" class="ghost compact">Close</button>
+    </div>
+    <div id="member-guide-dialog-body" class="info-dialog-body community-prose"></div>
+  </dialog>
 </body>
 </html>

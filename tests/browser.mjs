@@ -29,7 +29,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#board-panel').isVisible(), false);
     assert.equal(await page.locator('#membership-panel').isVisible(), false);
     assert.equal(await page.locator('#manage-handle').count(), 0);
-    assert.equal(await page.title(), 'Sample community · Proxeny');
+    assert.equal(await page.title(), 'Sample community');
     assert.match(await page.locator('meta[name=viewport]').getAttribute('content'), /viewport-fit=cover/u);
     assert.equal(await page.locator('meta[name=apple-mobile-web-app-capable]').getAttribute('content'), 'yes');
     assert.equal(await page.locator('link[rel=apple-touch-icon]').getAttribute('href'), './icon-192.png');

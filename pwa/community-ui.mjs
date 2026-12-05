@@ -86,7 +86,7 @@ export const TermHold = Object.freeze({
   NotRenewed: 'not_renewed',
 });
 
-export function communityUi(config, changeBusy, refreshMembership) {
+export function communityUi(config, changeBusy, refreshMembership, { onCopyChange = () => {} } = {}) {
   let selected = 'board';
   let userNavigated = false;
   let memberRole = 'member';
@@ -97,6 +97,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     getCommunity: () => client,
     refreshMembership,
     onPolicyChange: nextPolicy => applyPostingPolicy(nextPolicy),
+    onCopyChange,
   });
   const linkPolicy = config.links ?? LinkPolicy.Plain;
   const jobsEnabled = Boolean(config.features?.jobs);

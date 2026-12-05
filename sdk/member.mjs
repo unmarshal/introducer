@@ -109,12 +109,21 @@ export async function getManifestConditional(config, cached, fetcher = fetch) {
   return { manifest: verifying(() => trustManifest(config, result.data)), etag: result.etag, notModified: false };
 }
 
-export async function lookupMember(config, entropy, fetcher) {
+export async function getDirectoryStatusConditional(config, fetcher = fetch, etag = undefined) {
+  return apiConditional(config.directoryUrl, '/api/directory/status', fetcher, {}, etag);
+}
+
+export async function lookupMember(config, entropy, fetcher, { knownCopyVersion } = {}) {
   const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
   try {
     const { nonce } = await api(config.directoryUrl, '/api/directory/challenge', { auth_pubkey }, fetcher);
     const auth_sig = signValue(seed, lookupRequest(config.deploymentId, auth_pubkey, nonce));
-    return await api(config.directoryUrl, '/api/directory/lookup', { auth_pubkey, nonce, auth_sig }, fetcher);
+    return await api(config.directoryUrl, '/api/directory/lookup', {
+      auth_pubkey,
+      nonce,
+      auth_sig,
+      ...(knownCopyVersion === undefined ? {} : { known_copy_version: knownCopyVersion }),
+    }, fetcher);
   } finally {
     seed.fill(0);
   }
@@ -287,6 +296,7 @@ export function adminClient(config, entropy, fetcher) {
     adminMutePersona: persona_pk_hash => call('mute-persona', { persona_pk_hash }),
     adminUnmutePersona: persona_pk_hash => call('unmute-persona', { persona_pk_hash }),
     adminUpdatePolicy: posting_policy => call('policy', { posting_policy }),
+    adminUpdateGuide: ({ front_door, member_guide, motd }) => call('guide', { front_door, member_guide, motd }),
     adminMintGrant: options => call('grants/mint', options),
     adminRevokeAdmin: pseudonym_id => call('admins/revoke', { pseudonym_id }),
   };

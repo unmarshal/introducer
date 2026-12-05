@@ -2,7 +2,10 @@ import { hashValue, validPublicKey } from '../sdk/crypto.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
 import { ApiError } from '../sdk/member.mjs';
 import { renderQrSvg } from '../sdk/qr.mjs';
-import { byId, node } from '../sdk/ui.mjs';
+import { byId, node, renderGuideBlocks } from '../sdk/ui.mjs';
+import {
+  emptyCommunityCopy, parseFrontDoor, parseGuideBlocks, parseMemberGuide, parseMotd,
+} from '../sdk/guide.mjs';
 import { reviewAct } from './guard.mjs';
 import { formatInviteCsv } from './onboarding.mjs';
 
@@ -31,12 +34,15 @@ function emptyRow(columns, text) {
 }
 
 // DOM and network shell. All authority remains in signed server decisions.
-export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPolicyChange = () => {} }) {
+export function adminUi({
+  run, getAdmin, getCommunity, refreshMembership, onPolicyChange = () => {}, onCopyChange = () => {},
+}) {
   let setup;
   let quorum;
   let mintedBatch;
   let selectedShares = new Set();
   let openedEscrow = [];
+  let copyDirty = false;
 
   function confirm(host, text, action, successMessage) {
     host.replaceChildren(
@@ -275,6 +281,24 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     byId('admin-directory').replaceChildren(...(rows.length ? rows : [emptyRow(4, 'No members registered.')]));
   }
 
+  function renderGuidePreview() {
+    const preview = byId('admin-guide-preview');
+    const body = byId('admin-guide-body')?.value ?? '';
+    renderGuideBlocks(preview, parseGuideBlocks(body), 'No guide published yet.');
+  }
+
+  function renderCopyEditor() {
+    if (copyDirty) return;
+    const copy = setup?.community_copy ?? emptyCommunityCopy();
+    if (byId('admin-motd')) byId('admin-motd').value = copy.motd ?? '';
+    if (byId('admin-welcome-heading')) byId('admin-welcome-heading').value = copy.front_door?.welcome_heading ?? '';
+    if (byId('admin-welcome-body')) byId('admin-welcome-body').value = copy.front_door?.welcome_body ?? '';
+    if (byId('admin-invite-only-note')) byId('admin-invite-only-note').value = copy.front_door?.invite_only_note ?? '';
+    if (byId('admin-guide-title')) byId('admin-guide-title').value = copy.member_guide?.title ?? 'About';
+    if (byId('admin-guide-body')) byId('admin-guide-body').value = copy.member_guide?.body ?? '';
+    renderGuidePreview();
+  }
+
   async function load() {
     const admin = getAdmin();
     if (!admin) return;
@@ -289,6 +313,7 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     renderEpochControls();
     renderInvites(admin);
     renderAdmins(admin);
+    renderCopyEditor();
     renderDirectory(members);
     if (quorum.threshold && quorum.total) {
       // Custody is not separated in this release: say so wherever the stewards' functions are offered.
@@ -355,6 +380,37 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
         : 'Open Term ' + epoch + '? Registered members in good standing will be able to join the roll.';
     confirm(byId('admin-epoch-confirm'), prompt, () => getAdmin().adminOpenEpoch(epoch), 'Term ' + epoch + ' is open.');
   });
+
+  byId('admin-copy-form')?.addEventListener('input', event => {
+    copyDirty = true;
+    if (event.target === byId('admin-guide-body')) renderGuidePreview();
+  });
+  byId('admin-motd-clear')?.addEventListener('click', () => {
+    const motdField = byId('admin-motd');
+    if (motdField) {
+      motdField.value = '';
+      copyDirty = true;
+    }
+  });
+  submit('admin-copy-form', async data => {
+    const update = {
+      front_door: parseFrontDoor({
+        welcome_heading: data.welcome_heading ?? '',
+        welcome_body: data.welcome_body ?? '',
+        invite_only_note: data.invite_only_note ?? '',
+      }),
+      member_guide: parseMemberGuide({
+        title: data.guide_title ?? '',
+        body: data.guide_body ?? '',
+      }),
+      motd: parseMotd(data.motd ?? ''),
+    };
+    const saved = await getAdmin().adminUpdateGuide(update);
+    copyDirty = false;
+    setup = { ...setup, community_copy: saved.community_copy };
+    renderCopyEditor();
+    onCopyChange(saved.community_copy);
+  }, 'Saving community copy…', 'Community copy saved.');
 
   submit('admin-policy-form', async data => {
     await getAdmin().adminUpdatePolicy(data.posting_policy);
@@ -467,6 +523,9 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       mintedBatch = undefined;
       selectedShares = new Set();
       openedEscrow = [];
+      copyDirty = false;
+      byId('admin-copy-form')?.reset();
+      byId('admin-guide-preview')?.replaceChildren();
       for (const id of [
         'admin-qr-cards', 'admin-members', 'admin-moderators', 'admin-muted', 'admin-batches', 'admin-directory',
         'admin-revealed', 'admin-epoch-confirm', 'admin-invite-confirm', 'admin-member-confirm', 'admin-mod-confirm', 'admin-decrypt-confirm',

@@ -13,6 +13,30 @@ const artifacts = {
   'semaphore-16.zkey': '948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5',
 };
 
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+/** Rewrite static shell chrome metadata (<title>, iOS web-app title, manifest) for the configured community. */
+export function applyBrandingToChrome({ indexHtml, manifestText, communityName }) {
+  const escapedName = escapeHtml(communityName);
+  const nextIndexHtml = indexHtml
+    .replace('<title>Member · Proxeny</title>', '<title>' + escapedName + '</title>')
+    .replace('<meta name="apple-mobile-web-app-title" content="Proxeny">', '<meta name="apple-mobile-web-app-title" content="' + escapedName + '">');
+  const webManifest = JSON.parse(manifestText);
+  webManifest.name = communityName;
+  webManifest.short_name = communityName.slice(0, 24);
+  return {
+    indexHtml: nextIndexHtml,
+    manifestText: JSON.stringify(webManifest, null, 2) + '\n',
+  };
+}
+
 function bundle(args) {
   const candidates = [...new Set([
     process.env.ROLLDOWN_BIN ?? 'rolldown', 'rolldown', resolve(root, 'node_modules/.bin/rolldown'),
@@ -115,7 +139,17 @@ export async function build({
       writeFileSync(destination, readFileSync(resolve(root, 'pwa', file)));
     }
   }
-  const { branding } = parseCommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
+  const { communityName, branding } = parseCommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
+  const indexPath = resolve(pwaDir, 'index.html');
+  const manifestPath = resolve(pwaDir, 'manifest.webmanifest');
+  const brandedChrome = applyBrandingToChrome({
+    indexHtml: readFileSync(indexPath, 'utf8'),
+    manifestText: readFileSync(manifestPath, 'utf8'),
+    communityName,
+  });
+  writeFileSync(indexPath, brandedChrome.indexHtml);
+  writeFileSync(manifestPath, brandedChrome.manifestText);
+
   const brandingRoot = communityJsonPath ? dirname(communityJsonPath) : resolve(root, 'pwa');
   for (const file of new Set([branding.favicon, branding.image].filter(Boolean))) {
     const candidate = resolve(brandingRoot, file);

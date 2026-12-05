@@ -4,14 +4,17 @@ import {
 import {
   api, ApiError, adminClient, claimAdminGrant, extractAdminGrantCode, claimInvite, extractInviteCode,
   parseRedemptionCode, RedemptionCodeKind, checkMembershipConditional, enrollMember,
-  getManifestConditional, issueMember, lookupMember,
+  getDirectoryStatusConditional, getManifestConditional, issueMember, lookupMember,
 } from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
 import { PostingPolicy, verifying, verifyRosterPinTransition } from '../sdk/history.mjs';
 import { rollHandle } from '../sdk/persona.mjs';
-import { byId, message, node } from '../sdk/ui.mjs';
+import { byId, message, node, renderGuideBlocks } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
 import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../sdk/config.mjs';
+import {
+  emptyCommunityCopy, hasMemberGuideContent, motdDismissalKey, parseFrontDoor, parseGuideBlocks,
+} from '../sdk/guide.mjs';
 import { communityUi, TermHold } from './community-ui.mjs';
 import { classifyCheckFailure, describeCheckFailure, StatusTone } from './check-failure.mjs';
 import {
@@ -44,6 +47,12 @@ let redeemedEpoch = null;
 let storageKey;
 let passkeyStorageKey;
 let sessionKey;
+let frontDoorStorageKey;
+let statusEtag;
+let frontDoor = emptyCommunityCopy().front_door;
+let knownCopyVersion = 0;
+let memberGuide = null;
+let currentMotd = '';
 let community;
 let communityEpoch;
 let manifestCache;
@@ -99,6 +108,113 @@ function syncThemeChrome(prefersLight) {
     const ground = getComputedStyle(document.documentElement).getPropertyValue('--ground').trim();
     meta.setAttribute('content', ground || THEME_COLORS[effective]);
   }
+}
+
+function renderFrontDoor() {
+  const heading = byId('auth-heading');
+  if (heading) heading.textContent = frontDoor.welcome_heading || 'Unlock your membership';
+  const blocks = parseGuideBlocks(frontDoor.welcome_body);
+  for (const id of ['auth-welcome-body', 'onboarding-welcome-body']) {
+    const container = byId(id);
+    if (!container) continue;
+    renderGuideBlocks(container, blocks);
+    container.hidden = blocks.length === 0;
+  }
+  syncOnboardingControls();
+}
+
+function applyFrontDoor(nextFrontDoor) {
+  frontDoor = parseFrontDoor(nextFrontDoor ?? {});
+  renderFrontDoor();
+}
+
+function renderMemberGuide() {
+  const show = !locked() && !wizardActive() && hasMemberGuideContent(memberGuide);
+  const title = memberGuide?.title || 'About';
+  const openBtn = byId('open-guide-btn');
+  if (openBtn) {
+    openBtn.textContent = title;
+    openBtn.hidden = !show;
+  }
+  const card = byId('membership-guide-card');
+  if (card) card.hidden = !show;
+  if (byId('membership-guide-title')) byId('membership-guide-title').textContent = title;
+  if (byId('member-guide-dialog-title')) byId('member-guide-dialog-title').textContent = title;
+  const blocks = show ? parseGuideBlocks(memberGuide.body) : [];
+  renderGuideBlocks(byId('membership-guide-body'), blocks);
+  renderGuideBlocks(byId('member-guide-dialog-body'), blocks);
+  if (!show && byId('member-guide-dialog')?.open) {
+    byId('member-guide-dialog').close();
+  }
+}
+
+function renderMotd() {
+  const banner = byId('board-motd');
+  const body = byId('board-motd-body');
+  if (!banner || !body) return;
+  if (locked() || wizardActive() || !currentMotd || !config) {
+    banner.hidden = true;
+    body.textContent = '';
+    return;
+  }
+  let dismissed = false;
+  try {
+    dismissed = localStorage.getItem(motdDismissalKey(config.deploymentId, currentMotd)) === '1';
+  } catch { /* Ignore unavailable localStorage. */ }
+  if (dismissed) {
+    banner.hidden = true;
+    return;
+  }
+  body.textContent = currentMotd;
+  banner.hidden = false;
+}
+
+function applyMemberCopy(copy) {
+  if (!copy || typeof copy !== 'object') return;
+  if (Number.isInteger(copy.copy_version)) knownCopyVersion = copy.copy_version;
+  if (copy.member_guide !== undefined) memberGuide = copy.member_guide;
+  if (copy.motd !== undefined) currentMotd = copy.motd;
+  renderMemberGuide();
+  renderMotd();
+}
+
+function persistFrontDoor(nextFrontDoor) {
+  const next = parseFrontDoor(nextFrontDoor ?? {});
+  try {
+    if (next.welcome_heading || next.welcome_body || next.invite_only_note) {
+      localStorage.setItem(frontDoorStorageKey, JSON.stringify(next));
+    } else {
+      localStorage.removeItem(frontDoorStorageKey);
+    }
+  } catch { /* Ignore unavailable localStorage. */ }
+  applyFrontDoor(next);
+}
+
+async function refreshFrontDoor() {
+  if (!config) return;
+  try {
+    const result = await getDirectoryStatusConditional(config, fetch, statusEtag);
+    statusEtag = result.etag;
+    if (result.notModified) return;
+    persistFrontDoor(result.data?.front_door ?? {});
+  } catch {
+    // Out-of-contact Directory must not block unlock; cached front-door copy remains visible.
+  }
+}
+
+function wireInfoDialog(dialogId, openerIds, closeId) {
+  const dialog = byId(dialogId);
+  if (!dialog) return;
+  for (const openerId of openerIds) {
+    byId(openerId)?.addEventListener('click', () => {
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+    });
+  }
+  byId(closeId)?.addEventListener('click', () => dialog.close?.());
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) dialog.close?.();
+  });
 }
 function storedWrap() {
   return localStorage.getItem(storageKey);
@@ -472,6 +588,8 @@ function finishOnboardingWizard() {
     communityEpoch = readyEpoch;
     community.update(readyClient, readyEpoch);
   }
+  renderMemberGuide();
+  renderMotd();
   message('');
 }
 
@@ -504,7 +622,13 @@ function lock() {
   manifestCache = undefined;
   snapshotCache.clear();
   memberRole = 'member';
+  knownCopyVersion = 0;
+  memberGuide = null;
+  currentMotd = '';
   community.lock();
+  renderMemberGuide();
+  renderMotd();
+  if (byId('how-it-works-dialog')?.open) byId('how-it-works-dialog').close();
   redeemedEpoch = null;
   byId('identity').hidden = true;
   byId('auth-key').value = '';
@@ -666,7 +790,7 @@ async function refresh(refreshMode) {
   refreshDelay = 10_000;
   try {
     // Run directory lookup in parallel with manifest + snapshot verification to eliminate 2 sequential RTTs.
-    const lookupPromise = lookupMember(config, material);
+    const lookupPromise = lookupMember(config, material, undefined, { knownCopyVersion });
     // Attach a noop catch so an early rejection while manifest is still awaiting never triggers unhandledrejection.
     lookupPromise.catch(() => {});
     const manifestResult = await awaitCurrent(getManifestConditional(config, manifestCache));
@@ -702,7 +826,7 @@ async function refresh(refreshMode) {
         if (terminal) {
           pendingInvite = undefined;
           if (error.status === 409 && error.message === 'Directory public key already registered') {
-            member = await awaitCurrent(lookupMember(config, material));
+            member = await awaitCurrent(lookupMember(config, material, undefined, { knownCopyVersion }));
           }
           inviteNotice = error.message + '. ' + (member.standing === 'unregistered'
             ? 'Ask the person who invited you for a new invitation.' : 'Continuing with your existing membership.');
@@ -732,6 +856,15 @@ async function refresh(refreshMode) {
       }
     }
     memberRole = member.standing === 'active' && member.role === 'admin' ? 'admin' : 'member';
+    if (member.standing === 'active') {
+      if (member.copy_version !== undefined) applyMemberCopy(member);
+    } else {
+      knownCopyVersion = 0;
+      memberGuide = null;
+      currentMotd = '';
+      renderMemberGuide();
+      renderMotd();
+    }
     community.setMemberRole(memberRole, memberRole === 'admin' ? adminClient(config, entropy) : undefined);
     byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
     byId('manual-onboarding').hidden = member.standing !== 'unregistered'
@@ -1140,9 +1273,16 @@ function syncOnboardingControls() {
   });
   const generateBtn = byId('generate');
   if (generateBtn) generateBtn.hidden = !allowGenerate;
+  const inviteOnlyActive = config.onboardingMode === OnboardingMode.InviteOnly && !pendingInvite;
+  const customInviteNote = frontDoor.invite_only_note;
+  const authInviteNote = byId('auth-invite-only-note');
+  if (authInviteNote) {
+    authInviteNote.textContent = customInviteNote;
+    authInviteNote.hidden = !inviteOnlyActive || !customInviteNote;
+  }
   const inviteOnlyNote = byId('invite-only-note');
   if (inviteOnlyNote) {
-    inviteOnlyNote.hidden = config.onboardingMode !== OnboardingMode.InviteOnly || Boolean(pendingInvite);
+    inviteOnlyNote.hidden = !inviteOnlyActive || Boolean(customInviteNote);
   }
 }
 
@@ -1460,15 +1600,39 @@ async function initialize() {
   image.hidden = !config.branding.image;
   if (config.branding.image) image.src = config.branding.image;
   byId('community').textContent = config.communityName;
-  document.title = config.communityName + ' · Proxeny';
+  document.title = config.communityName;
   pins = await openPins();
   storageKey = 'introducer-wrap:' + config.deploymentId;
   passkeyStorageKey = 'proxeny-passkey-wrap:' + config.deploymentId;
   sessionKey = 'proxeny-session:' + config.deploymentId;
+  frontDoorStorageKey = 'proxeny-front-door:' + config.deploymentId;
+  try {
+    const cachedFrontDoor = localStorage.getItem(frontDoorStorageKey);
+    if (cachedFrontDoor) applyFrontDoor(JSON.parse(cachedFrontDoor));
+  } catch { /* Ignore unavailable or malformed localStorage cache. */ }
+  wireInfoDialog('how-it-works-dialog', ['auth-how-it-works', 'onboarding-how-it-works', 'membership-how-it-works'], 'how-it-works-close');
+  wireInfoDialog('member-guide-dialog', ['open-guide-btn'], 'member-guide-close');
+  byId('board-motd-dismiss')?.addEventListener('click', () => {
+    if (currentMotd && config) {
+      try { localStorage.setItem(motdDismissalKey(config.deploymentId, currentMotd), '1'); }
+      catch { /* Ignore unavailable localStorage. */ }
+    }
+    byId('board-motd').hidden = true;
+  });
   community = communityUi(config, working => {
     communityBusy = working;
     byId('lock').disabled = busy || communityBusy;
-  }, () => void refresh('manual'));
+  }, () => void refresh('manual'), {
+    onCopyChange: saved => {
+      if (saved?.front_door) persistFrontDoor(saved.front_door);
+      applyMemberCopy({
+        copy_version: saved?.version,
+        member_guide: saved?.member_guide,
+        motd: saved?.motd,
+      });
+    },
+  });
+  void refreshFrontDoor();
   byId('generate').disabled = false;
   restoreButton.disabled = false;
   syncOnboardingControls();

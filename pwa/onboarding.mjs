@@ -135,7 +135,7 @@ export function recoveryKeyFilename(communityName) {
     .replace(/[^a-z0-9]+/gu, '-')
     .replace(/^-+|-+$/gu, '');
   const trimmed = normalized.slice(0, 40).replace(/-+$/u, '');
-  const prefix = trimmed || 'proxeny';
+  const prefix = trimmed || 'community';
   return prefix + '-recovery-key.txt';
 }
 

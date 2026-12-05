@@ -100,7 +100,14 @@ try {
   writeFileSync(join(root, 'pwa', 'community.json'), JSON.stringify({ ...template, branding }));
   const buildPaths = await build({ pwaDir: join(root, 'pwa') });
   assert.equal(readFileSync(join(buildPaths.pwaDir, 'brand', 'mark.svg'), 'utf8'), mark);
-  for (const file of ['index.html', 'member.js', 'community.json']) assert(existsSync(join(buildPaths.pwaDir, file)));
+  for (const file of ['index.html', 'member.js', 'community.json', 'manifest.webmanifest']) assert(existsSync(join(buildPaths.pwaDir, file)));
+  const builtIndex = readFileSync(join(buildPaths.pwaDir, 'index.html'), 'utf8');
+  assert(builtIndex.includes('<title>' + template.communityName + '</title>'));
+  assert(!builtIndex.includes('<title>Member · Proxeny</title>'));
+  assert(builtIndex.includes('<meta name="apple-mobile-web-app-title" content="' + template.communityName + '">'));
+  const builtManifest = JSON.parse(readFileSync(join(buildPaths.pwaDir, 'manifest.webmanifest'), 'utf8'));
+  assert.equal(builtManifest.name, template.communityName);
+  assert.equal(builtManifest.short_name, template.communityName.slice(0, 24));
 
   const pwa = await startPwa({ port: 0, dist: buildPaths.pwaDir });
   services.push(pwa);

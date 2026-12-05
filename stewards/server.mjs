@@ -22,6 +22,9 @@ import { DirectoryRole, AdminGrantAction, parseCommunityAdminEnvelope, parseMint
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 import { deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
+import {
+  emptyCommunityCopy, hasFrontDoorContent, parseCommunityCopyUpdate, parseStoredCommunityCopy,
+} from '../sdk/guide.mjs';
 
 const DIRECTORY_SCHEMA = `
   CREATE TABLE IF NOT EXISTS admins (auth_pubkey TEXT PRIMARY KEY, label TEXT NOT NULL DEFAULT '', granted_at INTEGER NOT NULL) STRICT;
@@ -208,6 +211,13 @@ export async function startStewards({
 
   const getActiveEpoch = () => Number(db.prepare('SELECT value FROM settings WHERE name = ?').get('active_epoch')?.value ?? 0) || null;
   const getEpochKey = epoch => db.prepare('SELECT * FROM epoch_keys WHERE epoch = ?').get(epoch);
+  const readCommunityCopy = () => {
+    const row = db.prepare('SELECT value FROM settings WHERE name = ?').get('community_copy');
+    return row ? parseStoredCommunityCopy(JSON.parse(row.value)) : emptyCommunityCopy();
+  };
+  const writeCommunityCopy = copy => {
+    db.prepare('INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)').run('community_copy', JSON.stringify(copy));
+  };
 
   async function callCoordinator(route, body, extraHeaders = {}) {
     const endpointUrl = coordinatorEndpoint(coordinatorUrl, route);
@@ -423,7 +433,23 @@ export async function startStewards({
           PK_stewards: setup.PK_stewards, threshold: setup.threshold, total: setup.total,
           ...epoch, directory_epoch: getActiveEpoch(),
           invites: handleListInvites(), moderators: listModerators(), admins: listAdmins(db),
+          community_copy: readCommunityCopy(),
         };
+      }
+      case '/api/admin/guide': {
+        const parsed = validated(() => parseCommunityCopyUpdate(payload));
+        const next = transaction(db, () => {
+          authorize();
+          const prev = readCommunityCopy();
+          const updated = {
+            version: prev.version + 1,
+            updated_at: nowSeconds(),
+            ...parsed,
+          };
+          writeCommunityCopy(updated);
+          return updated;
+        });
+        return { community_copy: next };
       }
       case '/api/admin/members': {
         fields(payload, []);
@@ -531,8 +557,13 @@ export async function startStewards({
   }
 
   function handleLookup(body) {
-    const { auth_pubkey, nonce, auth_sig } = fields(body, ['auth_pubkey', 'nonce', 'auth_sig']);
+    const { auth_pubkey, nonce, auth_sig, known_copy_version } = fields(
+      body, ['auth_pubkey', 'nonce', 'auth_sig'], ['known_copy_version'],
+    );
     demand(isHex(auth_pubkey, 32) && isHex(nonce, 32) && isHex(auth_sig, 64), 'Invalid lookup encoding');
+    if (known_copy_version !== undefined) {
+      demand(Number.isInteger(known_copy_version) && known_copy_version >= 0, 'Invalid copy version');
+    }
 
     return transaction(db, () => {
       const savedChallenge = db.prepare('SELECT * FROM challenges WHERE nonce = ?').get(nonce);
@@ -549,7 +580,20 @@ export async function startStewards({
       });
 
       db.prepare('DELETE FROM challenges WHERE nonce = ?').run(decision.deleteNonce);
-      return decision.result;
+      const result = decision.result;
+      // Only active members receive member-only guide and MOTD copy, and only when stale.
+      if (result.standing === 'active' && known_copy_version !== undefined) {
+        const copy = readCommunityCopy();
+        if (copy.version !== known_copy_version) {
+          return {
+            ...result,
+            copy_version: copy.version,
+            member_guide: copy.member_guide,
+            motd: copy.motd,
+          };
+        }
+      }
+      return result;
     });
   }
 
@@ -768,7 +812,9 @@ export async function startStewards({
           ? 4 * 1024 * 1024
           : (path === '/api/admin/onboard' || path === '/api/admin/revoke')
             ? 256 * 1024
-            : 24 * 1024;
+            : path === '/api/admin/guide'
+              ? 32 * 1024
+              : 24 * 1024;
         const request = consumeCommunityAdmin(path, await readJson(req, limit));
         return send(res, await handleCommunityAdmin(path, request.payload,
           () => requireCommunityAdmin(request.auth_pubkey)));
@@ -782,7 +828,14 @@ export async function startStewards({
         if (cors(req, res, corsOptions)) {
           return;
         }
-        if (path === '/api/directory/status') return sendConditional(req, res, { active_epoch: getActiveEpoch() });
+        if (path === '/api/directory/status') {
+          const copy = readCommunityCopy();
+          return sendConditional(req, res, {
+            active_epoch: getActiveEpoch(),
+            ...(hasFrontDoorContent(copy.front_door) ? { front_door: copy.front_door } : {}),
+            ...(copy.version > 0 ? { copy_version: copy.version } : {}),
+          });
+        }
         if (path === '/api/directory/moderators') return sendConditional(req, res, { moderators: listModerators() });
         const body = await readJson(req);
         if (path === '/api/mod/hide') return send(res, await handleModHide(body));
