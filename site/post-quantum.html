@@ -87,7 +87,7 @@
           <div class="primitive">
             <p class="label">03 / Steward escrow &amp; revocation</p>
             <h3>Threshold custody with hybrid enforcement</h3>
-            <p>Escrow format <code>v2</code> splits 256-bit DEKs via <code>GF(256)</code> Shamir sharing wrapped under each steward’s <code>X-Wing</code> key. Quorum standing revocations require both valid <code>Ed25519</code> and <code>ML-DSA-65</code> signatures from threshold stewards.</p>
+            <p>Escrow format <code>v2</code> splits 256-bit DEKs via <code>GF(256)</code> Shamir sharing wrapped under each steward’s <code>X-Wing</code> key. Quorum standing revocations require both valid <code>Ed25519</code> and <code>ML-DSA-65</code> signatures from threshold stewards. (In the current reference release, the Directory holds all shares; separate steward custody is planned.)</p>
           </div>
           <div class="primitive">
             <p class="label">04 / Live auth, issuance &amp; ZK</p>
@@ -152,7 +152,7 @@
             </tr>
             <tr>
               <th scope="row">Digests &amp; membership tree</th>
-              <td data-label="Primitives"><code>SHA-256</code>, <code>SHA-384</code>, <code>Poseidon2</code> (BN254)</td>
+              <td data-label="Primitives"><code>SHA-256</code>, <code>SHA-384</code>, <code>Poseidon</code> (BN254, 2-input)</td>
               <td data-label="Status"><span class="status status-sym">Hash / field</span></td>
               <td data-label="Details &amp; source">Domain tags, manifest fingerprints, nullifier scopes, and LeanIMT Merkle nodes (note: Grover halves preimage security from 256-bit to ~128-bit classical equivalent).</td>
             </tr>
@@ -178,7 +178,7 @@
               <th scope="row">Anonymous membership proofs</th>
               <td data-label="Primitives"><code>Semaphore v4</code> (Groth16 over BN254)</td>
               <td data-label="Status"><span class="status status-classical">Classical</span></td>
-              <td data-label="Details &amp; source">16-level LeanIMT SNARK verified natively in Rust via <code>ark-groth16</code>. Planned for Phase 4.</td>
+              <td data-label="Details &amp; source">Depth-16 Semaphore v4 SNARK over the LeanIMT verified natively in Rust via <code>ark-groth16</code>. Planned for Phase 4.</td>
             </tr>
           </tbody>
         </table>

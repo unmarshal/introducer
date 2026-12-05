@@ -4,6 +4,8 @@ Concrete companion to [EVENT.md](EVENT.md). This profile does not change enrollm
 semantics. Deployment ID, origin, live signing key and deadlines remain unset.
 The identity/tree profile is [interop v1](../interop/README.md).
 
+> **Scope note:** This document specifies the frozen **v1 single-epoch interop profile** (`introducer-*-v1`, 10,000-leaf cap) retained by [`interop/`](../interop/README.md). The shipped multi-epoch Coordinator enforces `epoch-genesis-v2`, `epoch-entry-v2`, `epoch-checkpoint-v2`, and a 5,000-leaf / 10,000-entry cap **per epoch history** ([`crates/proxeny-core/src/tree.rs`](../crates/proxeny-core/src/tree.rs), [`sdk/history.mjs`](../sdk/history.mjs)).
+
 ## Canonical bytes
 
 Every signed/hashed value is a JSON array, encoded as UTF-8 with no BOM,

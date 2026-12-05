@@ -9,9 +9,9 @@ Proxeny deploys three services with four trust boundaries. The [Member PWA](../p
 | Member device | Phrase entropy, derived membership and authentication keys, board key, local filters, checkpoint pins |
 | Coordinator | Commitments, public signed history, spent token digests, scoped nullifiers and encrypted community objects |
 | Standing Directory | Random pseudonyms, authentication public keys, standing, blind-issuance ledger, epoch RSA keys and board keys, encrypted escrow |
-| Steward quorum | Shares permitting 3-of-5 escrow recovery and quorum-signed standing revocation |
+| Steward quorum | Shares permitting t-of-n (default 3-of-5) escrow recovery and quorum-signed standing revocation (Directory-held in the reference release; separate custody is not yet implemented) |
 
-The Coordinator holds no names, pseudonyms, directory authentication keys or board keys. The Directory holds no membership commitments or community activity. Its epoch board keys do permit board and poll decryption if the corresponding ciphertexts are obtained. The local demo keeps all five disposable shares together; it does not implement independent share custody.
+The Coordinator holds no names, pseudonyms, directory authentication keys or board keys. The Directory holds no membership commitments or community activity. Its epoch board keys do permit board and poll decryption if the corresponding ciphertexts are obtained. The current reference release generates and stores all steward shares on the Directory and sends them to administrators; independent share custody is not yet separated.
 
 ## Member client and key hierarchy
 
@@ -19,12 +19,12 @@ The Coordinator holds no names, pseudonyms, directory authentication keys or boa
 
 A twelve-word English BIP-39 phrase encodes 16 entropy bytes. HKDF-SHA256 uses the existing salt `SHA256(UTF8("introducer/hkdf/v1"))` and compact JSON context arrays:
 
-| Purpose | Context |
-|---|---|
-| Frozen event membership | `[D, "membership", 1]` |
-| Epoch membership | `[D, "membership-epoch", 1, e]` |
-| Directory authentication | `[D, "directory-auth", 1]` |
-| Deterministic renewal blind | `[D, "renewal-blind", 1, e]` |
+| Purpose | Context | Output |
+|---|---|---|
+| Frozen event membership *(interop v1)* | `[D, "membership", 1]` | 32 B |
+| Epoch membership | `[D, "membership-epoch", 1, e]` | 32 B |
+| Directory authentication | `[D, "directory-auth", 1]` | 32 B |
+| Deterministic renewal blind | `[D, "renewal-blind", 1, e]` | 112 B (`token_msg` 32 ‖ `pss_salt` 48 ‖ `blind_seed` 32) |
 
 [sdk/crypto.mjs](../sdk/crypto.mjs) derives and signs these values. Deterministic blinding makes retries reconstructible from the phrase. The [interop suite](../interop/README.md) retains the locked identity/tree and public-history profiles.
 

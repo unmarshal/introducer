@@ -102,8 +102,8 @@
           </div>
           <div class="primitive">
             <p class="label">06 / Steward governance</p>
-            <h3>3-of-5 quorum escrow &amp; revocation</h3>
-            <p>Real-world person references stay split across 3-of-5 steward X-Wing shares. Quorum stewards can recover an identity mapping or dual-sign a standing revocation for the next epoch without exposing a coordinator roster or activity log.</p>
+            <h3>t-of-n quorum escrow &amp; revocation</h3>
+            <p>Real-world person references are encrypted for a configurable steward quorum (default 3-of-5) under X-Wing shares, with dual-signed standing revocation for the next epoch without exposing a coordinator roster or activity log. (The reference release holds all shares on the Directory; separate steward custody is not yet implemented.)</p>
           </div>
         </div>
       </div>
@@ -113,13 +113,13 @@
       <div class="wrap">
         <p class="eyebrow">Architecture / the trust boundaries</p>
         <h2>Three services.<br>Four places to draw the line.</h2>
-        <p class="intro">The static member PWA, Standing Directory, and Blind Coordinator run on separate origins. A 3-of-5 steward quorum holds separate decryption shares for the Directory’s encrypted identity escrow.</p>
+        <p class="intro">The static member PWA, Standing Directory, and Blind Coordinator run on separate origins. A configurable steward quorum (default 3-of-5) is designed to hold separate decryption shares for the Directory’s encrypted identity escrow; the reference release does not yet separate steward custody.</p>
         <figure>
           <div class="diagram">
             <div class="diagram-head"><span>Split-origin protocol</span><span>Member-initiated flows</span></div>
             <svg class="architecture-wide" viewBox="0 0 1120 550" role="img" aria-labelledby="arch-title arch-desc">
               <title id="arch-title">Three deployed services and a separate steward custody boundary</title>
-              <desc id="arch-desc">The member PWA sends an authenticated blinded token to the Standing Directory, receives a blind signature, and unblinds it locally. It redeems the token with an epoch commitment at the coordinator, then sends anonymous proofs for actions after sealing. The Directory stores opaque escrow, decryptable by three of five stewards. Person references, directory pseudonyms, and directory authentication keys do not enter the coordinator protocol.</desc>
+              <desc id="arch-desc">The member PWA sends an authenticated blinded token to the Standing Directory, receives a blind signature, and unblinds it locally. It redeems the token with an epoch commitment at the coordinator, then sends anonymous proofs for actions after sealing. The Directory stores opaque escrow, decryptable by a configurable steward threshold (default 3-of-5; Directory-held in the reference release). Person references, directory pseudonyms, and directory authentication keys do not enter the coordinator protocol.</desc>
               <defs>
                 <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-arrow"/></marker>
                 <marker id="blocked-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-blocked-arrow"/></marker>
@@ -150,9 +150,9 @@
 
               <path class="dg-custody" d="M902 206V242"/>
               <rect class="dg-escrow" x="742" y="242" width="320" height="100" rx="5"/>
-              <text class="dg-title" x="764" y="273">3-of-5 Steward Escrow</text>
+              <text class="dg-title" x="764" y="273">Steward Escrow (t-of-n)</text>
               <text class="dg-text" x="764" y="301">person_ref ↔ pseudonym_id</text>
-              <text class="dg-small" x="764" y="324">Separate key-share custody</text>
+              <text class="dg-small" x="764" y="324">Designed for separate custody</text>
 
               <rect class="dg-core" x="742" y="392" width="320" height="134" rx="5"/>
               <text class="dg-label" x="764" y="421">COORDINATOR ORIGIN</text>
@@ -175,7 +175,7 @@
 
             <svg class="architecture-narrow" viewBox="0 0 350 1010" role="img" aria-labelledby="arch-mobile-title arch-mobile-desc">
               <title id="arch-mobile-title">Split-origin architecture, vertical connection view</title>
-              <desc id="arch-mobile-desc">Member PWA authenticates and requests a blind signature from the Directory. Three of five stewards can decrypt identity escrow. A separate path from the member to the Coordinator carries an unblinded token and commitment, then anonymous proofs after sealing. Identity fields are excluded from the Coordinator.</desc>
+              <desc id="arch-mobile-desc">Member PWA authenticates and requests a blind signature from the Directory. A configurable threshold of stewards (default 3-of-5; Directory-held in the reference release) can decrypt identity escrow. A separate path from the member to the Coordinator carries an unblinded token and commitment, then anonymous proofs after sealing. Identity fields are excluded from the Coordinator.</desc>
               <defs><marker id="arrow-mobile" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8" class="dg-arrow"/></marker></defs>
               <rect class="dg-box" x="28" y="18" width="304" height="170" rx="5"/>
               <text class="dg-label" x="48" y="48">MEMBER ORIGIN / ON DEVICE</text>
@@ -195,9 +195,9 @@
               <text class="dg-text" x="48" y="444">auth_pubkey · issue ledger</text>
               <path class="dg-custody" d="M180 466V510"/>
               <rect class="dg-escrow" x="28" y="510" width="304" height="116" rx="5"/>
-              <text class="dg-title" x="48" y="543">3-of-5 Steward Escrow</text>
+              <text class="dg-title" x="48" y="543">Steward Escrow (t-of-n)</text>
               <text class="dg-text" x="48" y="572">person_ref ↔ pseudonym_id</text>
-              <text class="dg-small" x="48" y="601">Separate key-share custody</text>
+              <text class="dg-small" x="48" y="601">Designed for separate custody</text>
               <path class="dg-flow" d="M28 100H8V906H28" marker-end="url(#arrow-mobile)"/>
               <text class="dg-label" x="48" y="672">MEMBER → COORDINATOR</text>
               <text class="dg-flow-label" x="48" y="703">Redeem: unblinded token + C_e</text>
@@ -300,12 +300,12 @@ board_posts  post_id, epoch, iv_hex,
           <tbody>
             <tr><th scope="row">Coordinator DB / host</th><td data-label="Attacker gains">Commitments, nullifiers, ciphertexts, counts. A live host can deny service, mint self-invitations visible in counts, or log IPs and timing.</td><td data-label="What still holds">No identity roster or message decryption keys in protocol state. Proofs still hide the authorizing leaf. A malicious host can violate fair-release behavior.</td></tr>
             <tr><th scope="row">Standing Directory</th><td data-label="Attacker gains">Pseudonyms, authentication keys, standing, issuance history; denial or rogue issuance of renewal tokens. The reference Directory also stores epoch board keys.</td><td data-label="What still holds">Escrow identities remain encrypted; blind transcripts provide no algebraic link to <code>C_e</code>. Board content is exposed if its ciphertexts are obtained.</td></tr>
-            <tr><th scope="row">Fewer than 3 stewards</th><td data-label="Attacker gains">Their own key shares and any information they learned during onboarding.</td><td data-label="What still holds">Insufficient shares to decrypt escrow or authorize a quorum revocation. Even a quorum’s identity mapping contains no commitment or action history.</td></tr>
+            <tr><th scope="row">Fewer than threshold stewards</th><td data-label="Attacker gains">Their own key shares and any information they learned during onboarding.</td><td data-label="What still holds">Under separate custody, insufficient shares to decrypt escrow or authorize a quorum revocation. Even a quorum’s identity mapping contains no commitment or action history.</td></tr>
             <tr><th scope="row">Member device / phrase</th><td data-label="Attacker gains">If unlocked custody or the phrase is obtained: derived keys, that membership’s authority, and access to content decryptable with those keys.</td><td data-label="What still holds">Other members’ phrases and private keys are not derived from this phrase. The compromised membership remains subject to its protocol budgets.</td></tr>
           </tbody>
         </table>
         <p class="callout"><strong>Collusion changes the picture.</strong> Directory and Coordinator operators can correlate issuance and redemption timing, or isolate a singleton cohort. RSA blindness does not remove those channels.</p>
-        <p class="source-note">Based on <a href="https://github.com/unmarshal/proxeny/blob/main/docs/THREAT_MODEL.md">docs/THREAT_MODEL.md</a>, with the reference stack’s board-key custody made explicit in <a href="https://github.com/unmarshal/proxeny/blob/main/stewards/server.mjs">stewards/server.mjs</a>. The demo keeps all five disposable shares together; separate custody is a deployment requirement.</p>
+        <p class="source-note">Based on <a href="https://github.com/unmarshal/proxeny/blob/main/docs/THREAT_MODEL.md">docs/THREAT_MODEL.md</a>, with the reference stack’s board-key custody made explicit in <a href="https://github.com/unmarshal/proxeny/blob/main/stewards/server.mjs">stewards/server.mjs</a>. The current reference release holds all steward shares on the Directory and sends them to administrators; separate steward custody is not yet implemented.</p>
       </div>
     </section>
 

@@ -113,7 +113,7 @@
             <dl class="case-meta">
               <div><dt>Why operator-blind</dt><dd>Protects candid wage and contract discussion while preserving consistent moderation norms.</dd></div>
               <div><dt>Primitives used</dt><dd><code>handle_required</code> posting policy, delegated moderators, reversible handle muting, persona rotation.</dd></div>
-              <div><dt>Operational boundary</dt><dd>Severe membership violations require a 3-of-5 steward quorum to recover escrow and revoke standing.</dd></div>
+              <div><dt>Operational boundary</dt><dd>Severe membership violations require a steward quorum (default 3-of-5; separate share custody is not yet implemented in the reference release) to recover escrow and revoke standing.</dd></div>
             </dl>
           </article>
 
@@ -162,7 +162,7 @@
               <th scope="row">Server-side roster</th>
               <td data-label="Hosted forums / chat">Full email/account roster, activity graph, and message database on operator servers.</td>
               <td data-label="E2EE group chats">Server typically sees group membership list and often phone numbers or account IDs.</td>
-              <td data-label="Proxeny">Split across origins: Coordinator holds commitments and ciphertexts; Directory holds pseudonyms; stewards hold threshold escrow.</td>
+              <td data-label="Proxeny">Split across origins: Coordinator holds commitments and ciphertexts; Directory holds pseudonyms and encrypted threshold escrow (designed for separate steward custody; Directory-held in the reference release).</td>
             </tr>
             <tr>
               <th scope="row">Discovery &amp; threads</th>
@@ -186,7 +186,7 @@
               <th scope="row">Moderation &amp; governance</th>
               <td data-label="Hosted forums / chat">Full admin visibility into member identity and history.</td>
               <td data-label="E2EE group chats">Basic kick/ban by group admins; phone-number identity.</td>
-              <td data-label="Proxeny">Content hiding and handle muting by moderators; 3-of-5 steward quorum for standing revocation.</td>
+              <td data-label="Proxeny">Content hiding and handle muting by moderators; threshold steward quorum (default 3-of-5; Directory-held in the reference release) for standing revocation.</td>
             </tr>
             <tr>
               <th scope="row">Primary trade-off</th>
@@ -213,7 +213,7 @@
           <div class="primitive">
             <p class="label">02 / In-person applicant registration</p>
             <h3>Vetted entry with encrypted escrow</h3>
-            <p>For communities requiring real-world vetting, applicants generate their phrase offline and show an in-person QR containing only their <code>auth_pubkey</code>. A registrar binds <code>person_ref</code> under 3-of-5 steward X-Wing escrow before issuing epoch standing.</p>
+            <p>For communities requiring real-world vetting, applicants generate their phrase offline and show an in-person QR containing only their <code>auth_pubkey</code>. A registrar binds <code>person_ref</code> under threshold steward X-Wing escrow (default 3-of-5; Directory-held in the reference release) before issuing epoch standing.</p>
           </div>
           <div class="primitive">
             <p class="label">03 / Safety &amp; link guardrails</p>
