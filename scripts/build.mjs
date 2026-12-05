@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseCommunityConfig } from '../sdk/config.mjs';
+import { renderServiceWorker, validateThemeAssetPath, validateThemeCss } from './theme.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const staticFiles = ['index.html', 'style.css', 'community.json', 'manifest.webmanifest', 'sw.js', 'icon-192.png', 'icon-512.png'];
+const staticFiles = ['index.html', 'style.css', 'community.json', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 const artifacts = {
   'semaphore-16.wasm': '06df31461d17db86897fc234f0e6e5f5e2f6add1b8c821b5c6ae75030b3e0d7c',
   'semaphore-16.zkey': '948763c7315a337b7722c0344a28af4be66fbbc618474d6dbe9036e799d1a3b5',
@@ -28,8 +29,62 @@ function bundle(args) {
   }
 }
 
+function collectThemeFiles(themeRoot) {
+  if (!existsSync(themeRoot)) {
+    throw new Error('Theme directory does not exist: ' + themeRoot);
+  }
+  const realRoot = realpathSync(themeRoot);
+  const files = [];
+  function walk(currentDir, relativeDir) {
+    const entries = readdirSync(currentDir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const fullPath = resolve(currentDir, entry.name);
+      const realEntry = realpathSync(fullPath);
+      if (realEntry !== realRoot && !realEntry.startsWith(realRoot + '/')) {
+        throw new Error('Theme path escapes theme directory: ' + fullPath);
+      }
+      const relativePath = relativeDir ? posix.join(relativeDir, entry.name) : entry.name;
+      if (entry.isDirectory()) {
+        walk(fullPath, relativePath);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        const validated = validateThemeAssetPath(relativePath);
+        files.push({ fullPath: realEntry, ...validated });
+      }
+    }
+  }
+  walk(realRoot, '');
+  if (!files.some(file => file.path === 'tokens.css')) {
+    throw new Error('Theme directory must contain tokens.css at its root: ' + themeRoot);
+  }
+  return files;
+}
+
+function parseCliArgs(argv) {
+  const options = {};
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    const value = argv[i + 1];
+    if (flag === '--theme' && value) {
+      options.themeDir = resolve(value);
+      i += 1;
+    } else if (flag === '--out' && value) {
+      options.pwaDir = resolve(value);
+      i += 1;
+    } else if (flag === '--community' && value) {
+      options.communityJsonPath = resolve(value);
+      i += 1;
+    } else {
+      throw new Error('Unknown or incomplete argument: ' + flag);
+    }
+  }
+  return options;
+}
+
 export async function build({
   pwaDir = resolve(root, 'pwa/dist'),
+  themeDir = process.env.PROXENY_THEME_DIR ?? resolve(root, 'pwa/theme'),
+  communityJsonPath = process.env.PROXENY_COMMUNITY_JSON,
 } = {}) {
   mkdirSync(pwaDir, { recursive: true });
   mkdirSync(resolve(pwaDir, 'artifacts'), { recursive: true });
@@ -53,25 +108,67 @@ export async function build({
   }
   for (const file of staticFiles) {
     const destination = resolve(pwaDir, file);
-    if (file !== 'community.json' || !existsSync(destination)) {
+    if (file === 'community.json' && communityJsonPath) {
+      writeFileSync(destination, readFileSync(communityJsonPath));
+    } else if (file !== 'community.json' || !existsSync(destination)) {
       // Generated files must remain writable even when the source is in the Nix store.
       writeFileSync(destination, readFileSync(resolve(root, 'pwa', file)));
     }
   }
   const { branding } = parseCommunityConfig(JSON.parse(readFileSync(resolve(pwaDir, 'community.json'), 'utf8')));
+  const brandingRoot = communityJsonPath ? dirname(communityJsonPath) : resolve(root, 'pwa');
   for (const file of new Set([branding.favicon, branding.image].filter(Boolean))) {
-    const source = resolve(root, 'pwa', file);
+    const candidate = resolve(brandingRoot, file);
+    const source = existsSync(candidate) ? candidate : resolve(root, 'pwa', file);
     const destination = resolve(pwaDir, file);
     // Operators may supply branding directly in an existing deployment directory.
     if (!existsSync(source) && existsSync(destination)) continue;
     mkdirSync(dirname(destination), { recursive: true });
     writeFileSync(destination, readFileSync(source));
   }
+
+  const themeOutputDir = resolve(pwaDir, 'theme');
+  rmSync(themeOutputDir, { recursive: true, force: true });
+  const themeFiles = collectThemeFiles(themeDir);
+  for (const file of themeFiles) {
+    const bytes = readFileSync(file.fullPath);
+    if (file.path.endsWith('.css')) {
+      validateThemeCss(bytes.toString('utf8'));
+    }
+    const destination = resolve(themeOutputDir, file.path);
+    mkdirSync(dirname(destination), { recursive: true });
+    writeFileSync(destination, bytes);
+  }
+
   bundle(['pwa/browser.mjs', '--platform', 'browser', '--format', 'esm', '--minify', '--no-codeSplitting', '--file', resolve(pwaDir, 'member.js')]);
+
+  // Derive the service worker cache name from the built shell + theme bytes so upgrades purge old caches.
+  const shellHash = createHash('sha256');
+  const shellFilePaths = [
+    'index.html',
+    'member.js',
+    'style.css',
+    'manifest.webmanifest',
+    'icon-192.png',
+    'icon-512.png',
+    ...themeFiles.map(file => 'theme/' + file.path),
+  ].sort();
+  for (const relPath of shellFilePaths) {
+    shellHash.update(relPath + '\0');
+    shellHash.update(readFileSync(resolve(pwaDir, relPath)));
+  }
+  const shellName = 'proxeny-shell-' + shellHash.digest('hex').slice(0, 8);
+  const swTemplate = readFileSync(resolve(root, 'pwa/sw.js'), 'utf8');
+  const swRendered = renderServiceWorker(swTemplate, {
+    shellName,
+    extraShellAssets: themeFiles.map(file => './theme/' + file.path),
+  });
+  writeFileSync(resolve(pwaDir, 'sw.js'), swRendered);
+
   return { pwaDir };
 }
 export function communityConfig(manifest, coordinatorUrl, directoryUrl) {
   const source = JSON.parse(readFileSync(resolve(root, 'pwa/community.json'), 'utf8'));
   return { ...source, deploymentId: manifest.D, coordinatorUrl, directoryUrl, manifestFingerprint: manifest.F };
 }
-if (import.meta.main) await build();
+if (import.meta.main) await build(parseCliArgs(process.argv.slice(2)));

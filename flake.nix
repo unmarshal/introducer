@@ -37,6 +37,8 @@
         }
       );
 
+      lib = forAll (_: p: { inherit (p) mkPwa; });
+
       checks = forAll (_: p: p.checks);
 
       devShells = forAll (_: p: { default = import ./nix/devshell.nix p; });

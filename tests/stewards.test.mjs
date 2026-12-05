@@ -696,6 +696,31 @@ import { startStewards } from '../stewards/server.mjs';
     assert.doesNotMatch(describeCheckFailure(CheckFailure.OutOfContact, new TypeError('x'), undefined).text, /Last verified/u);
   }
 
+  {
+    const { renderServiceWorker, validateThemeAssetPath, validateThemeCss } = await import('../scripts/theme.mjs');
+    assert.deepEqual(validateThemeAssetPath('tokens.css'), { path: 'tokens.css', mimeType: 'text/css; charset=utf-8' });
+    assert.deepEqual(validateThemeAssetPath('fonts/serif.woff2'), { path: 'fonts/serif.woff2', mimeType: 'font/woff2' });
+    for (const badPath of ['', '/tokens.css', '../secret.css', 'fonts/../a.woff2', 'evil.js', 'index.html', 'a\\b.css']) {
+      assert.throws(() => validateThemeAssetPath(badPath), badPath);
+    }
+    validateThemeCss('/* https://example.com in comment */ @font-face { src: url("fonts/test.woff2"); }');
+    for (const badCss of [
+      '@import url("other.css");',
+      '@font-face { src: url("https://cdn.example/font.woff2"); }',
+      'body { background: url(//cdn.example/bg.png); }',
+      'body { background: url(javascript:alert(1)); }',
+    ]) {
+      assert.throws(() => validateThemeCss(badCss), badCss);
+    }
+    const renderedSw = renderServiceWorker(
+      "const SHELL = 'proxeny-shell-old';\nconst shellAssets = [\n  './index.html',\n/* THEME_ASSETS */\n];\n",
+      { shellName: 'proxeny-shell-deadbeef', extraShellAssets: ['./theme/fonts/a.woff2', './theme/tokens.css', './theme/tokens.css'] },
+    );
+    assert.match(renderedSw, /const SHELL = 'proxeny-shell-deadbeef';/u);
+    assert.match(renderedSw, /'\.\/theme\/fonts\/a\.woff2',\n {2}'\.\/theme\/tokens\.css',/u);
+    assert.throws(() => renderServiceWorker("const SHELL = 'x';\n/* THEME_ASSETS */", { shellName: 'bad name' }));
+  }
+
   const { availablePersonActions, isSelfAuthor, PersonActionKind } = await import('../pwa/author-actions.mjs');
   const selfHash = '11'.repeat(32);
   const peerHash = '22'.repeat(32);

@@ -6,6 +6,7 @@ const KEEP_CACHES = new Set([SHELL, ZK_CACHE]);
 const shellAssets = new Set([
   './', './index.html', './member.js', './style.css', './manifest.webmanifest',
   './icon-192.png', './icon-512.png',
+/* THEME_ASSETS */
 ].map(path => new URL(path, self.registration.scope).href));
 
 // Content-pinned Semaphore Groth16 artifacts are public and immutable per release.

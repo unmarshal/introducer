@@ -92,13 +92,27 @@ let
     ln -s ${nodeModules}/node_modules node_modules
   '';
 
-  pwa = pkgs.runCommand "proxeny-pwa" webInputs ''
-    ${prepareWeb}
-    node --input-type=module -e '
-      import { build } from "./scripts/build.mjs";
-      await build({ pwaDir: process.env.out });
-    '
-  '';
+  mkPwa =
+    {
+      theme ? null,
+      communityJson ? null,
+      name ? "proxeny-pwa",
+    }:
+    pkgs.runCommand name
+      (
+        webInputs
+        // lib.optionalAttrs (theme != null) { PROXENY_THEME_DIR = theme; }
+        // lib.optionalAttrs (communityJson != null) { PROXENY_COMMUNITY_JSON = communityJson; }
+      )
+      ''
+        ${prepareWeb}
+        node --input-type=module -e '
+          import { build } from "./scripts/build.mjs";
+          await build({ pwaDir: process.env.out });
+        '
+      '';
+
+  pwa = mkPwa { };
 
   proxeny-stewards =
     pkgs.runCommand "proxeny-stewards"
@@ -128,6 +142,7 @@ in
     zkArtifacts
     nodeModules
     rolldown
+    mkPwa
     pwa
     proxeny-stewards
     ;

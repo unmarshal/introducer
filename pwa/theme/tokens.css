@@ -1,0 +1,155 @@
+/* Neutral Reference Theme Tokens for the Proxeny Member PWA.
+   Zero external CDNs or bundled fonts: uses system sans + monospace stacks,
+   warm-stone paper light mode and warm-neutral charcoal dark mode matching site/.
+   Community deployments may replace this directory via the theme build contract. */
+
+:root {
+  color-scheme: light dark;
+
+  /* Typography */
+  --font-text: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-code: ui-monospace, "SF Mono", SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  --weight-regular: 400;
+  --weight-strong: 600;
+  --weight-code-strong: 500;
+  --figures-text: normal;
+  --figures-table: tabular-nums;
+
+  /* Shape & rule weights */
+  --radius: 4px;
+  --radius-lg: 5px;
+  --radius-badge: 3px;
+  --rule-hair: 1px;
+  --rule-fine: 1px;
+  --rule-heavy: 2px;
+  --rule-region: 1px;
+
+  /* Focus */
+  --focus-width: 2px;
+  --focus-offset: 2px;
+
+  /* Default community brand accents (overridden at runtime from community.json) */
+  --accent-light: #235a97;
+  --accent-dark: #6ea8e5;
+
+  /* Light Mode — Warm-Stone Paper */
+  --ground: #f7f6f4;
+  --surface: #efeeeb;
+  --well: #e6e4e0;
+  --input-ground: #fbfaf8;
+  --ink: #15171a;
+  --ink-2: #4e5156;
+  --ink-3: #686a6d;
+  --ink-held: #686a6d;
+  --on-ink: #f7f6f4;
+  --rule: #d6d5d1;
+  --rule-strong: #c4c5c6;
+
+  --accent: var(--accent-light);
+  --accent-2: color-mix(in srgb, var(--accent) 80%, #000000);
+  --on-accent: var(--ground);
+  --accent-tint: color-mix(in srgb, var(--accent) 10%, transparent);
+  --accent-tint-strong: color-mix(in srgb, var(--accent) 15%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 40%, transparent);
+
+  --control-primary: var(--accent);
+  --control-primary-ink: var(--on-accent);
+  --control-primary-hover: var(--accent-2);
+  --focus: var(--control-primary);
+
+  --alarm: #a63232;
+  --on-alarm: #ffffff;
+  --alarm-tint: rgba(166, 50, 50, 0.09);
+  --alarm-line: rgba(166, 50, 50, 0.34);
+
+  --warn: #8b4c2d;
+  --warn-tint: rgba(139, 76, 45, 0.10);
+  --warn-line: rgba(139, 76, 45, 0.36);
+
+  --badge-bg: var(--accent-tint);
+  --badge-border: var(--accent-line);
+  --badge-ink: var(--accent);
+  --card-border-top: var(--rule-fine) solid var(--rule-strong);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ground: #0b0c0e;
+  --surface: #111316;
+  --well: #171a1e;
+  --input-ground: #0b0c0e;
+  --ink: #e8e6e1;
+  --ink-2: #b4b1aa;
+  --ink-3: #7d7a74;
+  --ink-held: #7d7a74;
+  --on-ink: #0b0c0e;
+  --rule: #23272d;
+  --rule-strong: #2e333a;
+
+  --accent: var(--accent-dark);
+  --accent-2: color-mix(in srgb, var(--accent) 78%, #ffffff);
+  --on-accent: var(--ground);
+  --accent-tint: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-tint-strong: color-mix(in srgb, var(--accent) 18%, transparent);
+  --accent-line: color-mix(in srgb, var(--accent) 42%, transparent);
+
+  --control-primary: var(--accent);
+  --control-primary-ink: var(--on-accent);
+  --control-primary-hover: var(--accent-2);
+  --focus: var(--control-primary);
+
+  --alarm: #e07070;
+  --on-alarm: #ffffff;
+  --alarm-tint: rgba(224, 112, 112, 0.12);
+  --alarm-line: rgba(224, 112, 112, 0.42);
+
+  --warn: #cf9c7c;
+  --warn-tint: rgba(207, 156, 124, 0.12);
+  --warn-line: rgba(207, 156, 124, 0.42);
+
+  --badge-bg: var(--accent-tint);
+  --badge-border: var(--accent-line);
+  --badge-ink: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ground: #0b0c0e;
+    --surface: #111316;
+    --well: #171a1e;
+    --input-ground: #0b0c0e;
+    --ink: #e8e6e1;
+    --ink-2: #b4b1aa;
+    --ink-3: #7d7a74;
+    --ink-held: #7d7a74;
+    --on-ink: #0b0c0e;
+    --rule: #23272d;
+    --rule-strong: #2e333a;
+
+    --accent: var(--accent-dark);
+    --accent-2: color-mix(in srgb, var(--accent) 78%, #ffffff);
+    --on-accent: var(--ground);
+    --accent-tint: color-mix(in srgb, var(--accent) 12%, transparent);
+    --accent-tint-strong: color-mix(in srgb, var(--accent) 18%, transparent);
+    --accent-line: color-mix(in srgb, var(--accent) 42%, transparent);
+
+    --control-primary: var(--accent);
+    --control-primary-ink: var(--on-accent);
+    --control-primary-hover: var(--accent-2);
+    --focus: var(--control-primary);
+
+    --alarm: #e07070;
+    --on-alarm: #ffffff;
+    --alarm-tint: rgba(224, 112, 112, 0.12);
+    --alarm-line: rgba(224, 112, 112, 0.42);
+
+    --warn: #cf9c7c;
+    --warn-tint: rgba(207, 156, 124, 0.12);
+    --warn-line: rgba(207, 156, 124, 0.42);
+
+    --badge-bg: var(--accent-tint);
+    --badge-border: var(--accent-line);
+    --badge-ink: var(--accent);
+  }
+}

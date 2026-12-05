@@ -95,7 +95,10 @@ function syncThemeChrome(prefersLight) {
   const toggle = byId('theme-toggle');
   if (toggle) toggle.textContent = effective === 'dark' ? 'Light' : 'Dark';
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', THEME_COLORS[effective]);
+  if (meta) {
+    const ground = getComputedStyle(document.documentElement).getPropertyValue('--ground').trim();
+    meta.setAttribute('content', ground || THEME_COLORS[effective]);
+  }
 }
 function storedWrap() {
   return localStorage.getItem(storageKey);
