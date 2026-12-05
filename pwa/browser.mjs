@@ -733,7 +733,9 @@ async function refresh(refreshMode) {
       || config.onboardingMode === OnboardingMode.InviteOnly;
     if (!active) {
       badge('Waiting for an epoch', StatusTone.Neutral);
-      membershipMessage('Registration checked. Waiting for a steward to open an epoch.');
+      membershipMessage(memberRole === 'admin'
+        ? 'No term is open. As an administrator, you open the first term in Administration.'
+        : 'Your registration is recorded. No term is open yet; the community’s administrators open terms.');
       if (landingState === LandingState.Pending) {
         landingState = LandingState.Settled;
         community.selectIfIdle('membership');
@@ -849,7 +851,8 @@ async function refresh(refreshMode) {
       redeemedEpoch = active;
       refreshDelay = wizardActive() ? 3_000 : 5_000;
       badge('Awaiting seal · Epoch ' + active);
-      membershipMessage('Renewing membership for Epoch ' + active + ' automatically — waiting for the next Coordinator seal.');
+      membershipMessage('Your renewal for Epoch ' + active + ' is accepted and waits to be added to the roll. '
+        + 'The community’s administrators add waiting members, or it happens automatically if the community has arranged it. Reading continues.');
     }
   } catch (error) {
     if (refreshTask !== task) return;
