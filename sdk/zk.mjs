@@ -43,7 +43,9 @@ function artifactPath(extension) {
 let browserArtifactsPromise;
 
 async function fetchArtifactBytes(url) {
-  const response = await fetch(url, { credentials: 'omit', redirect: 'error' });
+  // Send same-origin cookies so static ZK artifacts load behind access-gated PWA origins
+  // without ever sending credentials cross-origin.
+  const response = await fetch(url, { credentials: 'same-origin', redirect: 'error' });
   requireValue(response.ok, 'Unable to load proof artifact');
   return new Uint8Array(await response.arrayBuffer());
 }

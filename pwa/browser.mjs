@@ -1407,9 +1407,28 @@ document.addEventListener('visibilitychange', () => {
   void refresh('background');
   community?.refreshVisible();
 });
+async function loadCommunityConfig() {
+  // Send same-origin cookies for static community.json (supports access-gated PWA origins)
+  // while cross-origin api() calls keep credentials: 'omit'.
+  const response = await fetch('./community.json', {
+    cache: 'no-store',
+    credentials: 'same-origin',
+    redirect: 'error',
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new ApiError('Request failed (' + response.status + ')', response.status);
+  let raw;
+  try {
+    raw = await response.json();
+  } catch {
+    throw new ApiError('Unexpected non-JSON response', response.status);
+  }
+  return parseCommunityConfig(raw);
+}
+
 async function initialize() {
   captureInvitation();
-  config = parseCommunityConfig(await api('', './community.json'));
+  config = await loadCommunityConfig();
   const root = document.documentElement;
   const themeStorageKey = 'proxeny-theme:' + config.deploymentId;
   let savedTheme = null;
