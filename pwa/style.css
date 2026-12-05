@@ -855,6 +855,28 @@ input + label,
   gap: 8px;
 }
 
+.input-action {
+  align-items: stretch;
+}
+
+.stack label > .input-action {
+  margin-top: 6px;
+}
+
+.input-action input {
+  flex: 1 1 auto;
+  width: auto;
+}
+
+.stack .input-action input {
+  margin-top: 0;
+}
+
+.input-action button {
+  flex: none;
+  white-space: nowrap;
+}
+
 .actions {
   flex-wrap: wrap;
   align-items: center;
