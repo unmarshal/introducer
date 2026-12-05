@@ -66,7 +66,7 @@ export function buildIntroductionList(posts, responses, respondedPostIds, direct
       role: 'responder',
       post,
       title: post.title,
-      preview: 'Private response sent',
+      preview: 'Private reply sent',
       ignored: ignoredSet.has(id),
     });
   }

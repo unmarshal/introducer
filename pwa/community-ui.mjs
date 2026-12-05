@@ -17,7 +17,7 @@ import {
 } from './intro-list.mjs';
 
 function authorLabel(author) {
-  if (!author) return 'Anonymous';
+  if (!author) return 'A member';
   if (author.status === 'burned') return '@' + author.handle + ' (retired)';
   if (author.status === 'muted') return '@' + author.handle + ' (muted)';
   return '@' + author.handle;
@@ -398,7 +398,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       return;
     }
     const form = node('form', undefined, 'stack reply-form');
-    const attribution = node('label', 'Attribution');
+    const attribution = node('label', 'Post as');
     // Named apart from the outer select() so the muted/handle-required branch above can still switch tabs.
     const attributionSelect = byId('post-attribution').cloneNode(true);
     attributionSelect.removeAttribute('id');
@@ -434,7 +434,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       select.append(option);
     }
     if (!available || allowsAnonymousPosts()) {
-      const anonymous = node('option', 'Respond anonymously');
+      const anonymous = node('option', 'No handle');
       anonymous.value = 'anonymous';
       anonymous.defaultSelected = !available;
       select.append(anonymous);
@@ -449,7 +449,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   }
 
   function moderatedAuthorLabel(author) {
-    return authorLabel(author) + (moderatorHashes.has(author?.persona_pk_hash) ? ' · Mod' : '');
+    return authorLabel(author) + (moderatorHashes.has(author?.persona_pk_hash) ? ' · moderator' : '');
   }
 
   function contentModerationControls(footer, host, { objectType, objectId, objectEpoch = visibleEpoch }) {
@@ -544,9 +544,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
 
   function buildPrivateResponseForm(post, active) {
     const form = node('form', undefined, 'stack private-response-form');
-    const attributionLabel = node('label', 'Attribution');
+    const attributionLabel = node('label', 'Post as');
     attributionLabel.append(responseAttributionSelect());
-    const textField = formText('Response', 'text');
+    const textField = formText('Private reply', 'text');
     const textInput = textField.querySelector('textarea');
     textInput.maxLength = 400;
     const submit = node('button', 'Send private reply');
@@ -566,7 +566,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       if (!post.own) await rememberRespondedPost(active, post.post_id);
       form.closest('.inline-composer')?.replaceChildren();
       await loadBoard();
-    }, 'Generating response proof…', 'Response sent. You can now open Messages to chat or exchange contact details.');
+    }, 'Proving membership…', 'Private reply sent. The conversation continues in Messages.');
     return form;
   }
 
@@ -617,12 +617,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
     modeSelect.name = 'channel';
     const dmOpt = node('option', 'Direct message to @' + post.author.handle);
     dmOpt.value = 'direct';
-    const respOpt = node('option', 'Private response to this post');
+    const respOpt = node('option', 'Private reply to this post');
     respOpt.value = 'response';
     modeSelect.append(dmOpt, respOpt);
     modeLabel.append(modeSelect);
 
-    const attributionLabel = node('label', 'Attribution');
+    const attributionLabel = node('label', 'Post as');
     attributionLabel.append(responseAttributionSelect());
     attributionLabel.hidden = true;
 
@@ -722,11 +722,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
       for (const kind of modKinds) {
         switch (kind) {
           case PersonActionKind.GrantModerator:
-            modBar.append(button('Make mod', () => confirmPersonMod('make mod',
+            modBar.append(button('Appoint moderator', () => confirmPersonMod('appointment',
               () => admin.adminGrantModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
             break;
           case PersonActionKind.RevokeModerator:
-            modBar.append(button('Revoke mod', () => confirmPersonMod('revoke mod',
+            modBar.append(button('Remove moderator', () => confirmPersonMod('removal',
               () => admin.adminRevokeModerator(author.persona_pk_hash)), 'secondary compact mod-control'));
             break;
           case PersonActionKind.MutePersona:
@@ -768,7 +768,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (visibleEpoch) respondedEpochs.set(postId, visibleEpoch);
     if (responseStorageKey) {
       try { sessionStorage.setItem(responseStorageKey, JSON.stringify(responded)); }
-      catch { storageNotice = 'This browser could not remember responses for a page reload.'; }
+      catch { storageNotice = 'This browser could not keep your private replies across a reload.'; }
     }
     if (visibleEpoch) {
       const key = String(visibleEpoch);
@@ -1100,7 +1100,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const metaText = [
         post.category,
         moderatedAuthorLabel(post.author),
-        ...(post.archived ? ['Epoch ' + post.epoch] : []),
+        ...(post.archived ? ['Term ' + post.epoch] : []),
       ].join(' · ');
       toggle.append(title, node('span', metaText, 'post-meta muted'));
       card.append(toggle);
@@ -1110,7 +1110,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         const host = node('div', undefined, 'inline-composer');
         const metaParts = [
           post.category,
-          ...(post.archived ? ['Epoch ' + post.epoch] : []),
+          ...(post.archived ? ['Term ' + post.epoch] : []),
           ...(post.revision > 0 ? ['Edited'] : []),
           ...(post.own ? ['Your post'] : []),
         ];
@@ -1143,7 +1143,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       return card;
     });
     byId('board-posts').replaceChildren(...(cards.length ? cards : [node('p',
-      active ? 'No posts in the selected categories.' : 'Sealed membership and the epoch key unlock the board.', 'hint')]));
+      active ? 'No posts in the selected categories.' : 'The board opens once your entry is on the roll.', 'hint')]));
     const byPost = new Map(posts.map(post => [post.post_id, post]));
     const responses = replies.map(response => {
       const post = byPost.get(response.post_id);
@@ -1157,7 +1157,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const confirmHost = node('div', undefined, 'inline-composer');
       const actions = node('div', undefined, 'actions');
       actions.append(
-        button('Open introduction', () => openIntro(post, response)),
+        button('Open conversation', () => openIntro(post, response)),
         button(
           'Delete',
           () => deleteConfirmation(confirmHost, () => deleteReceivedResponse(post, response), 'response'),
@@ -1173,7 +1173,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       );
       return card;
     }).filter(Boolean);
-    byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private responses yet.', 'hint')]));
+    byId('board-responses').replaceChildren(...(responses.length ? responses : [node('p', 'No private replies yet.', 'hint')]));
     jobsPanel?.render({
       posts,
       replies,
@@ -1201,11 +1201,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const head = node('div', undefined, 'panel-head');
     head.append(node('h3', current.status === 'unclaimed'
       ? 'Choose your @handle to participate'
-      : 'Activate @' + current.handle + ' for Epoch ' + visibleEpoch));
+      : 'Carry @' + current.handle + ' into Term ' + visibleEpoch));
     const body = node('div', undefined, 'panel-body');
     if (current.status === 'unclaimed') {
       body.append(node('p',
-        'This community requires a pseudonymous handle for posts and replies. Your handle stays separate from your directory identity.',
+        'This community asks for a handle on posts and replies. The Directory cannot tell which handle is yours.',
         'hint'));
       const label = node('label', 'Handle');
       const input = node('input');
@@ -1226,8 +1226,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
       body.append(label, actions);
     } else {
       body.append(
-        node('p', 'Activate your handle in the current epoch to post, reply, and send direct messages.', 'hint'),
-        button('Activate @' + current.handle + ' for Epoch ' + visibleEpoch, () => void run(async () => {
+        node('p', 'Carry your handle into this term to post, reply and send direct messages.', 'hint'),
+        button('Carry @' + current.handle + ' into Term ' + visibleEpoch, () => void run(async () => {
           await active.activatePersona(current);
           await loadBoard();
         }, 'Activating handle…', 'Handle activated.')),
@@ -1265,7 +1265,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       attribution.append(option);
     }
     if (allowsAnonymousPosts()) {
-      const anonymous = node('option', 'Post anonymously');
+      const anonymous = node('option', 'No handle');
       anonymous.value = 'anonymous';
       anonymous.defaultSelected = !available;
       attribution.append(anonymous);
@@ -1313,18 +1313,18 @@ export function communityUi(config, changeBusy, refreshMembership) {
       return;
     }
     if (current.status === 'active' && !current.active_in_epoch) {
-      bar.append(button('Activate @' + current.handle + ' for Epoch ' + visibleEpoch, () => void run(async () => {
+      bar.append(button('Carry @' + current.handle + ' into Term ' + visibleEpoch, () => void run(async () => {
         await active.activatePersona(current);
         await loadBoard();
-      }, 'Activating persona…')));
+      }, 'Carrying handle into this term…')));
     } else {
       bar.append(node('span', available ? 'Posting as @' + current.handle : '@' + current.handle + ' (muted)', 'badge'));
     }
-    if (moderatorHashes.has(current.persona_pk_hash)) bar.append(node('span', 'Mod', 'mod-tag'));
+    if (moderatorHashes.has(current.persona_pk_hash)) bar.append(node('span', 'moderator', 'mod-tag'));
     const details = node('details');
-    details.append(node('summary', 'Burn & rotate handle'));
+    details.append(node('summary', 'Retire this handle'));
     const body = node('div', undefined, 'stack details-body');
-    body.append(node('p', 'Burning permanently retires @' + current.handle + ' forever. Its handle cannot be reclaimed. You can claim or activate two handles per epoch. A replacement can fail if that allowance is used.', 'hint'));
+    body.append(node('p', 'Retiring @' + current.handle + ' is permanent: no one can take it again, including you. You can take or carry two handles each term; taking a replacement fails if both are used.', 'hint'));
     const { label, input } = handleInput('');
     input.placeholder = 'Optional new handle';
     const burnReview = node('div', undefined, 'inline-composer');
@@ -1340,8 +1340,8 @@ export function communityUi(config, changeBusy, refreshMembership) {
         // A failed replacement must still show that the old persona was permanently burned.
         await loadBoard();
       }
-    }, 'Burning and rotating persona…');
-    body.append(label, button('Burn and claim new handle', () => reviewAct(burnReview, {
+    }, 'Retiring handle and taking a new one…');
+    body.append(label, button('Retire and take a new handle', () => reviewAct(burnReview, {
       title: 'Retire handle',
       does: 'Retires @' + current.handle + ' permanently and claims a new handle.',
       affects: 'Members will see @' + current.handle + ' as retired. No one can take it again, including you.',
@@ -1582,7 +1582,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const ignoredCount = introductions.filter(entry => entry.ignored).length;
     const toggle = byId('toggle-ignored');
     toggle.hidden = ignoredCount === 0;
-    toggle.textContent = showIgnored ? 'Hide ignored' : 'Show ignored (' + ignoredCount + ')';
+    toggle.textContent = showIgnored ? 'Hide set aside' : 'Show set aside (' + ignoredCount + ')';
     const visible = visibleIntroductions();
     selectedIntroId = selectIntroduction(visible, selectedIntroId)?.id;
     renderIntroductions();
@@ -1628,7 +1628,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
   function renderContacts() {
     const list = byId('contacts-list');
     const count = vault.contacts.length;
-    byId('contacts-count').textContent = count + (count === 1 ? ' contact' : ' contacts');
+    byId('contacts-count').textContent = count + (count === 1 ? ' saved handle' : ' saved handles');
     if (!count) {
       list.replaceChildren(node('p', 'No saved handles yet. Save a @handle from any conversation to message them quickly later.', 'hint'));
       return;
@@ -1660,7 +1660,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         messageBtn,
         button('Remove', () => {
           host.replaceChildren(
-            node('span', 'Remove @' + item.handle + ' from saved contacts?'),
+            node('span', 'Remove @' + item.handle + ' from saved handles?'),
             button('Confirm remove', () => void run(() => removeContactFromVault(item.persona_pk_hash), 'Removing contact…', 'Contact removed.'), 'danger compact'),
             button('Cancel', () => host.replaceChildren()),
           );
@@ -1688,9 +1688,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
       }, unread ? 'is-unread' : '');
       control.setAttribute('aria-pressed', entry.id === selectedIntroId);
       const subtitle = entry.kind === ConversationKind.Direct
-        ? 'Direct' + (entry.ignored ? ' · Ignored' : '') + ' · ' + entry.preview.slice(0, 140)
-        : (entry.role === 'requester' ? 'Requester' : 'Responder')
-          + (entry.ignored ? ' · Ignored' : '')
+        ? 'Direct' + (entry.ignored ? ' · Set aside' : '') + ' · ' + entry.preview.slice(0, 140)
+        : (entry.role === 'requester' ? 'Reply to your post' : 'Your private reply')
+          + (entry.ignored ? ' · Set aside' : '')
           + ' · With ' + moderatedAuthorLabel(introPeerAuthor(entry)) + ' · ' + entry.preview.slice(0, 140);
       const titleRow = node('span', undefined, 'intro-title-row');
       if (unread) {
@@ -1764,7 +1764,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (!peers.length) {
       const text = dmSearchQuery.trim()
         ? 'No active handles match "' + dmSearchQuery.trim() + '".'
-        : 'No other active handles in this epoch yet.';
+        : 'No other handles are in use this term yet.';
       listHost.replaceChildren(node('p', text, 'hint'));
       if (!peers.some(item => item.persona_pk_hash === selectedDmPeerHash)) {
         selectedDmPeerHash = undefined;
@@ -1792,7 +1792,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       row.setAttribute('aria-pressed', String(peer.persona_pk_hash === selectedDmPeerHash));
       row.append(node('span', '@' + peer.handle));
       const tags = node('span', undefined, 'dm-peer-tags');
-      if (moderatorHashes.has(peer.persona_pk_hash)) tags.append(node('span', 'Mod', 'mod-tag'));
+      if (moderatorHashes.has(peer.persona_pk_hash)) tags.append(node('span', 'moderator', 'mod-tag'));
       if (savedHashes.has(peer.persona_pk_hash)) tags.append(node('span', 'Saved', 'dm-peer-tag'));
       if (hasThread) tags.append(node('span', 'Open thread', 'dm-peer-tag'));
       row.append(tags);
@@ -1818,14 +1818,14 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const search = node('input');
     search.id = 'dm-peer-search';
     search.type = 'search';
-    search.placeholder = 'Search active @handles in this epoch…';
+    search.placeholder = 'Search handles in use this term…';
     search.autocomplete = 'off';
     search.spellcheck = false;
     search.value = dmSearchQuery;
     label.append(search);
     const listHost = node('div', undefined, 'dm-picker-list');
     listHost.id = 'dm-peer-list';
-    listHost.setAttribute('aria-label', 'Active epoch handles');
+    listHost.setAttribute('aria-label', 'Handles in use this term');
     const composeHost = node('div');
     composeHost.id = 'new-dm-compose';
     search.addEventListener('input', () => {
@@ -1873,10 +1873,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const committed = Boolean(state.committed);
     const acked = Boolean(state[own + '_acked']);
     const stages = [
-      { num: '01', name: 'Your deposit', done: ownDep, note: ownDep ? 'Deposited' : 'Pending' },
-      { num: '02', name: 'Their deposit', done: peerDep, note: peerDep ? 'Deposited' : 'Pending' },
-      { num: '03', name: 'Acceptance', done: committed, note: committed ? 'Both signed' : ownAcc ? 'Waiting peer' : peerAcc ? 'Peer signed' : 'Pending' },
-      { num: '04', name: 'Reveal & wipe', done: acked, note: acked ? 'Wiped' : committed ? 'Ready' : 'Locked' },
+      { num: '01', name: 'Your details', done: ownDep, note: ownDep ? 'Sealed' : 'Not sealed' },
+      { num: '02', name: 'Their details', done: peerDep, note: peerDep ? 'Sealed' : 'Not sealed' },
+      { num: '03', name: 'Agreement', done: committed, note: committed ? 'Both agreed' : ownAcc ? 'You agreed' : peerAcc ? 'They agreed' : 'Not agreed' },
+      { num: '04', name: 'Release', done: acked, note: acked ? 'Cleared' : committed ? 'Released' : 'Not released' },
     ];
     const currentIndex = stages.findIndex(stage => !stage.done);
     return { own, peer, ownDep, peerDep, ownAcc, peerAcc, committed, acked, stages, currentIndex };
@@ -1901,7 +1901,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     host.append(grid);
     if (!requester && !state.has_req_deposit && epoch === visibleEpoch) {
-      host.append(node('p', 'You can deposit your contact details now, or wait for the other member to deposit first.', 'hint'));
+      host.append(node('p', 'You can seal your contact details now, or wait for the other member to seal theirs first.', 'hint'));
     }
     if (!ownDep && epoch === visibleEpoch && client) {
       const form = node('form', undefined, 'stack');
@@ -1927,22 +1927,22 @@ export function communityUi(config, changeBusy, refreshMembership) {
         resumeArea.placeholder = 'Recent experience, organizations, or a private resume link (shared only if both accept)';
         form.append(resumeField);
       }
-      const submit = node('button', includeRecruitingFields ? 'Deposit intro details' : 'Deposit contact details');
+      const submit = node('button', 'Seal my contact details');
       submit.type = 'submit';
       form.append(node('p', 'Your details are released to ' + peerLabel + ' only if you both agree. Until then neither '
-        + 'of you can read what the other deposited. To decline later, do nothing.', 'hint'), submit);
+        + 'of you can read what the other sealed. To decline later, do nothing.', 'hint'), submit);
       host.append(form);
       onSubmit(form, async ({ name = '', contact, resume = '' }) => {
         const payload = formatRevealPacket({ name, contact, resume });
         await service.deposit(data, payload);
         await loadIntro();
-      }, 'Depositing details…', 'Your details are deposited.');
+      }, 'Sealing your details…', 'Your details are sealed.');
     } else if (!committed) {
       if (bothDeposited && !state[own + '_accepted']) {
         const review = node('div', undefined, 'inline-composer');
-        host.append(button('Accept introduction', () => reviewAct(review, {
+        host.append(button('Agree to release…', () => reviewAct(review, {
           title: 'Agree to release',
-          does: 'Agrees to release the details you deposited to ' + peerLabel + '. Release happens once you have both agreed.',
+          does: 'Agrees to release the details you sealed for ' + peerLabel + '. Release happens once you have both agreed.',
           affects: (state[peer + '_accepted'] ? peerLabel.charAt(0).toUpperCase() + peerLabel.slice(1) + ' has already agreed, so '
             + 'your details are released as soon as you confirm.' : 'If ' + peerLabel + ' never agrees, nothing is released.'),
           final: 'Released details cannot be recalled.',
@@ -1953,24 +1953,24 @@ export function communityUi(config, changeBusy, refreshMembership) {
       } else {
         const note = !ownDep
           ? (isDirect
-            ? 'Once ' + peerLabel + ' replies in Epoch ' + visibleEpoch + ', you can start a contact exchange here.'
-            : 'Deposits are closed for this epoch.')
-          : bothDeposited ? 'Waiting for the other member to accept.' : 'Waiting for the other member to deposit.';
+            ? 'Once ' + peerLabel + ' replies in Term ' + visibleEpoch + ', you can start a contact exchange here.'
+            : 'This conversation is from an earlier term; contact details can no longer be sealed in it.')
+          : bothDeposited ? 'Waiting for the other member to accept.' : 'Waiting for the other member to seal theirs.';
         host.append(node('p', note, 'hint'));
       }
     } else if (acked) {
-      host.append(node('p', 'Contact acknowledged and removed from the introduction.', 'hint'));
+      host.append(node('p', 'The details you received have been cleared from the community’s service.', 'hint'));
     } else {
       const actions = node('div', undefined, 'actions');
       const value = node('div', undefined, 'contact-value');
       value.hidden = true;
       let revealedContact = '';
-      const copyContact = button('Copy contact', () => void run(async () => {
+      const copyContact = button('Copy details', () => void run(async () => {
         await navigator.clipboard.writeText(revealedContact);
-      }, '', 'Details copied. Save them safely off-platform, then click Acknowledge and delete.'));
+      }, '', 'Details copied. Keep them somewhere of your own, then clear them here.'));
       copyContact.hidden = true;
       const ackReview = node('div', undefined, 'inline-composer');
-      const acknowledge = button('Acknowledge and delete', () => reviewAct(ackReview, {
+      const acknowledge = button('Clear received details…', () => reviewAct(ackReview, {
         title: 'Delete received details',
         does: 'Deletes the details ' + peerLabel + ' released to you from the community’s service.',
         final: 'This application will not show them again. Copy them first.',
@@ -1979,7 +1979,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         await loadIntro();
       }, 'Deleting received package…', 'Contact package deleted.'), button), 'danger compact');
       acknowledge.disabled = true;
-      const reveal = button('Reveal contact', () => void run(async () => {
+      const reveal = button('Show released details', () => void run(async () => {
         revealedContact = await service.reveal(data, state);
         const packet = parseRevealPacket(revealedContact);
         if (packet.structured) {
@@ -2004,7 +2004,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         acknowledge.disabled = false;
       }));
       actions.append(reveal, copyContact, acknowledge);
-      host.append(node('p', 'Both members accepted. Save the revealed details off-platform, then acknowledge to wipe the package.', 'hint'), actions, ackReview, value);
+      host.append(node('p', 'Both of you agreed and the details are released. Keep what you received somewhere of your own, then clear it here.', 'hint'), actions, ackReview, value);
     }
   }
 
@@ -2016,7 +2016,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (!current) {
       if (introDetailVersion === 'empty') return;
       introDetailVersion = 'empty';
-      introDetail.replaceChildren(node('p', 'Conversations appear when you send or receive a private response, or message a @handle directly from the board.', 'hint'));
+      introDetail.replaceChildren(node('p', 'No conversations. One begins when you reply privately to a post, or write to a handle.', 'hint'));
       return;
     }
     const service = client;
@@ -2075,12 +2075,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const introArchived = !isDirect && introEpoch < visibleEpoch;
     const jobTag = jobKind === JobCardKind.Talent ? 'Talent Pool' : jobKind === JobCardKind.Role ? 'Open Role' : '';
     const subtitle = isDirect
-      ? 'Direct message · With ' + peerLabel + ' · Epoch ' + epoch
+      ? 'Direct message · With ' + peerLabel + ' · Term ' + epoch
       : [
         ...(jobTag ? [jobTag] : []),
-        current.role === 'requester' ? 'Requester' : 'Responder',
+        current.role === 'requester' ? 'Reply to your post' : 'Your private reply',
         'With ' + peerLabel,
-        'Epoch ' + introEpoch,
+        'Term ' + introEpoch,
         ...(introArchived ? ['Archived'] : []),
       ].join(' · ');
     heading.append(node('h3', current.title), node('p', subtitle, 'muted'));
@@ -2096,10 +2096,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     const headerConfirm = node('div', undefined, 'chat-header-confirm');
     headerActions.append(
-      button(current.ignored ? 'Restore' : 'Ignore', () => void run(
+      button(current.ignored ? 'Return to view' : 'Set aside', () => void run(
         () => toggleIgnoreConversation(current.id),
         'Updating conversation…',
-        current.ignored ? 'Conversation restored.' : 'Conversation ignored.',
+        current.ignored ? 'Conversation returned to view.' : 'Conversation set aside on this device. The other member is not told.',
       )),
       button('Delete', () => deleteConfirmation(
         headerConfirm,
@@ -2156,9 +2156,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
       }
     } else {
       if (current.role === 'requester') {
-        thread.append(renderChatBubble(peerLabel + ' · Initial response', current.response.text, false));
+        thread.append(renderChatBubble(peerLabel + ' · Private reply', current.response.text, false));
       } else {
-        thread.append(node('p', 'Your private response opened this conversation. You can chat here before exchanging real-world contact details.', 'hint'));
+        thread.append(node('p', 'Your private reply opened this conversation. You can talk here before deciding on a contact exchange.', 'hint'));
       }
       for (const msg of chatMessages) {
         thread.append(renderChatBubble(msg.own ? 'You' : peerLabel, msg.text, msg.own, {
@@ -2202,7 +2202,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     } else if (isDirect) {
       detailNodes.push(node('p', 'Claim or activate a handle in Membership to reply in direct messages.', 'hint'));
     } else if (introArchived) {
-      detailNodes.push(node('p', 'This post conversation is from Epoch ' + introEpoch + ' and is read-only. Start a Direct Message to keep chatting.', 'hint'));
+      detailNodes.push(node('p', 'This conversation is from Term ' + introEpoch + ' and can no longer be written in. Send a direct message to continue.', 'hint'));
     }
     introDetailVersion = nextVersion;
     introDetail.replaceChildren(...detailNodes);
@@ -2220,7 +2220,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       const heading = node('div', undefined, 'admin-row-meta');
       heading.append(node('h3', poll.question));
       if (poll.archived) {
-        heading.append(node('span', 'Epoch ' + poll.epoch + ' · Closed', 'badge neutral'));
+        heading.append(node('span', 'Term ' + poll.epoch + ' · closed', 'badge neutral'));
       }
       card.append(heading, node('p', poll.total_votes + ' total votes', 'muted'));
       const footer = node('div', undefined, 'outline-footer');
@@ -2243,7 +2243,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
           voted.add(poll.poll_id);
           pollVersion = '';
           await loadPolls();
-        }, 'Generating anonymous vote proof…', 'Vote counted.');
+        }, 'Proving membership…', 'Vote counted.');
         const vote = button(option, () => reviewAct(host, {
           title: 'Cast vote',
           does: 'Casts your one vote in “' + poll.question + '” for “' + option + '”.',
@@ -2263,7 +2263,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       return card;
     });
     byId('poll-list').replaceChildren(...(cards.length ? cards : [node('p',
-      active ? 'No polls yet.' : 'Sealed membership and the epoch key unlock polls.', 'hint')]));
+      active ? 'No polls yet.' : 'Polls open once your entry is on the roll.', 'hint')]));
   }
 
   byId('toggle-new-dm')?.addEventListener('click', () => toggleNewDm());
@@ -2274,7 +2274,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
     void run(loadIntro);
   });
   byId('refresh-board').addEventListener('click', () => void run(loadBoard, 'Refreshing board…'));
-  byId('refresh-intro').addEventListener('click', () => void run(loadIntroductions, 'Refreshing introductions…'));
+  byId('refresh-intro').addEventListener('click', () => void run(loadIntroductions, 'Refreshing conversations…'));
   byId('refresh-polls').addEventListener('click', () => void run(loadPolls, 'Refreshing tallies…'));
   function toggleCompose(force) {
     const panel = byId('compose-panel');
@@ -2692,7 +2692,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
         responseStorageKey = respondedStorageKey(config.deploymentId, epoch, authPubkey);
         dmPeersKey = dmPeersStorageKey(config.deploymentId, epoch, authPubkey);
         try { responded = parseRespondedPosts(JSON.parse(sessionStorage.getItem(responseStorageKey) ?? '[]')); }
-        catch { storageNotice = 'Saved response references are unavailable in this browser.'; }
+        catch { storageNotice = 'This browser cannot keep your private replies across a reload.'; }
         try { dmPeers = parseDmPeers(JSON.parse(sessionStorage.getItem(dmPeersKey) ?? '[]')); }
         catch { dmPeers = []; }
       }

@@ -30,12 +30,12 @@
       </div>
 
       <nav id="member-tabs" class="member-tabs" aria-label="Member sections" role="tablist" hidden>
-        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="true"><span class="nav-num">1</span> Boards <span id="badge-board" class="nav-count" aria-label="Unread board responses" hidden></span></button>
+        <button type="button" role="tab" id="tab-board" aria-controls="board-panel" aria-selected="true"><span class="nav-num">1</span> Boards <span id="badge-board" class="nav-count" aria-label="Unread private replies" hidden></span></button>
         <button type="button" role="tab" id="tab-introductions" aria-controls="introductions-panel" aria-selected="false" tabindex="-1"><span class="nav-num">2</span> Messages <span id="badge-messages" class="nav-count" aria-label="Unread messages" hidden></span></button>
         <button type="button" role="tab" id="tab-polls" aria-controls="polls-panel" aria-selected="false" tabindex="-1"><span class="nav-num">3</span> Polls</button>
         <button type="button" role="tab" id="tab-membership" aria-controls="membership-panel" aria-selected="false" tabindex="-1"><span class="nav-num">4</span> Membership</button>
-        <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Admin</button>
-        <button type="button" role="tab" id="tab-jobs" aria-controls="jobs-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">6</span> Jobs <span id="badge-jobs" class="nav-count" aria-label="Unread job responses" hidden></span></button>
+        <button type="button" role="tab" id="tab-admin" aria-controls="admin-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">5</span> Administration</button>
+        <button type="button" role="tab" id="tab-jobs" aria-controls="jobs-panel" aria-selected="false" tabindex="-1" hidden><span class="nav-num">6</span> Roles <span id="badge-jobs" class="nav-count" aria-label="Unread replies to your listings" hidden></span></button>
       </nav>
 
       <div class="rail-controls">
@@ -62,7 +62,7 @@
     <p id="community-status" class="notice" role="status" hidden></p>
     <p id="term-notice" class="notice" role="status" hidden></p>
     <div id="admin-invite-banner" class="notice handoff-banner" role="status" hidden>
-      <span id="admin-invite-banner-text">Admin invitation detected — unlock your membership to activate admin access.</span>
+      <span id="admin-invite-banner-text">Administrator appointment found. Unlock your membership to accept it.</span>
       <button type="button" id="copy-admin-code" class="secondary compact">Copy code for app</button>
     </div>
 
@@ -77,12 +77,12 @@
 
       <div id="onboarding-webview-banner" class="notice onboarding-webview-banner" role="status" hidden>
         <p id="onboarding-webview-text"></p>
-        <button type="button" id="onboarding-copy-link" class="secondary compact">Copy invite link</button>
+        <button type="button" id="onboarding-copy-link" class="secondary compact">Copy invitation link</button>
       </div>
 
       <div id="onboarding-error" class="notice error onboarding-error" role="alert" hidden>
         <p id="onboarding-error-text"></p>
-        <button type="button" id="onboarding-error-exit" class="secondary compact">Sign in instead</button>
+        <button type="button" id="onboarding-error-exit" class="secondary compact">Unlock instead</button>
       </div>
 
       <!-- Step 1: Welcome -->
@@ -95,13 +95,13 @@
             <p id="onboarding-tagline" class="hint" hidden></p>
           </div>
           <ul class="onboarding-list">
-            <li>Your identity stays private — posts use a pseudonymous <code>@handle</code>.</li>
-            <li>Your recovery key stays on this device — no email or phone number needed.</li>
+            <li>Other members know you by a handle you choose, never by your name.</li>
+            <li>Your membership is a twelve-word recovery phrase. No email or phone number is asked for, and no one can reset it.</li>
             <li>Setup takes about 30 seconds.</li>
           </ul>
           <button type="button" id="onboarding-accept" class="onboarding-cta">Accept invitation</button>
           <div class="onboarding-footer">
-            <button type="button" id="onboarding-signin-link" class="ghost compact">Already a member? Sign in</button>
+            <button type="button" id="onboarding-signin-link" class="ghost compact">Already a member? Unlock</button>
             <button type="button" id="onboarding-copy-code" class="ghost compact" hidden>Using the Home Screen app? Copy code</button>
           </div>
         </div>
@@ -109,21 +109,21 @@
 
       <!-- Step 2: Save 12-word recovery key -->
       <section id="onboarding-step-backup" class="card onboarding-card" hidden>
-        <div class="panel-head"><h3>Save your recovery key</h3></div>
+        <div class="panel-head"><h3>Save your recovery phrase</h3></div>
         <div class="panel-body">
           <div class="onboarding-intro">
-            <span class="eyebrow">Step 2 of 4 · Recovery key</span>
+            <span class="eyebrow">Step 2 of 4 · Recovery phrase</span>
             <h2>Save these 12 words</h2>
             <p class="hint">This is the only way to sign back in on a new phone or if browser storage is cleared. Save it in a locked Apple Note, password manager, or on paper.</p>
           </div>
           <ol id="onboarding-words" class="words onboarding-words"></ol>
           <div class="stack">
-            <button type="button" id="onboarding-copy-phrase" class="secondary onboarding-cta">Copy recovery key</button>
+            <button type="button" id="onboarding-copy-phrase" class="secondary onboarding-cta">Copy recovery phrase</button>
             <button type="button" id="onboarding-share-phrase" class="ghost onboarding-cta" hidden>Save to Notes / Files</button>
           </div>
           <label class="onboarding-check">
             <input type="checkbox" id="onboarding-saved-check">
-            <span>I've saved my 12-word recovery key</span>
+            <span>I have saved my recovery phrase</span>
           </label>
           <button type="button" id="onboarding-backup-continue" class="onboarding-cta" disabled>Continue</button>
         </div>
@@ -179,7 +179,7 @@
           <div class="onboarding-intro">
             <span class="eyebrow">Step 4 of 4 · Your @handle</span>
             <h2>Choose your @handle</h2>
-            <p class="hint">This is the pseudonym other members see on posts and messages. It is never linked to your invite card.</p>
+            <p class="hint">Other members see this handle on what you post and send.</p>
           </div>
           <p id="onboarding-handle-error" class="notice error" role="alert" hidden></p>
           <form id="onboarding-handle-form" class="stack">
@@ -207,7 +207,7 @@
       </div>
 
       <section class="card" id="access">
-        <div class="panel-head"><h3>Sign in</h3></div>
+        <div class="panel-head"><h3>Unlock</h3></div>
         <div class="panel-body">
           <div id="invite-banner" class="notice handoff-banner" role="status" hidden>
             <span id="invite-banner-text">Invitation detected — create your 12-word recovery phrase below to join, or restore your existing phrase.</span>
@@ -226,7 +226,7 @@
           </form>
           <form id="restore" class="stack">
             <label for="phrase">12-word recovery phrase
-              <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Enter recovery words in order"></textarea>
+              <textarea id="phrase" rows="3" required spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="Type the twelve words in order"></textarea>
             </label>
             <div class="actions">
               <button type="submit" disabled>Restore phrase</button>
@@ -242,10 +242,10 @@
             </div>
           </div>
           <form id="redeem-invite-form" class="stack divider">
-            <p id="invite-only-note" class="hint" hidden>This community is invite-only. Paste an invite link or code below to create a new membership, or restore your existing phrase above.</p>
-            <label for="redeem-invite-input">Have an invite or admin code?
+            <p id="invite-only-note" class="hint" hidden>Membership here is by invitation. Paste an invitation link or code below to join, or restore your recovery phrase above.</p>
+            <label for="redeem-invite-input">Have an invitation or appointment link?
               <div class="input-action">
-                <input id="redeem-invite-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste invite link or 32-character code">
+                <input id="redeem-invite-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste an invitation link or 32-character code">
                 <button type="submit" class="secondary">Apply code</button>
               </div>
             </label>
@@ -286,9 +286,9 @@
                 <label>Title <input name="title" maxlength="160" required placeholder="Clear, scannable subject line"></label>
                 <label>Category <select name="category" required></select></label>
               </div>
-              <label for="post-attribution">Attribution
+              <label for="post-attribution">Post as
                 <select name="attribution" id="post-attribution">
-                  <option value="anonymous">Post anonymously</option>
+                  <option value="anonymous">No handle</option>
                 </select>
               </label>
               <p id="post-policy-note" class="hint" hidden></p>
@@ -314,7 +314,7 @@
         </section>
 
         <section class="card">
-          <div class="panel-head"><h3>Responses to your posts</h3></div>
+          <div class="panel-head"><h3>Private replies to your posts</h3></div>
           <div class="panel-body">
             <div id="board-responses" class="feed"></div>
           </div>
@@ -331,7 +331,7 @@
         </div>
         <div class="view-actions">
           <button id="toggle-new-dm" type="button" aria-expanded="false" aria-controls="new-dm-panel">+ New message</button>
-          <button id="toggle-ignored" type="button" class="ghost compact" hidden>Show ignored</button>
+          <button id="toggle-ignored" type="button" class="ghost compact" hidden>Show set aside</button>
           <button id="refresh-intro" type="button" class="ghost compact">Refresh</button>
         </div>
       </div>
@@ -355,11 +355,11 @@
 
           <section class="saved-handles" id="contacts-card">
             <div class="rail-section-head">
-              <span class="eyebrow">Saved contacts</span>
-              <span id="contacts-count" class="badge neutral">0 contacts</span>
+              <span class="eyebrow">Saved handles</span>
+              <span id="contacts-count" class="badge neutral">0 saved handles</span>
             </div>
             <div id="contacts-list" class="feed"></div>
-            <p class="hint">Saved @handles for quick direct messages, encrypted on this device. Real-world contact details are never stored here.</p>
+            <p class="hint">Saved handles are kept on this device only, locked with your membership. Contact details are never kept here.</p>
           </section>
         </aside>
 
@@ -371,7 +371,7 @@
     <div id="polls-panel" role="tabpanel" aria-labelledby="tab-polls" hidden>
       <div class="view-head">
         <div>
-          <span class="eyebrow">03 / Anonymous Tallies</span>
+          <span class="eyebrow">03 / One vote per member</span>
           <h2>Polls</h2>
         </div>
         <div class="view-actions">
@@ -405,7 +405,7 @@
     <div id="membership-panel" role="tabpanel" aria-labelledby="tab-membership" hidden>
       <div class="view-head">
         <div>
-          <span class="eyebrow">04 / Identity &amp; Epochs</span>
+          <span class="eyebrow">04 / Standing and terms</span>
           <h2>Membership</h2>
         </div>
         <div class="view-actions">
@@ -431,10 +431,10 @@
                   <input id="auth-key" class="mono" readonly>
                   <button id="copy" type="button" class="secondary">Copy</button>
                 </div>
-                <p class="hint">For manual registration, share this public key with a registrar.</p>
+                <p class="hint">To be registered by an administrator, give them this key.</p>
               </div>
               <div class="field-row">
-                <span class="eyebrow">Directory pseudonym</span>
+                <span class="eyebrow">Directory ID</span>
                 <code id="pseudonym">Awaiting registration</code>
               </div>
               <div id="passkey-section" class="stack divider" hidden>
@@ -455,9 +455,9 @@
                 <div class="actions"><button type="submit" class="secondary">Encrypt and save</button></div>
               </form>
               <form id="redeem-code-form" class="stack divider">
-                <label for="redeem-code-input">Redeem admin or invite link / code
+                <label for="redeem-code-input">Use an invitation or appointment link
                   <div class="input-action">
-                    <input id="redeem-code-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste #admin=…, #invite=…, or code">
+                    <input id="redeem-code-input" name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste an invitation or appointment link, or a code">
                     <button type="submit" class="secondary">Redeem</button>
                   </div>
                 </label>
@@ -469,17 +469,17 @@
           <section class="card" id="ios-homescreen-card" hidden>
             <div class="panel-head"><h3>Add to Home Screen (optional)</h3></div>
             <div class="panel-body">
-              <p class="hint">Tap the Safari Share button and choose <strong>Add to Home Screen</strong> for one-tap app access. Keep your 12-word recovery key handy first — Home Screen apps keep separate browser storage on iPhone.</p>
+              <p class="hint">Tap the Safari Share button and choose <strong>Add to Home Screen</strong> for one-tap app access. Keep your recovery phrase to hand first — Home Screen apps keep separate browser storage on iPhone.</p>
             </div>
           </section>
         </div>
 
         <section class="card">
-          <div class="panel-head"><h3>Epoch history</h3></div>
+          <div class="panel-head"><h3>Membership record</h3></div>
           <div class="panel-body">
-            <p id="history-empty" class="hint">Unlock to verify signed checkpoints and check your inclusion.</p>
+            <p id="history-empty" class="hint">Unlock to verify the membership record and your entry on the roll.</p>
             <ul id="history" class="history"></ul>
-            <div class="actions"><button type="button" id="renew" disabled>Enroll or renew</button></div>
+            <div class="actions"><button type="button" id="renew" disabled>Check now</button></div>
             <p id="pin-note" class="hint" hidden></p>
           </div>
         </section>
@@ -490,7 +490,7 @@
     <div class="panel-grid" id="admin-panel" role="tabpanel" aria-labelledby="tab-admin" hidden>
       <div class="view-head wide">
         <div>
-          <span class="eyebrow">05 / Steward Console</span>
+          <span class="eyebrow">05 / Administration</span>
           <h2>Administration</h2>
         </div>
         <div class="view-actions">
@@ -499,22 +499,22 @@
       </div>
 
       <section class="card">
-        <div class="panel-head"><h3>Setup &amp; epoch controls</h3></div>
+        <div class="panel-head"><h3>Terms and the roll</h3></div>
         <div class="panel-body">
           <div class="field-row"><span class="eyebrow">Deployment</span><code id="admin-deployment">—</code></div>
-          <div class="field-row"><span class="eyebrow">Epoch</span><span id="admin-epoch" class="badge">Loading epoch</span></div>
-          <div class="field-row"><span class="eyebrow">Active epoch pool</span><span id="admin-counts" class="muted mono">—</span></div>
-          <details><summary>Steward public key</summary><code id="admin-public-key" class="wrap">—</code></details>
+          <div class="field-row"><span class="eyebrow">Term</span><span id="admin-epoch" class="badge">Loading term</span></div>
+          <div class="field-row"><span class="eyebrow">Present term</span><span id="admin-counts" class="muted mono">—</span></div>
+          <details><summary>Directory signing key</summary><code id="admin-public-key" class="wrap">—</code></details>
           <div class="actions">
-            <button id="admin-open" type="button">Open Next Epoch &amp; Sync Key to Coordinator</button>
-            <button id="admin-seal" type="button" class="secondary" disabled>Trigger Coordinator Seal</button>
+            <button id="admin-open" type="button">Open the next term</button>
+            <button id="admin-seal" type="button" class="secondary" disabled>Add waiting members to the roll</button>
           </div>
           <div id="admin-epoch-confirm" class="actions inline-confirmation"></div>
           <form id="admin-policy-form" class="stack divider">
             <label for="admin-posting-policy">Posting policy
               <select id="admin-posting-policy" name="posting_policy">
                 <option value="handle_required">Require handles for posts &amp; replies (default)</option>
-                <option value="allow_anonymous">Allow anonymous posts &amp; replies</option>
+                <option value="allow_anonymous">Allow posts and replies with no handle</option>
               </select>
             </label>
             <div class="actions">
@@ -525,31 +525,31 @@
       </section>
 
       <section class="card">
-        <div class="panel-head"><h3>Onboarding registrar</h3></div>
+        <div class="panel-head"><h3>Register a known person</h3></div>
         <div class="panel-body">
           <form id="admin-onboard" class="stack">
-            <label>Person reference <input name="person_ref" maxlength="256" required placeholder="e.g. Alice" autocomplete="off"></label>
-            <label>Member public key <input name="auth_pubkey" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste the member’s 64-character key"></label>
-            <button type="submit">Encrypt and register</button>
+            <label>Name <input name="person_ref" maxlength="256" required placeholder="e.g. Alice" autocomplete="off"></label>
+            <label>Member’s key <input name="auth_pubkey" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste the member’s 64-character key"></label>
+            <button type="submit">Register</button>
           </form>
         </div>
       </section>
 
       <section class="card wide" id="admin-invites-card">
-        <div class="panel-head"><h3>Bearer invites &amp; QR cards</h3></div>
+        <div class="panel-head"><h3>Invitations and cards</h3></div>
         <div class="panel-body">
           <form id="admin-mint-invites" class="admin-form-grid">
-            <label>Invite count <input name="count" type="number" min="1" max="200" value="20" required></label>
+            <label>Number of invitations <input name="count" type="number" min="1" max="200" value="20" required></label>
             <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="8760" value="168" required></label>
-            <button type="submit">Mint invite batch</button>
+            <button type="submit">Issue invitations</button>
           </form>
           <div id="admin-minted-batch" hidden>
-            <p class="hint">Raw codes are shown once and never stored on the server. Print or download before clearing or leaving this page. Each card admits one member.</p>
+            <p class="hint">Codes are shown once and never stored by the Directory. Print or download before clearing or leaving this page. Each card admits one member.</p>
             <div class="actions">
               <button id="admin-print" type="button">Print QR sheet</button>
               <button id="admin-download-invites" type="button" class="secondary">Download URLs (.txt)</button>
               <button id="admin-download-csv" type="button" class="secondary">Download CSV (for card printing)</button>
-              <button id="admin-clear-invites" type="button" class="secondary">Clear minted codes</button>
+              <button id="admin-clear-invites" type="button" class="secondary">Clear these codes from the page</button>
             </div>
             <div id="admin-qr-cards" class="qr-cards"></div>
           </div>
@@ -564,14 +564,14 @@
       </section>
 
       <section class="card">
-        <div class="panel-head"><h3>Admins</h3></div>
+        <div class="panel-head"><h3>Administrators</h3></div>
         <div class="panel-body">
           <div id="admin-members" class="feed"></div>
           <div id="admin-member-confirm" class="actions inline-confirmation"></div>
           <form id="admin-mint-grant" class="stack divider">
-            <label>Label (optional) <input name="label" maxlength="64" placeholder="e.g. Backup admin"></label>
+            <label>Label (optional) <input name="label" maxlength="64" placeholder="e.g. Second administrator"></label>
             <label>Expiry hours <input name="expires_in_hours" type="number" min="1" max="720" value="48" required></label>
-            <button type="submit">Mint Admin Promotion Link</button>
+            <button type="submit">Create an appointment link</button>
           </form>
           <div id="admin-promotion-result" class="stack divider" hidden>
             <label>Promotion link <input id="admin-promotion-link" class="mono" readonly></label>
@@ -602,13 +602,13 @@
 
       <section class="card wide">
         <div class="panel-head">
-          <h3>Standing Directory</h3>
+          <h3>Directory</h3>
           <span id="admin-member-count" class="badge neutral">0 members</span>
         </div>
         <div class="panel-body">
           <div class="table-scroll">
             <table>
-              <thead><tr><th scope="col">Pseudonym</th><th scope="col">Public key</th><th scope="col">Standing</th><th scope="col">Issued epochs</th></tr></thead>
+              <thead><tr><th scope="col">Directory ID</th><th scope="col">Public key</th><th scope="col">Standing</th><th scope="col">Terms issued</th></tr></thead>
               <tbody id="admin-directory"></tbody>
             </table>
           </div>
@@ -617,14 +617,14 @@
 
       <section class="card wide">
         <div class="panel-head">
-          <h3>Steward quorum</h3>
+          <h3>Stewards</h3>
           <span class="badge neutral" id="admin-quorum-count">Loading quorum</span>
         </div>
         <div class="panel-body">
-          <p class="hint" id="admin-quorum-hint">Loading steward policy…</p>
+          <p class="hint" id="admin-quorum-hint">Loading the stewards’ threshold…</p>
           <fieldset id="admin-shares" class="shares"><legend class="sr-only">Demo steward shares</legend></fieldset>
           <div class="actions">
-            <button type="button" id="admin-decrypt" disabled>Decrypt escrow records</button>
+            <button type="button" id="admin-decrypt" disabled>Open name records…</button>
             <button type="button" id="admin-clear" class="secondary" disabled>Clear decrypted records</button>
           </div>
           <div id="admin-decrypt-confirm"></div>
@@ -638,10 +638,10 @@
       <div class="view-head">
         <div>
           <span class="eyebrow">06 / Blind Recruiting</span>
-          <h2>Jobs &amp; Talent</h2>
+          <h2>Roles and talent</h2>
         </div>
         <div class="view-actions">
-          <button id="toggle-talent-compose" type="button" aria-expanded="false" aria-controls="talent-compose-panel">+ List anonymous profile</button>
+          <button id="toggle-talent-compose" type="button" aria-expanded="false" aria-controls="talent-compose-panel">+ List a profile</button>
           <button id="toggle-role-compose" type="button" class="secondary" aria-expanded="false" aria-controls="role-compose-panel">+ Post role</button>
           <button id="refresh-jobs" type="button" class="ghost compact">Refresh</button>
         </div>
@@ -649,12 +649,12 @@
 
       <div class="board-stack">
         <div class="jobs-subtabs" role="group" aria-label="Recruiting views">
-          <button type="button" id="jobs-subview-talent" class="secondary" aria-pressed="true">Talent Pool (0)</button>
-          <button type="button" id="jobs-subview-roles" class="secondary" aria-pressed="false">Open Roles (0)</button>
+          <button type="button" id="jobs-subview-talent" class="secondary" aria-pressed="true">Profiles (0)</button>
+          <button type="button" id="jobs-subview-roles" class="secondary" aria-pressed="false">Roles (0)</button>
         </div>
 
         <section id="talent-compose-panel" class="compose-panel" hidden>
-          <div class="panel-head"><h3>List anonymous talent profile</h3></div>
+          <div class="panel-head"><h3>List a profile</h3></div>
           <div id="talent-compose-body" class="panel-body"></div>
         </section>
 
@@ -688,7 +688,7 @@
 
         <section class="card responses-card">
           <div class="panel-head">
-            <h3>Private pitches &amp; applications</h3>
+            <h3>Private replies to your listings</h3>
             <span class="eyebrow">Readable by you alone</span>
           </div>
           <div class="panel-body">

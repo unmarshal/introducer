@@ -110,7 +110,7 @@ export function onboardingProgress(step) {
     case OnboardingStep.Welcome:
       return { index: 1, total: 4, label: 'Step 1 of 4 · Invitation' };
     case OnboardingStep.Backup:
-      return { index: 2, total: 4, label: 'Step 2 of 4 · Recovery key' };
+      return { index: 2, total: 4, label: 'Step 2 of 4 · Recovery phrase' };
     case OnboardingStep.QuickUnlock:
       return { index: 3, total: 4, label: 'Step 3 of 4 · Quick unlock' };
     case OnboardingStep.Activating:

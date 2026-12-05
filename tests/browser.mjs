@@ -83,7 +83,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     });
     await page.locator('#phrase').fill(generatePhrase());
     await page.locator('#restore button[type=submit]').click();
-    await page.getByText('Awaiting onboarding', { exact: true }).waitFor();
+    await page.getByText('Not yet registered', { exact: true }).waitFor();
     await page.evaluate(() => { window.disabledChanges = []; });
     let manifestRequests = 0;
     let release;
@@ -116,7 +116,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#auth-screen').isVisible(), false);
     assert.equal(await page.locator('#tab-board').getAttribute('aria-selected'), 'true');
     await page.locator('#tab-membership').click();
-    await page.locator('#pin-note').getByText('Verified checkpoints are pinned on this device.', { exact: true }).waitFor();
+    await page.locator('#pin-note').getByText('This device keeps the records it has verified and rejects any that contradict them.', { exact: true }).waitFor();
     await page.locator('#lock:enabled').waitFor();
     const verifiedRequests = manifestRequests;
     await page.evaluate(() => { window.disabledChanges = []; });
@@ -146,7 +146,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await secondIntro.click();
     await page.locator('#intro-detail h3').getByText('Second exchange', { exact: true }).waitFor();
     assert.equal(await secondIntro.getAttribute('aria-pressed'), 'true');
-    assert.match(await page.locator('#intro-detail').textContent(), /Your deposit/u);
+    assert.match(await page.locator('#intro-detail').textContent(), /Your details/u);
     await page.locator('#intro-list button').filter({ hasText: 'First private preview' }).click();
     await page.locator('#intro-detail h3').getByText(owned.title, { exact: true }).waitFor();
     await page.locator('#tab-membership').click();
@@ -160,25 +160,25 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#compose-panel').isVisible(), false);
     const ownPostCard = page.locator('#board-posts article').filter({ hasText: owned.title });
     await ownPostCard.locator('.post-toggle').click();
-    assert.equal(await ownPostCard.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
+    assert.equal(await ownPostCard.getByRole('button', { name: 'Private reply', exact: true }).count(), 0);
     assert.equal(await ownPostCard.locator('.handle-trigger').count(), 0);
     await ownPostCard.locator('.post-toggle').click();
     const peerPost = (await aliceClient.board()).find(post => !post.own);
     const card = page.locator('#board-posts article').filter({ hasText: peerPost.title });
     await card.waitFor();
-    assert.equal(await card.getByRole('button', { name: 'Open introduction' }).count(), 0);
+    assert.equal(await card.getByRole('button', { name: 'Open conversation' }).count(), 0);
     assert.equal(await card.locator('.post-toggle').getAttribute('aria-expanded'), 'false');
     await card.locator('.post-toggle').click();
     await page.getByText('No replies yet.', { exact: true }).waitFor();
     // Private response lives inside the author's @handle / Anonymous person menu, never on the post footer;
     // Open introduction lives strictly in Messages.
-    assert.equal(await card.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
+    assert.equal(await card.getByRole('button', { name: 'Private reply', exact: true }).count(), 0);
     await card.locator('.handle-trigger').click();
     await card.locator('textarea').fill('A private outgoing response');
     await card.getByRole('button', { name: 'Send private reply' }).click();
-    await page.getByText(/Response sent/u).waitFor({ timeout: 60_000 });
-    assert.equal(await card.locator(':scope > .outline-footer').getByRole('button', { name: 'Open introduction' }).count(), 0);
-    assert.match(await page.locator('#community-status').textContent(), /Response sent/u);
+    await page.locator('#community-status').getByText(/Private reply sent/u).waitFor({ timeout: 60_000 });
+    assert.equal(await card.locator(':scope > .outline-footer').getByRole('button', { name: 'Open conversation' }).count(), 0);
+    assert.match(await page.locator('#community-status').textContent(), /Private reply sent/u);
     // Collapsible thread controls, anonymous nested replies, edits and deleted-parent stubs.
     await card.getByRole('button', { name: 'Reply', exact: true }).click();
     await card.locator('.reply-form select').selectOption('persona');
@@ -202,7 +202,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await nested.getByRole('button', { name: 'Save changes', exact: true }).click();
     await page.getByText('Reply updated.', { exact: true }).waitFor();
     const editedReply = card.locator('.comment-item').filter({ hasText: 'Edited nested reply from the outline' });
-    assert.match(await editedReply.textContent(), /Anonymous · Edited/u);
+    assert.match(await editedReply.textContent(), /A member · Edited/u);
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal((await styles()).overflow, false);
     await page.screenshot({ path: join(outputDir, 'board-thread-mobile.png'), fullPage: true });
@@ -223,7 +223,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await card.locator('.post-toggle').click();
     await card.getByText('[deleted]', { exact: true }).waitFor();
     // Open introduction never appears on the board; outgoing responses open in the Messages tab.
-    assert.equal(await card.getByRole('button', { name: 'Open introduction' }).count(), 0);
+    assert.equal(await card.getByRole('button', { name: 'Open conversation' }).count(), 0);
     await page.locator('#tab-introductions').click();
     await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 4);
     await page.locator('#intro-list button').filter({ hasText: peerPost.title }).click();
@@ -238,7 +238,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#tab-introductions').getAttribute('aria-selected'), 'true');
     await page.waitForFunction(() => document.querySelectorAll('#intro-list button').length === 4);
     await page.locator('#intro-detail h3').waitFor();
-    await page.locator('#intro-list button').filter({ hasText: 'Responder' }).click();
+    await page.locator('#intro-list button').filter({ hasText: 'Your private reply' }).click();
     await page.locator('#intro-detail h3').getByText(peerPost.title, { exact: true }).waitFor();
     // Outgoing responded posts survive even if sessionStorage response keys are evicted (via encrypted localStorage vault).
     await page.evaluate(() => {
@@ -285,7 +285,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const moderator = await aliceClient.myPersona();
     await operatorAdmin.adminGrantModerator(moderator.persona_pk_hash);
     await page.locator('#tab-membership').click();
-    await page.locator('#persona-bar .mod-tag').getByText('Mod', { exact: true }).waitFor();
+    await page.locator('#persona-bar .mod-tag').getByText('moderator', { exact: true }).waitFor();
     const target = await peerClient.claimPersona({ handle: 'willow-anchor' });
     const targetPost = await peerClient.postBoard({ category: config.categories[0], title: 'Member moderation exercise', body: 'A post for inline moderation.' });
     const targetRow = (await peerClient.board()).find(row => row.post_id === targetPost.post_id);
@@ -295,8 +295,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#tab-board').click();
     const targetCard = page.locator('[data-post-id="' + targetPost.post_id + '"]');
     await targetCard.locator('.post-toggle').click();
-    await targetCard.locator('.comment-author').filter({ hasText: '@cedar-harbor · Mod' }).waitFor();
-    await page.locator('.post-meta').filter({ hasText: '@cedar-harbor · Mod' }).first().waitFor();
+    await targetCard.locator('.comment-author').filter({ hasText: '@cedar-harbor · moderator' }).waitFor();
+    await page.locator('.post-meta').filter({ hasText: '@cedar-harbor · moderator' }).first().waitFor();
     const targetReply = targetCard.locator('[data-comment-id="' + targetComment.comment_id + '"]');
     await targetReply.locator('.comment-toggle').click();
     // Person actions live inside the @handle menu, never cluttering the post/comment footer.
@@ -373,7 +373,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#tab-membership').getAttribute('aria-selected'), 'true');
     await page.locator('#persona-bar summary').click();
     await page.locator('#persona-bar input').fill('quiet-foundry');
-    await page.getByRole('button', { name: 'Burn and claim new handle', exact: true }).click();
+    await page.getByRole('button', { name: 'Retire and take a new handle', exact: true }).click();
     await page.getByRole('button', { name: /^Retire @/u }).click();
     await page.getByText('Posting as @quiet-foundry', { exact: true }).waitFor({ timeout: 60_000 });
     assert.equal((await aliceClient.myPersona()).handle, 'quiet-foundry');
@@ -408,8 +408,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await kestrelReplyCard.getByText('New', { exact: true }).waitFor();
     assert.equal(await page.locator('#badge-board').isVisible(), false);
     assert.equal(await page.locator('#badge-messages').isVisible(), true);
-    await kestrelReplyCard.getByRole('button', { name: 'Open introduction', exact: true }).click();
-    await page.locator('#intro-detail').getByText(/Requester · With @patient-kestrel · Epoch 2/u).waitFor();
+    await kestrelReplyCard.getByRole('button', { name: 'Open conversation', exact: true }).click();
+    await page.locator('#intro-detail').getByText(/Reply to your post · With @patient-kestrel · Term 2/u).waitFor();
     await page.locator('#intro-list button').filter({ hasText: 'With @patient-kestrel' }).waitFor();
     // Pre-reveal encrypted chat inside a post conversation.
     await page.locator('#chat-form textarea').fill('Does Thursday evening work for a quick chat?');
@@ -452,16 +452,16 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await peerClient.accept(dmThreadPeer.intro, dmState);
     await aliceClient.accept(dmThreadAlice.intro, dmState);
     await page.locator('#refresh-intro:enabled').click();
-    await page.locator('#intro-detail').getByRole('button', { name: 'Reveal contact', exact: true }).waitFor();
-    await page.locator('#intro-detail').getByRole('button', { name: 'Reveal contact', exact: true }).click();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Show released details', exact: true }).waitFor();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Show released details', exact: true }).click();
     await page.locator('#intro-detail .contact-value').getByText('kestrel@signal.example', { exact: true }).waitFor();
-    assert.equal(await page.locator('#intro-detail').getByRole('button', { name: 'Copy contact', exact: true }).isVisible(), true);
+    assert.equal(await page.locator('#intro-detail').getByRole('button', { name: 'Copy details', exact: true }).isVisible(), true);
     // Save only the @handle (never real-world contact details) into local encrypted Contacts.
     await page.locator('#intro-detail').getByRole('button', { name: 'Save @patient-kestrel', exact: true }).click();
     await page.locator('#contacts-list').getByText('@patient-kestrel', { exact: true }).waitFor();
     assert.equal((await page.locator('#contacts-list').textContent()).includes('kestrel@signal.example'), false);
     assert.equal(await page.locator('#contacts-list').getByRole('button', { name: 'Message', exact: true }).isEnabled(), true);
-    await page.locator('#contacts-count').getByText('1 contact', { exact: true }).waitFor();
+    await page.locator('#contacts-count').getByText('1 saved handle', { exact: true }).waitFor();
     // Verify saved handles are encrypted in localStorage and contain zero real-world contact details.
     const vaultRaw = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('proxeny-vault:')));
     assert(vaultRaw.length >= 1);
@@ -475,11 +475,11 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.screenshot({ path: join(outputDir, 'messages-mobile.png'), fullPage: true });
     await page.setViewportSize({ width: 1100, height: 850 });
     // Ignore and restore conversation cleanly.
-    await page.locator('#intro-detail').getByRole('button', { name: 'Ignore', exact: true }).click();
-    await page.locator('#toggle-ignored').getByText('Show ignored (1)', { exact: true }).waitFor();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Set aside', exact: true }).click();
+    await page.locator('#toggle-ignored').getByText('Show set aside (1)', { exact: true }).waitFor();
     await page.locator('#toggle-ignored').click();
-    await page.locator('#intro-list button').filter({ hasText: 'Ignored' }).click();
-    await page.locator('#intro-detail').getByRole('button', { name: 'Restore', exact: true }).click();
+    await page.locator('#intro-list button').filter({ hasText: 'Set aside' }).click();
+    await page.locator('#intro-detail').getByRole('button', { name: 'Return to view', exact: true }).click();
     await page.locator('#toggle-ignored').waitFor({ state: 'hidden' });
     await newcomer.locator('#tab-board').click();
     await newcomer.locator('#lock:enabled').waitFor();
@@ -511,7 +511,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#lock:enabled').waitFor();
     const attributedCardOnAlice = page.locator('#board-posts article').filter({ hasText: 'Edited UI post' });
     await attributedCardOnAlice.locator('.post-toggle').click();
-    assert.equal(await attributedCardOnAlice.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
+    assert.equal(await attributedCardOnAlice.getByRole('button', { name: 'Private reply', exact: true }).count(), 0);
     assert.equal(await attributedCardOnAlice.getByRole('button', { name: 'Message @patient-kestrel', exact: true }).count(), 0);
     await attributedCardOnAlice.locator('.handle-trigger').filter({ hasText: '@patient-kestrel' }).click();
     await attributedCardOnAlice.locator('.private-contact-form select[name=channel]').waitFor();
@@ -607,7 +607,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await page.locator('#tab-admin').waitFor({ state: 'visible' });
     await page.locator('#tab-admin').focus();
     await page.keyboard.press('5');
-    await page.locator('#admin-epoch').getByText('Active epoch: 2', { exact: true }).waitFor();
+    await page.locator('#admin-epoch').getByText('Term 2 open', { exact: true }).waitFor();
     assert.equal(await page.locator('#admin-deployment').textContent(), config.deploymentId);
     assert(await page.locator('#admin-directory tr').count() >= 3);
     await page.locator('#admin-shares input[type=checkbox]').nth(0).check();
@@ -620,7 +620,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await page.locator('#admin-revealed li').count(), 0);
     assert.equal(await page.locator('#admin-members button').isDisabled(), true);
     await page.locator('#admin-open').click();
-    await page.locator('#admin-epoch-confirm').getByText('Open epoch 3?', { exact: true }).waitFor();
+    await page.locator('#admin-epoch-confirm').getByText(/^Open Term 3?/u).waitFor();
     await page.locator('#admin-epoch-confirm').getByRole('button', { name: 'Cancel', exact: true }).click();
     const poll = (await aliceClient.polls()).find(item => item.question === 'Choose a workshop format');
     await page.locator('#admin-panel details summary', { hasText: 'Hide by ID' }).click();
@@ -642,7 +642,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     const csvLines = csvText.trim().split('\n');
     assert.equal(csvLines[0], 'card_number,code,url,batch_id,expires_at');
     assert.equal(csvLines.length, 7);
-    await page.locator('#admin-batches button', { hasText: 'Revoke unused' }).first().waitFor();
+    await page.locator('#admin-batches button', { hasText: 'Cancel unused' }).first().waitFor();
     const inviteUrl = await page.locator('#admin-qr-cards small').first().textContent();
     assert.equal(await page.locator('#admin-qr-cards svg').count(), 6);
     await page.emulateMedia({ media: 'print' });
@@ -675,7 +675,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await bobPage.locator('#onboarding-signin-link').click();
     await bobPage.locator('#phrase').fill(bobPhrase);
     await bobPage.locator('#restore button[type=submit]').click();
-    await bobPage.getByText('Awaiting seal · Epoch 2', { exact: true }).waitFor({ timeout: 60_000 });
+    await bobPage.getByText('Awaiting the roll · Term 2', { exact: true }).waitFor({ timeout: 60_000 });
     assert.equal(await bobPage.locator('#tab-admin').isVisible(), false);
     await page.locator('#admin-seal').click();
     await page.locator('#lock:enabled').waitFor();
@@ -692,19 +692,19 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await adminOwnCard.locator('.post-toggle').click();
     assert.equal(await adminOwnCard.locator('.handle-trigger').count(), 0);
     assert.equal(await adminOwnCard.getByRole('button', { name: 'Mute @quiet-foundry', exact: true }).count(), 0);
-    assert.equal(await adminOwnCard.getByRole('button', { name: 'Make mod', exact: true }).count(), 0);
-    assert.equal(await adminOwnCard.getByRole('button', { name: 'Revoke mod', exact: true }).count(), 0);
+    assert.equal(await adminOwnCard.getByRole('button', { name: 'Appoint moderator', exact: true }).count(), 0);
+    assert.equal(await adminOwnCard.getByRole('button', { name: 'Remove moderator', exact: true }).count(), 0);
     await aliceClient.deleteBoard((await aliceClient.board()).find(row => row.post_id === adminOwnPost.post_id));
     const adminCard = page.locator('#board-posts article').filter({ hasText: 'Admin inline actions' });
     await adminCard.locator('.post-toggle').click();
-    assert.equal(await adminCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Make mod', exact: true }).count(), 0);
+    assert.equal(await adminCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Appoint moderator', exact: true }).count(), 0);
     assert.equal(await adminCard.locator(':scope > .outline-footer').getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).count(), 0);
     await adminCard.locator(':scope > .outline-footer .handle-trigger').click();
-    await adminCard.locator('.person-menu').getByRole('button', { name: 'Make mod', exact: true }).click();
-    await adminCard.locator('.person-menu').getByRole('button', { name: 'Confirm make mod', exact: true }).click();
-    await adminCard.locator('.post-meta').filter({ hasText: '@patient-kestrel · Mod' }).waitFor();
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Appoint moderator', exact: true }).click();
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Confirm appointment', exact: true }).click();
+    await adminCard.locator('.post-meta').filter({ hasText: '@patient-kestrel · moderator' }).waitFor();
     await adminCard.locator(':scope > .outline-footer .handle-trigger').click();
-    await adminCard.locator('.person-menu').getByRole('button', { name: 'Revoke mod', exact: true }).waitFor();
+    await adminCard.locator('.person-menu').getByRole('button', { name: 'Remove moderator', exact: true }).waitFor();
     assert.equal(await adminCard.locator('.person-menu').getByRole('button', { name: 'Mute @patient-kestrel', exact: true }).isVisible(), true);
     assert.equal(await page.locator('#persona-bar .mod-tag').count(), 0);
     // Admin mutes @patient-kestrel from their @handle menu, then unmutes from Admin -> Muted handles.
@@ -834,28 +834,28 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     // and prior-epoch Board posts, Polls, and DM history remain seamlessly intact & writable across epochs.
     await page.setViewportSize({ width: 1100, height: 850 });
     await page.locator('#admin-open').click();
-    await page.locator('#admin-epoch-confirm').getByRole('button', { name: /Open epoch 3|Confirm/u }).click();
-    await page.locator('#admin-epoch').getByText('Active epoch: 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await page.locator('#admin-epoch-confirm').getByRole('button', { name: 'Confirm', exact: true }).click();
+    await page.locator('#admin-epoch').getByText('Term 3 open', { exact: true }).waitFor({ timeout: 60_000 });
     await newcomer.locator('#tab-membership').click();
     await newcomer.locator('#renew').click();
-    await newcomer.getByText('Awaiting seal · Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.getByText('Awaiting the roll · Term 3', { exact: true }).waitFor({ timeout: 60_000 });
     await page.locator('#admin-seal').click();
-    await page.getByText('Epoch sealed.', { exact: true }).waitFor({ timeout: 60_000 });
+    await page.getByText('Waiting members added to the roll.', { exact: true }).waitFor({ timeout: 60_000 });
     await newcomer.locator('#renew').click();
-    await newcomer.getByText('Renewed in Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await newcomer.getByText('Enrolled · Term 3', { exact: true }).waitFor({ timeout: 60_000 });
     // Existing @patient-kestrel handle activates automatically in Epoch 3 with zero clicks.
     await newcomer.getByText('Posting as @patient-kestrel', { exact: true }).waitFor({ timeout: 60_000 });
     await newcomer.locator('#tab-board').click();
     const rolledEpoch1Card = newcomer.locator('#board-posts article').filter({ hasText: 'Epoch 1 archive ladder loan' });
     await rolledEpoch1Card.waitFor();
-    assert.match(await rolledEpoch1Card.locator('.post-meta').textContent(), /Epoch 1/u);
+    assert.match(await rolledEpoch1Card.locator('.post-meta').textContent(), /Term 1/u);
     const rolledEpoch2Card = newcomer.locator('#board-posts article').filter({ hasText: 'Invited member offering feedback' });
     await rolledEpoch2Card.waitFor();
-    assert.match(await rolledEpoch2Card.locator('.post-meta').textContent(), /Epoch 2/u);
+    assert.match(await rolledEpoch2Card.locator('.post-meta').textContent(), /Term 2/u);
     await newcomer.locator('#tab-polls').click();
     const rolledEpoch1Poll = newcomer.locator('#poll-list article').filter({ hasText: 'Epoch 1 archive meetup day?' });
     await rolledEpoch1Poll.waitFor();
-    assert.match(await rolledEpoch1Poll.textContent(), /Epoch 1 · Closed/u);
+    assert.match(await rolledEpoch1Poll.textContent(), /Term 1 · closed/u);
     assert.equal(await rolledEpoch1Poll.locator('.poll-option button').first().isDisabled(), true);
     await rolledEpoch1Poll.getByRole('button', { name: 'Hide poll', exact: true }).waitFor();
     await newcomer.locator('#tab-introductions').click();
@@ -921,7 +921,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await qrPage.screenshot({ path: join(outputDir, 'qr-onboarding-step4a-activating.png'), fullPage: true });
 
     // Wait briefly for the background claim + blind enrollment before admin seals Epoch 3.
-    await qrPage.waitForFunction(() => document.querySelector('#badge')?.textContent?.includes('Awaiting seal'), { timeout: 30_000 });
+    await qrPage.waitForFunction(() => document.querySelector('#badge')?.textContent?.includes('Awaiting the roll'), { timeout: 30_000 });
     await aliceAdmin.adminSeal(3);
     await qrPage.locator('#onboarding-step-handle').waitFor({ state: 'visible', timeout: 30_000 });
     const suggestedHandle = await qrPage.locator('#onboarding-handle-input').inputValue();
@@ -977,7 +977,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await stalledPage.locator('#onboarding-enable-passkey').click();
     await stalledPage.locator('#onboarding-skip-unlock').click();
     await stalledPage.locator('#onboarding-step-activating').waitFor({ state: 'visible' });
-    await stalledPage.waitForFunction(() => document.querySelector('#badge')?.textContent?.includes('Awaiting seal'), { timeout: 30_000 });
+    await stalledPage.waitForFunction(() => document.querySelector('#badge')?.textContent?.includes('Awaiting the roll'), { timeout: 30_000 });
     await aliceAdmin.adminSeal(3);
     await stalledPage.locator('#onboarding-step-handle').waitFor({ state: 'visible', timeout: 30_000 });
     await stalledPage.locator('#onboarding-claim-handle').click();
@@ -1056,7 +1056,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await candidatePage.locator('#onboarding-signin-link').click();
     await candidatePage.locator('#phrase').fill(candidatePhrase);
     await candidatePage.locator('#restore button[type=submit]').click();
-    await candidatePage.getByText('Awaiting seal · Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await candidatePage.getByText('Awaiting the roll · Term 3', { exact: true }).waitFor({ timeout: 60_000 });
 
     const recruiterPhrase = generatePhrase();
     const recruiterCtx = await createJobsContext({ width: 1100, height: 850 });
@@ -1066,18 +1066,18 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await recruiterPage.locator('#onboarding-signin-link').click();
     await recruiterPage.locator('#phrase').fill(recruiterPhrase);
     await recruiterPage.locator('#restore button[type=submit]').click();
-    await recruiterPage.getByText('Awaiting seal · Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await recruiterPage.getByText('Awaiting the roll · Term 3', { exact: true }).waitFor({ timeout: 60_000 });
 
     await aliceAdmin.adminSeal(3);
     await candidatePage.locator('#renew').click();
-    await candidatePage.getByText('Enrolled in Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await candidatePage.getByText('Enrolled · Term 3', { exact: true }).waitFor({ timeout: 60_000 });
     await candidatePage.locator('#tab-board').click();
     await candidatePage.locator('#handle-onboarding-banner input').fill('signal-wren');
     await candidatePage.locator('#handle-onboarding-banner').getByRole('button', { name: 'Claim handle', exact: true }).click();
     await candidatePage.locator('#handle-onboarding-banner').waitFor({ state: 'hidden', timeout: 60_000 });
 
     await recruiterPage.locator('#renew').click();
-    await recruiterPage.getByText('Enrolled in Epoch 3', { exact: true }).waitFor({ timeout: 60_000 });
+    await recruiterPage.getByText('Enrolled · Term 3', { exact: true }).waitFor({ timeout: 60_000 });
     await recruiterPage.locator('#tab-board').click();
     await recruiterPage.locator('#handle-onboarding-banner input').fill('iron-beacon');
     await recruiterPage.locator('#handle-onboarding-banner').getByRole('button', { name: 'Claim handle', exact: true }).click();
@@ -1115,8 +1115,8 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await recruiterCard.locator('.inline-composer textarea').fill('Confidential VP Data role for Nov cycle.');
     await recruiterCard.locator('.inline-composer button[type=submit]').click();
     await recruiterCard.locator('.inline-composer form').waitFor({ state: 'detached', timeout: 60_000 });
-    await recruiterPage.getByText(/Sent privately/u).waitFor({ timeout: 60_000 });
-    await recruiterCard.getByText('Pitch sent ✓', { exact: true }).waitFor();
+    await recruiterPage.locator('#community-status').getByText(/Private reply sent/u).waitFor({ timeout: 60_000 });
+    await recruiterCard.getByText('Private reply sent', { exact: true }).waitFor();
     await recruiterCard.getByRole('button', { name: 'Open in Messages', exact: true }).waitFor();
     assert.equal(await recruiterCard.getByRole('button', { name: 'Reach out privately', exact: true }).count(), 0);
 
@@ -1124,32 +1124,32 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await candidatePage.locator('#refresh-jobs').click();
     const pitchItem = candidatePage.locator('#jobs-responses article').filter({ hasText: 'Senior Campaign Data Director' });
     await pitchItem.waitFor({ timeout: 60_000 });
-    await pitchItem.getByRole('button', { name: 'Open introduction', exact: true }).click();
+    await pitchItem.getByRole('button', { name: 'Open conversation', exact: true }).click();
     await candidatePage.locator('#introductions-panel').waitFor({ state: 'visible' });
     await candidatePage.locator('#intro-reveal-section input[name=name]').fill('Jordan Smith · Data Lead');
     await candidatePage.locator('#intro-reveal-section textarea[name=contact]').fill('@jordansmith on Signal');
     await candidatePage.locator('#intro-reveal-section textarea[name=resume]').fill('Former national analytics director; Python & Bayesian MRP.');
     await candidatePage.locator('#intro-reveal-section button[type=submit]').click();
-    await candidatePage.getByText('Your details are deposited.', { exact: true }).waitFor({ timeout: 60_000 });
+    await candidatePage.getByText('Your details are sealed.', { exact: true }).waitFor({ timeout: 60_000 });
 
     await recruiterPage.locator('#tab-introductions').click();
     await recruiterPage.locator('#intro-reveal-section input[name=name]').fill('Taylor Reed · Chief of Staff');
     await recruiterPage.locator('#intro-reveal-section textarea[name=contact]').fill('taylor@campaign.example');
     await recruiterPage.locator('#intro-reveal-section textarea[name=resume]').fill('Hiring for Civic Analytics Action Fund.');
     await recruiterPage.locator('#intro-reveal-section button[type=submit]').click();
-    await recruiterPage.getByText('Your details are deposited.', { exact: true }).waitFor({ timeout: 60_000 });
-    await recruiterPage.getByRole('button', { name: 'Accept introduction', exact: true }).click();
+    await recruiterPage.getByText('Your details are sealed.', { exact: true }).waitFor({ timeout: 60_000 });
+    await recruiterPage.getByRole('button', { name: 'Agree to release…', exact: true }).click();
     await recruiterPage.getByRole('button', { name: 'Agree and release my details', exact: true }).click();
     await recruiterPage.getByText('Acceptance recorded.', { exact: true }).waitFor({ timeout: 60_000 });
 
     await candidatePage.locator('#intro-list button').first().click();
-    await candidatePage.getByRole('button', { name: 'Accept introduction', exact: true }).click();
+    await candidatePage.getByRole('button', { name: 'Agree to release…', exact: true }).click();
     await candidatePage.getByRole('button', { name: 'Agree and release my details', exact: true }).click();
-    await candidatePage.getByRole('button', { name: 'Reveal contact', exact: true }).click();
+    await candidatePage.getByRole('button', { name: 'Show released details', exact: true }).click();
     await candidatePage.locator('.reveal-packet').getByText('Taylor Reed · Chief of Staff', { exact: true }).waitFor();
     await candidatePage.locator('.reveal-packet').getByText('taylor@campaign.example', { exact: true }).waitFor();
 
-    await recruiterPage.getByRole('button', { name: 'Reveal contact', exact: true }).click();
+    await recruiterPage.getByRole('button', { name: 'Show released details', exact: true }).click();
     await recruiterPage.locator('.reveal-packet').getByText('Jordan Smith · Data Lead', { exact: true }).waitFor();
     await recruiterPage.locator('.reveal-packet').getByText(/Bayesian MRP/u).waitFor();
 

@@ -6,6 +6,15 @@ import { byId, node } from '../sdk/ui.mjs';
 import { reviewAct } from './guard.mjs';
 import { formatInviteCsv } from './onboarding.mjs';
 
+// The Directory's standing values, in the words members read.
+function standingLabel(standing) {
+  switch (standing) {
+    case 'active': return 'in good standing';
+    case 'revoked': return 'withdrawn';
+    default: return standing;
+  }
+}
+
 function button(text, action, className = 'secondary compact') {
   const result = node('button', text, className);
   result.type = 'button';
@@ -68,11 +77,11 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
         + ' · Expires ' + new Date(mintedBatch.expires_at * 1000).toLocaleDateString(), 'qr-meta');
       const copy = button('Copy link', () => void run(async () => {
         await navigator.clipboard.writeText(url);
-      }, '', 'Invite link copied.'), 'secondary compact no-print');
+      }, '', 'Invitation link copied.'), 'secondary compact no-print');
       card.append(
         node('strong', setup.deploymentId, 'wrap'),
         qr,
-        node('p', 'Scan to join. Save your 12-word recovery phrase.'),
+        node('p', 'Scan to join. You will be given a recovery phrase to keep.'),
         meta,
         node('small', url, 'wrap'),
         copy,
@@ -109,8 +118,8 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
         updateQuorumControls();
         await load();
         refreshMembership();
-      }, 'Revoking standing…', 'Standing revoked for ' + record.person_ref + '.');
-      const revoke = button('Revoke Standing', () => reviewAct(review, {
+      }, 'Withdrawing standing…', 'Standing withdrawn for ' + record.person_ref + '.');
+      const revoke = button('Withdraw standing…', () => reviewAct(review, {
         title: 'Withdraw standing',
         does: 'Withdraws the standing of ' + record.person_ref + ' (' + record.pseudonym_id + ') at the Directory.',
         affects: 'They remain on the roll for the present term. The Directory will not renew them into the next.',
@@ -163,12 +172,13 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
 
     byId('admin-deployment').textContent = setup.deploymentId;
     const epochBadge = byId('admin-epoch');
-    epochBadge.textContent = 'Active epoch: ' + (active ?? 'none');
+    epochBadge.textContent = active ? 'Term ' + active + ' open' : 'No term open';
     epochBadge.classList.toggle('warn', awaiting > 0);
-    byId('admin-counts').textContent = !counts ? 'No active epoch' : [
-      counts.sealed_count + ' sealed',
-      counts.awaiting_seal + ' awaiting seal',
-      ...(counts.unissued_active > 0 ? [counts.unissued_active + ' unissued active members'] : []),
+    byId('admin-counts').textContent = !counts ? 'No term open' : [
+      counts.sealed_count + ' on the roll',
+      // Passes issued less entries added: an upper bound on members waiting, not a count of people.
+      counts.awaiting_seal + ' issued, not yet on the roll',
+      ...(counts.unissued_active > 0 ? [counts.unissued_active + ' in good standing, not yet issued'] : []),
     ].join(' · ');
     const pkNode = byId('admin-public-key');
     if (setup.PK_stewards?.version === 2) {
@@ -180,11 +190,9 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       pkNode.textContent = '—';
       pkNode.title = '';
     }
-    byId('admin-open').textContent = outOfSync ? 'Resync Active Epoch Key' : 'Open Next Epoch & Sync Key to Coordinator';
+    byId('admin-open').textContent = outOfSync ? 'Send this term’s key to the Coordinator again' : 'Open the next term';
     const sealButton = byId('admin-seal');
-    sealButton.textContent = awaiting > 0
-      ? 'Trigger Coordinator Seal (' + awaiting + ' awaiting)'
-      : 'Trigger Coordinator Seal';
+    sealButton.textContent = 'Add waiting members to the roll';
     sealButton.classList.toggle('secondary', awaiting === 0);
     sealButton.disabled = active === null;
     const policySelect = byId('admin-posting-policy');
@@ -208,20 +216,20 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       ]) row.append(node('td', String(value)));
       const actions = node('td');
       if (batch.open > 0) {
-        actions.append(button('Revoke unused', () => confirm(
+        actions.append(button('Cancel unused', () => confirm(
           byId('admin-invite-confirm'),
-          'Revoke ' + batch.open + ' unused invite(s) in batch ' + batch.batch_id.slice(0, 12) + '?',
+          'Cancel ' + batch.open + (batch.open === 1 ? ' unused invitation' : ' unused invitations') + ' in batch ' + batch.batch_id.slice(0, 12) + '?',
           async () => {
             await admin.adminRevokeBatch(batch.batch_id);
             if (mintedBatch?.batch_id === batch.batch_id) clearMintedCodes();
           },
-          'Unused invitations revoked.',
+          'Unused invitations cancelled.',
         )));
       }
       row.append(actions);
       return row;
     });
-    byId('admin-batches').replaceChildren(...(rows.length ? rows : [emptyRow(6, 'No invite batches yet.')]));
+    byId('admin-batches').replaceChildren(...(rows.length ? rows : [emptyRow(6, 'No invitations issued yet.')]));
   }
 
   function renderAdmins(admin) {
@@ -230,15 +238,15 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       const row = node('div', undefined, 'feed-item moderation-item');
       const info = node('div', undefined, 'admin-row-meta');
       info.append(
-        node('strong', item.label || 'Admin'),
+        node('strong', item.label || 'Administrator'),
         node('code', item.pseudonym_id, 'muted'),
-        node('span', item.standing, 'badge' + (item.standing === 'revoked' ? ' warn' : '')),
+        node('span', standingLabel(item.standing), 'badge' + (item.standing === 'revoked' ? ' warn' : '')),
       );
-      const revoke = button('Revoke', () => confirm(
+      const revoke = button('Remove from office', () => confirm(
         byId('admin-member-confirm'),
-        'Revoke this admin role?',
+        'Remove this administrator from office?',
         () => admin.adminRevokeAdmin(item.pseudonym_id),
-        'Admin role revoked.',
+        'Administrator removed from office.',
       ), 'danger compact');
       revoke.disabled = activeCount <= 1;
       row.append(info, revoke);
@@ -254,12 +262,12 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
       for (const [index, value] of [
         member.pseudonym_id,
         member.auth_pubkey,
-        member.standing,
-        member.issued_epochs.join(', ') || '—',
+        standingLabel(member.standing),
+        member.issued_epochs.map(epoch => 'Term ' + epoch).join(', ') || '—',
       ].entries()) {
         const cell = node('td');
         cell.append(node(index < 2 ? 'code' : 'span', value,
-          index === 2 ? 'badge' + (value === 'revoked' ? ' warn' : '') : undefined));
+          index === 2 ? 'badge' + (member.standing === 'revoked' ? ' warn' : '') : undefined));
         row.append(cell);
       }
       return row;
@@ -283,8 +291,11 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     renderAdmins(admin);
     renderDirectory(members);
     if (quorum.threshold && quorum.total) {
-      byId('admin-quorum-hint').textContent = 'Choose any ' + quorum.threshold + ' of ' + quorum.total
-        + ' demo shares to open escrow records in this browser.';
+      // Custody is not separated in this release: say so wherever the stewards' functions are offered.
+      byId('admin-quorum-hint').textContent = 'Custody is not separated in this community. All ' + quorum.total
+        + ' stewards’ shares are held by the Directory and sent to the browser of any administrator, so what the design '
+        + 'assigns to stewards acting together is done here by one administrator alone. Choose any ' + quorum.threshold
+        + ' shares to open the sealed name records.';
       renderShares();
     }
 
@@ -323,21 +334,24 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
         return row;
       });
     byId('admin-muted')?.replaceChildren(...(mutedRows.length ? mutedRows : [node('p', 'No muted handles.', 'hint')]));
-    byId('admin-mod-note').textContent = community ? '' : 'Handles become available after enrollment and sealing.';
+    byId('admin-mod-note').textContent = community ? '' : 'Handles become available once you are on the roll.';
   }
 
-  byId('admin-refresh').addEventListener('click', () => void run(load, 'Refreshing admin console…'));
+  byId('admin-refresh').addEventListener('click', () => void run(load, 'Refreshing Administration…'));
   byId('admin-seal').addEventListener('click', () => void run(async () => {
     await getAdmin().adminSeal(setup.active_epoch);
     await load();
     refreshMembership();
-  }, 'Sealing pending members…', 'Epoch sealed.'));
+  }, 'Adding waiting members to the roll…', 'Waiting members added to the roll.'));
   byId('admin-open').addEventListener('click', () => {
     const active = setup?.active_epoch;
     const outOfSync = active && active !== setup.directory_epoch;
     const epoch = outOfSync ? active : (active ?? 0) + 1;
-    const prompt = outOfSync ? 'Resync active epoch ' + epoch + ' key?' : 'Open epoch ' + epoch + '?';
-    confirm(byId('admin-epoch-confirm'), prompt, () => getAdmin().adminOpenEpoch(epoch), 'Epoch ' + epoch + ' is active.');
+    const prompt = outOfSync
+      ? 'Send the Term ' + epoch + ' key to the Coordinator again?'
+      : 'Open Term ' + epoch + '? Every member in good standing is renewed under a fresh entry, writing pauses for each '
+        + 'member until their renewal is on the roll, and posts from Term ' + active + ' can no longer be edited or deleted.';
+    confirm(byId('admin-epoch-confirm'), prompt, () => getAdmin().adminOpenEpoch(epoch), 'Term ' + epoch + ' is open.');
   });
 
   submit('admin-policy-form', async data => {
@@ -373,7 +387,7 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     });
     renderMintedCards();
     await load();
-  }, 'Minting invite batch…', 'Invite batch minted.');
+  }, 'Issuing invitations…', 'Invitations issued.');
   byId('admin-print').addEventListener('click', () => window.print());
   byId('admin-clear-invites').addEventListener('click', clearMintedCodes);
   byId('admin-download-invites').addEventListener('click', () => {
@@ -402,10 +416,10 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     byId('admin-promotion-link').value = window.location.origin + window.location.pathname + '#admin=' + grant.code;
     byId('admin-promotion-result').hidden = false;
     form.reset();
-  }, 'Minting admin promotion link…', 'Admin promotion link created.');
+  }, 'Creating appointment link…', 'Appointment link created.');
   byId('admin-copy-link').addEventListener('click', () => void run(async () => {
     await navigator.clipboard.writeText(byId('admin-promotion-link').value);
-  }, '', 'Admin promotion link copied.'));
+  }, '', 'Appointment link copied.'));
 
   submit('admin-hide', async (data, form) => {
     await getAdmin().adminHide({
@@ -429,7 +443,7 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     openedEscrow = records;
     renderRevealed();
     updateQuorumControls();
-  }, 'Decrypting escrow records…', 'Escrow records opened.');
+  }, 'Opening name records…', 'Name records opened.');
   byId('admin-decrypt').addEventListener('click', () => reviewAct(byId('admin-decrypt-confirm'), {
     title: 'Open name records',
     does: 'Opens the sealed name record of every member with the selected shares, and shows each name beside its Directory ID.',

@@ -196,8 +196,8 @@ export function jobsUi({
       const activePersona = hasActivePersona();
       if (allowsAnonymousPosts()) {
         const anon = node('option', isTalent
-          ? 'Post anonymously (recommended — unlinkable from @handle)'
-          : 'Post anonymously');
+          ? 'No handle (recommended: not linked to your handle)'
+          : 'No handle');
         anon.value = 'anonymous';
         anon.selected = isTalent || !activePersona;
         attrSelect.append(anon);
@@ -301,19 +301,19 @@ export function jobsUi({
     const active = getClient();
     if (!active) return;
     const isTalent = post.job.kind === JobCardKind.Talent;
-    const submitLabel = isTalent ? 'Send private pitch' : 'Send private inquiry';
+    const submitLabel = 'Send private reply';
     const form = node('form', undefined, 'stack');
     const attrLabel = node('label', 'Your identity');
     attrLabel.append(responseAttributionSelect());
     const noteField = textareaField(
-      isTalent ? 'Private pitch to candidate' : 'Private application / inquiry',
+      isTalent ? 'Private reply to this profile' : 'Private reply to this role',
       'text',
       {
         rows: 3,
         maxLength: 400,
         placeholder: isTalent
-          ? 'Share role scope, timeline, and why their background matches. Neither identity is revealed unless you both accept later.'
-          : 'Share relevant experience and availability. Your name/resume stays private until mutual introduction.',
+          ? 'Say what the role is, when, and why their background fits. Neither of you learns who the other is unless you both agree to a contact exchange.'
+          : 'Say what experience you bring and when you are available. Your name and resume stay private unless you both agree to a contact exchange.',
       },
     );
     const errBox = node('p', '', 'notice error');
@@ -351,7 +351,7 @@ export function jobsUi({
           submit.textContent = submitLabel;
           throw error;
         }
-      }, 'Encrypting private message…', 'Sent privately. Track replies and resume reveal inside Messages.');
+      }, 'Proving membership…', 'Private reply sent. The conversation continues in Messages.');
     });
     composer(host, form);
   }
@@ -410,7 +410,7 @@ export function jobsUi({
       workTypeLabel(job.work_type),
       job.location,
       ...(job.compensation ? [job.compensation] : []),
-      ...(post.archived ? ['Epoch ' + post.epoch] : []),
+      ...(post.archived ? ['Term ' + post.epoch] : []),
     ]) {
       chips.append(node('span', text, 'job-chip'));
     }
@@ -439,7 +439,7 @@ export function jobsUi({
     if (!post.own && isOpen) {
       if (respondedPostIds.has(post.post_id)) {
         footer.append(
-          node('span', isTalent ? 'Pitch sent ✓' : 'Inquiry sent ✓', 'badge'),
+          node('span', 'Private reply sent', 'badge'),
           button('Open in Messages', () => openIntro(post), 'secondary compact'),
         );
       } else {
@@ -492,11 +492,11 @@ export function jobsUi({
     const talentTab = byId('jobs-subview-talent');
     const rolesTab = byId('jobs-subview-roles');
     if (talentTab) {
-      talentTab.textContent = 'Talent Pool (' + talentTotal + ')';
+      talentTab.textContent = 'Profiles (' + talentTotal + ')';
       talentTab.setAttribute('aria-pressed', String(subview === JobCardKind.Talent));
     }
     if (rolesTab) {
-      rolesTab.textContent = 'Open Roles (' + roleTotal + ')';
+      rolesTab.textContent = 'Roles (' + roleTotal + ')';
       rolesTab.setAttribute('aria-pressed', String(subview === JobCardKind.Role));
     }
 
@@ -518,7 +518,7 @@ export function jobsUi({
 
     const cards = matching.map(post => renderCard(post, respondedPostIds));
     const emptyText = subview === JobCardKind.Talent
-      ? 'No matching anonymous talent profiles yet.'
+      ? 'No profiles match.'
       : 'No matching open roles yet.';
     byId('jobs-list')?.replaceChildren(...(cards.length ? cards : [node('p', emptyText, 'hint')]));
 
@@ -529,7 +529,7 @@ export function jobsUi({
       const card = node('article', undefined, 'feed-item');
       const heading = node('div', undefined, 'admin-row-meta');
       heading.append(
-        node('span', post.job.kind === JobCardKind.Talent ? 'Pitch' : 'Application', 'badge neutral'),
+        node('span', post.job.kind === JobCardKind.Talent ? 'Reply to your profile' : 'Reply to your role', 'badge neutral'),
         node('h3', post.title),
       );
       if (unreadResponseIds.has(response.response_id)) {
@@ -537,7 +537,7 @@ export function jobsUi({
       }
       const confirmHost = node('div', undefined, 'inline-composer');
       const actions = node('div', undefined, 'actions');
-      actions.append(button('Open introduction', () => openIntro(post, response)));
+      actions.append(button('Open conversation', () => openIntro(post, response)));
       if (onDeleteResponse) {
         actions.append(button(
           'Delete',
@@ -560,7 +560,7 @@ export function jobsUi({
     }).filter(Boolean);
     byId('jobs-responses')?.replaceChildren(...(jobResponses.length
       ? jobResponses
-      : [node('p', 'No private pitches or applications yet.', 'hint')]));
+      : [node('p', 'No private replies to your listings yet.', 'hint')]));
   }
 
   byId('jobs-subview-talent')?.addEventListener('click', () => {

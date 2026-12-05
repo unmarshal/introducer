@@ -350,7 +350,7 @@ function enterBackupStep() {
   wizardPhrase = phrase;
   wizardEntropy = decodePhrase(phrase);
   byId('onboarding-words').replaceChildren(...phrase.split(' ').map(word => node('li', word)));
-  byId('onboarding-copy-phrase').textContent = 'Copy recovery key';
+  byId('onboarding-copy-phrase').textContent = 'Copy recovery phrase';
   byId('onboarding-share-phrase').hidden = typeof navigator.share !== 'function';
   byId('onboarding-saved-check').checked = false;
   byId('onboarding-backup-continue').disabled = true;
@@ -509,7 +509,7 @@ function lock() {
   byId('auth-screen').hidden = false;
   byId('history').replaceChildren();
   byId('active-epoch').textContent = '';
-  byId('history-empty').textContent = 'Unlock to verify signed checkpoints and check your inclusion.';
+  byId('history-empty').textContent = 'Unlock to verify the membership record and your entry on the roll.';
   byId('history-empty').hidden = false;
   byId('pin-note').hidden = true;
   byId('renew').disabled = true;
@@ -608,16 +608,18 @@ async function checkAndPin(manifest, epoch, material = entropy, { closed = false
   }
 }
 function renderHistory(results, active) {
-  byId('active-epoch').textContent = active ? 'Current epoch ' + active : 'No active epoch';
+  byId('active-epoch').textContent = active ? 'Present term: Term ' + active : 'No term open';
   byId('history-empty').hidden = results.length > 0;
-  byId('history-empty').textContent = 'No active epoch is available yet.';
+  byId('history-empty').textContent = 'No term is open yet.';
   byId('history').replaceChildren(...results.map(result => {
     const row = node('li');
     const details = node('div');
-    const checkpoint = node('small', result.count + ' sealed · Checkpoint ' + result.checkpointId.slice(0, 12), 'muted');
+    // Record code: the term, its entry count and the head of the signed record, grouped for reading aloud.
+    const recordCode = result.checkpointId.slice(0, 16).match(/.{4}/gu).join(' ');
+    const checkpoint = node('small', 'Term ' + result.epoch + ' · ' + result.count + (result.count === 1 ? ' entry · ' : ' entries · ') + recordCode, 'muted');
     checkpoint.title = result.checkpointId;
-    details.append(node('strong', 'Epoch ' + result.epoch), checkpoint);
-    row.append(details, node('span', result.included ? 'Verified inclusion' : 'Leaf absent', result.included ? 'badge' : 'badge neutral'));
+    details.append(node('strong', 'Term ' + result.epoch), checkpoint);
+    row.append(details, node('span', result.included ? 'Your entry is on the roll' : 'Not on this roll', result.included ? 'badge' : 'badge neutral'));
     return row;
   }));
 }
@@ -681,7 +683,7 @@ async function refresh(refreshMode) {
     renderHistory(results, active);
     lastVerifiedAt = new Date();
     const persisted = rosterPinned && results.every(result => result.persisted);
-    byId('pin-note').textContent = persisted ? 'Verified checkpoints are pinned on this device.' :
+    byId('pin-note').textContent = persisted ? 'This device keeps the records it has verified and rejects any that contradict them.' :
       'Local pin storage is unavailable. Verification applies to the history just fetched.';
     byId('pin-note').hidden = false;
     let member = initialMember;
@@ -700,7 +702,7 @@ async function refresh(refreshMode) {
             member = await awaitCurrent(lookupMember(config, material));
           }
           inviteNotice = error.message + '. ' + (member.standing === 'unregistered'
-            ? 'Ask a steward for a new invitation.' : 'Continuing with your existing membership.');
+            ? 'Ask the person who invited you for a new invitation.' : 'Continuing with your existing membership.');
           if (wizardActive() && member.standing === 'unregistered') {
             showWizardError(inviteNotice);
           }
@@ -732,7 +734,7 @@ async function refresh(refreshMode) {
     byId('manual-onboarding').hidden = member.standing !== 'unregistered'
       || config.onboardingMode === OnboardingMode.InviteOnly;
     if (!active) {
-      badge('Waiting for an epoch', StatusTone.Neutral);
+      badge('Registered · no term open', StatusTone.Neutral);
       membershipMessage(memberRole === 'admin'
         ? 'No term is open. As an administrator, you open the first term in Administration.'
         : 'Your registration is recorded. No term is open yet; the community’s administrators open terms.');
@@ -750,15 +752,16 @@ async function refresh(refreshMode) {
       community.holdForTerm(active, member.standing === 'active' ? TermHold.Renewing : TermHold.NotRenewed);
     }
     const status = included
-      ? (results.slice(0, -1).some(result => result.included) ? 'Renewed in Epoch ' : 'Enrolled in Epoch ') + active
+      ? 'Enrolled · Term ' + active
       : null;
     if (included) {
       landingState = LandingState.Settled;
       if (persisted) refreshDelay = 60_000;
       badge(status);
       membershipMessage(member.standing === 'revoked'
-        ? 'Standing is revoked. This epoch’s signed inclusion remains valid.'
-        : claimedAdmin ? 'Admin access activated.' : '');
+        ? 'The Directory reports that your standing has been withdrawn. You remain on the roll for Term ' + active
+          + ' and will not be renewed into the next.'
+        : claimedAdmin ? 'You are now an administrator.' : '');
       for (let e = 1; e <= active; e++) {
         if (!boardKeys.has(e)) {
           const cached = await awaitCurrent(cachedBoardKey(e, undefined, material));
@@ -799,10 +802,10 @@ async function refresh(refreshMode) {
         void import('../sdk/zk.mjs').then(zk => zk.prewarmZkArtifacts()).catch(() => { zkPrewarmed = false; });
       }
     } else if (member.standing === 'unregistered') {
-      badge('Awaiting onboarding', StatusTone.Neutral);
+      badge('Not yet registered', StatusTone.Neutral);
       membershipMessage(inviteNotice ? '' : config.onboardingMode === OnboardingMode.InviteOnly
-        ? 'Redeem an invite code below to activate enrollment.'
-        : 'Share your public key with the registrar to activate enrollment.');
+        ? 'Use an invitation below to join.'
+        : 'Give your key to an administrator to be registered.');
       if (wizardActive() && !pendingInvite) {
         showWizardError(inviteNotice || 'This invitation link is invalid or already used.');
       }
@@ -811,7 +814,7 @@ async function refresh(refreshMode) {
         community.selectIfIdle('membership');
       }
     } else if (member.standing === 'revoked') {
-      badge('Revoked — excluded from Epoch ' + active);
+      badge('Standing withdrawn · not on the roll for Term ' + active);
       membershipMessage('');
       if (wizardActive()) {
         showWizardError('This membership standing is revoked.');
@@ -840,7 +843,7 @@ async function refresh(refreshMode) {
         }
         catch (error) {
           if (error instanceof ApiError && error.status === 403 && error.message === 'revoked') {
-            badge('Revoked — excluded from Epoch ' + active);
+            badge('Standing withdrawn · not on the roll for Term ' + active);
             if (wizardActive()) showWizardError('This membership standing is revoked.');
             return;
           }
@@ -850,8 +853,8 @@ async function refresh(refreshMode) {
       if (redemption !== 'accepted' && redemption !== 'already-enrolled') throw new Error('Redemption returned ' + redemption);
       redeemedEpoch = active;
       refreshDelay = wizardActive() ? 3_000 : 5_000;
-      badge('Awaiting seal · Epoch ' + active);
-      membershipMessage('Your renewal for Epoch ' + active + ' is accepted and waits to be added to the roll. '
+      badge('Awaiting the roll · Term ' + active);
+      membershipMessage('Your renewal for Term ' + active + ' is accepted and waits to be added to the roll. '
         + 'The community’s administrators add waiting members, or it happens automatically if the community has arranged it. Reading continues.');
     }
   } catch (error) {
@@ -939,7 +942,7 @@ byId('unlock').addEventListener('submit', async event => {
     material = new Uint8Array(bytes);
     message('');
   } catch {
-    message('Could not unlock saved membership. Check the passphrase or restore your recovery words.', true);
+    message('Could not open the locked copy. Check the passphrase, or restore with your recovery phrase.', true);
   } finally {
     busy = false;
   }
@@ -1123,7 +1126,7 @@ byId('copy').addEventListener('click', async () => {
     message('Public key copied.');
   } catch {
     byId('auth-key').select();
-    message('Public key selected. Copy it to share with the registrar.');
+    message('Key selected. Copy it and give it to an administrator.');
   }
 });
 function syncOnboardingControls() {
@@ -1170,9 +1173,9 @@ byId('copy-invite-code')?.addEventListener('click', async () => {
   const value = '#invite=' + pendingInvite;
   try {
     await navigator.clipboard.writeText(value);
-    message('Invite code copied. Open your Home Screen app and paste it into Apply code.');
+    message('Invitation code copied. Open the installed application and paste it into the invitation field.');
   } catch {
-    message('Copy this invite code into your Home Screen app: ' + value);
+    message('Copy this invitation code into the installed application: ' + value);
   }
 });
 
@@ -1181,9 +1184,9 @@ byId('copy-admin-code')?.addEventListener('click', async () => {
   const value = '#admin=' + pendingAdminGrant;
   try {
     await navigator.clipboard.writeText(value);
-    message('Admin code copied. Open your Home Screen app, go to Membership, and paste it into Redeem.');
+    message('Appointment code copied. Open the installed application, go to Membership, and paste it under Use an invitation or appointment link.');
   } catch {
-    message('Copy this admin code into your Home Screen app: ' + value);
+    message('Copy this appointment code into the installed application: ' + value);
   }
 });
 
@@ -1202,7 +1205,7 @@ byId('onboarding-copy-link')?.addEventListener('click', async () => {
     await navigator.clipboard.writeText(inviteUrl);
     btn.textContent = 'Copied ✓';
   } catch {
-    showWizardError('Copy this invite link into Safari: ' + inviteUrl);
+    showWizardError('Copy this invitation link into Safari: ' + inviteUrl);
   }
 });
 byId('onboarding-copy-code')?.addEventListener('click', async () => {
@@ -1214,7 +1217,7 @@ byId('onboarding-copy-code')?.addEventListener('click', async () => {
     await navigator.clipboard.writeText(value);
     btn.textContent = 'Code copied ✓';
   } catch {
-    showWizardError('Paste this invite code in your Home Screen app: ' + value);
+    showWizardError('Paste this invitation code into the installed application: ' + value);
   }
 });
 byId('onboarding-copy-phrase')?.addEventListener('click', async () => {
@@ -1229,7 +1232,7 @@ byId('onboarding-copy-phrase')?.addEventListener('click', async () => {
 });
 byId('onboarding-share-phrase')?.addEventListener('click', async () => {
   if (!wizardPhrase || typeof navigator.share !== 'function') return;
-  const title = (config?.communityName || 'Community') + ' recovery key';
+  const title = (config?.communityName || 'Community') + ' recovery phrase';
   const filename = recoveryKeyFilename(config?.communityName);
   const file = typeof File === 'function' ? new File([wizardPhrase + '\n'], filename, { type: 'text/plain' }) : null;
   try {
@@ -1240,7 +1243,7 @@ byId('onboarding-share-phrase')?.addEventListener('click', async () => {
     }
   } catch (error) {
     if (error?.name !== 'AbortError') {
-      showWizardError('Could not open the system share sheet. Use Copy recovery key instead.');
+      showWizardError('Could not open the system share sheet. Use Copy recovery phrase instead.');
     }
   }
 });
@@ -1357,7 +1360,7 @@ byId('redeem-invite-form')?.addEventListener('submit', event => {
   const input = byId('redeem-invite-input');
   const parsed = parseRedemptionCode(input.value, { defaultKind: RedemptionCodeKind.Invite });
   if (!parsed) {
-    message('Paste a valid invite link, #admin= link, or 32-character code.', true);
+    message('Paste a valid invitation or appointment link, or a 32-character code.', true);
     return;
   }
   applyParsedCode(parsed);
@@ -1367,8 +1370,8 @@ byId('redeem-invite-form')?.addEventListener('submit', event => {
     return;
   }
   message(parsed.kind === RedemptionCodeKind.AdminGrant
-    ? 'Admin code loaded. Unlock your membership to activate admin access.'
-    : 'Invite code loaded. Create or restore your recovery phrase to join.');
+    ? 'Appointment loaded. Unlock your membership to accept it.'
+    : 'Invitation loaded. Create or restore your recovery phrase to join.');
 });
 
 byId('redeem-code-form')?.addEventListener('submit', async event => {
@@ -1380,12 +1383,12 @@ byId('redeem-code-form')?.addEventListener('submit', async event => {
     : RedemptionCodeKind.AdminGrant;
   const parsed = parseRedemptionCode(input.value, { defaultKind });
   if (!parsed) {
-    message('Paste a valid #admin= link, #invite= link, or 32-character code.', true);
+    message('Paste a valid invitation or appointment link, or a 32-character code.', true);
     return;
   }
   applyParsedCode(parsed);
   input.value = '';
-  message(parsed.kind === RedemptionCodeKind.AdminGrant ? 'Redeeming admin promotion…' : 'Redeeming invitation…');
+  message(parsed.kind === RedemptionCodeKind.AdminGrant ? 'Accepting the appointment…' : 'Redeeming invitation…');
   await refresh('manual');
 });
 window.addEventListener('hashchange', () => {
