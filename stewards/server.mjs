@@ -18,7 +18,9 @@ import { ModRole, PersonaLifecycle, parseModActor, parseModHideRequest, parseMod
   parseModeratorGrant, decideModHide, decideModMute, decideModMuteTarget, decideModUnmuteTarget, requireModTimestamp } from './core.mjs';
 import { modHideSigValue, modMuteSigValue, modUnmuteSigValue } from '../sdk/persona.mjs';
 import { DirectoryRole, AdminGrantAction, parseCommunityAdminEnvelope, parseMintAdminGrantPayload,
-  parseClaimAdminRequest, parseRevokeAdminPayload, decideCommunityAdminAction, decideRevokeAdmin, decideClaimAdminGrant, decideRevokeMemberStanding } from './core.mjs';
+  parseClaimAdminRequest, parseRevokeAdminPayload, decideCommunityAdminAction, decideRevokeAdmin,
+  decideClaimAdminGrant, decideRevokeMemberStanding, parseOnboardingModeRequest, decideBootstrapInvite } from './core.mjs';
+import { OnboardingMode } from '../sdk/config.mjs';
 import { loadAdminKey } from './admin-key.mjs';
 import { coordinatorEndpoint } from '../sdk/member.mjs';
 import { deriveReadToken, deriveReadTokenHash } from '../sdk/community.mjs';
@@ -67,6 +69,10 @@ const DIRECTORY_SCHEMA = `
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     claimed_at INTEGER
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS bootstrap_invites (
+    code_hash TEXT PRIMARY KEY REFERENCES invites(code_hash),
+    label TEXT NOT NULL DEFAULT ''
   ) STRICT;
   CREATE INDEX IF NOT EXISTS invites_by_batch ON invites (batch_id, created_at);
   CREATE TABLE IF NOT EXISTS epoch_keys (
@@ -204,6 +210,7 @@ export async function startStewards({
     db.prepare('SELECT value FROM settings WHERE name = ?').get('deployment').value === D,
     'Directory database belongs to a different deployment',
   );
+  db.prepare('INSERT OR REPLACE INTO settings VALUES (?, ?)').run('client_origin', clientOrigin);
 
   db.exec("INSERT OR IGNORE INTO settings VALUES ('handle_salt', lower(hex(randomblob(32))))");
   const handleSalt = db.prepare("SELECT value FROM settings WHERE name = 'handle_salt'").get().value;
@@ -211,6 +218,13 @@ export async function startStewards({
 
   const getActiveEpoch = () => Number(db.prepare('SELECT value FROM settings WHERE name = ?').get('active_epoch')?.value ?? 0) || null;
   const getEpochKey = epoch => db.prepare('SELECT * FROM epoch_keys WHERE epoch = ?').get(epoch);
+  const readOnboardingMode = () => {
+    const value = db.prepare('SELECT value FROM settings WHERE name = ?').get('onboarding_mode')?.value;
+    return [OnboardingMode.InviteOnly, OnboardingMode.Manual].includes(value) ? value : null;
+  };
+  const writeOnboardingMode = mode => {
+    db.prepare('INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)').run('onboarding_mode', mode);
+  };
   const readCommunityCopy = () => {
     const row = db.prepare('SELECT value FROM settings WHERE name = ?').get('community_copy');
     return row ? parseStoredCommunityCopy(JSON.parse(row.value)) : emptyCommunityCopy();
@@ -434,7 +448,16 @@ export async function startStewards({
           ...epoch, directory_epoch: getActiveEpoch(),
           invites: handleListInvites(), moderators: listModerators(), admins: listAdmins(db),
           community_copy: readCommunityCopy(),
+          onboarding_mode: readOnboardingMode(),
         };
+      }
+      case '/api/admin/onboarding-mode': {
+        const { onboarding_mode } = validated(() => parseOnboardingModeRequest(payload));
+        transaction(db, () => {
+          authorize();
+          writeOnboardingMode(onboarding_mode);
+        });
+        return { onboarding_mode };
       }
       case '/api/admin/guide': {
         const parsed = validated(() => parseCommunityCopyUpdate(payload));
@@ -529,7 +552,11 @@ export async function startStewards({
       const now = nowSeconds();
       const decision = decideClaim({ invite, authPubkey: auth_pubkey, existingMember, signatureValid, now });
       if (decision.action === 'retry') {
-        return { pseudonym_id: decision.pseudonym_id, standing: decision.standing };
+        return {
+          pseudonym_id: decision.pseudonym_id,
+          standing: decision.standing,
+          ...(isAdmin(auth_pubkey) ? { role: DirectoryRole.Admin } : {}),
+        };
       }
       let pseudonym = decision.pseudonym_id;
       if (decision.kind === 'bearer') {
@@ -539,7 +566,21 @@ export async function startStewards({
       db.prepare('INSERT INTO members VALUES (?, ?, ?, ?)').run(pseudonym, auth_pubkey, 'active', now);
       db.prepare("UPDATE invites SET status = 'claimed', pseudonym_id = ?, claimed_auth_pubkey = ?, claimed_at = ? WHERE code_hash = ?")
         .run(pseudonym, auth_pubkey, now, codeHash);
-      return { pseudonym_id: pseudonym, standing: 'active' };
+      const bootstrap = db.prepare('SELECT label FROM bootstrap_invites WHERE code_hash = ?').get(codeHash);
+      let grantedRole;
+      if (bootstrap) {
+        db.prepare('DELETE FROM bootstrap_invites WHERE code_hash = ?').run(codeHash);
+        // Re-check inside the write transaction so only a 0-admin directory promotes via bootstrap invite.
+        if (countActiveAdmins(db) === 0) {
+          db.prepare('INSERT OR REPLACE INTO admins VALUES (?, ?, ?)').run(auth_pubkey, bootstrap.label, now);
+          grantedRole = DirectoryRole.Admin;
+        }
+      }
+      return {
+        pseudonym_id: pseudonym,
+        standing: 'active',
+        ...(grantedRole ? { role: grantedRole } : {}),
+      };
     });
   }
 
@@ -830,10 +871,12 @@ export async function startStewards({
         }
         if (path === '/api/directory/status') {
           const copy = readCommunityCopy();
+          const onboardingMode = readOnboardingMode();
           return sendConditional(req, res, {
             active_epoch: getActiveEpoch(),
             ...(hasFrontDoorContent(copy.front_door) ? { front_door: copy.front_door } : {}),
             ...(copy.version > 0 ? { copy_version: copy.version } : {}),
+            ...(onboardingMode ? { onboarding_mode: onboardingMode } : {}),
           });
         }
         if (path === '/api/directory/moderators') return sendConditional(req, res, { moderators: listModerators() });
@@ -902,25 +945,61 @@ function revokeAdmin(db, pseudonym_id) {
 function runAdminCli(args) {
   const [command, ...options] = args;
   let dataDir = process.env.DATA_DIR ?? fileURLToPath(new URL('../.demo-data/stewards/', import.meta.url));
+  let clientOriginOverride;
   const positional = [];
   for (let i = 0; i < options.length; i++) {
     if (options[i] === '--data-dir') {
       demand(options[i + 1] && !options[i + 1].startsWith('--'), 'Missing data directory');
       dataDir = options[++i];
+    } else if (options[i] === '--client-origin') {
+      demand(options[i + 1] && !options[i + 1].startsWith('--'), 'Missing client origin');
+      clientOriginOverride = options[++i];
     } else positional.push(options[i]);
   }
-  demand(['bootstrap-admin', 'grant-admin', 'revoke-admin', 'list-admins'].includes(command), 'Unknown command');
-  const acceptsLabel = command === 'grant-admin' || command === 'bootstrap-admin';
-  const expected = command === 'list-admins' ? 0 : 1;
-  demand(positional.length >= expected && positional.length <= expected + (acceptsLabel ? 1 : 0), 'Invalid command arguments');
-  if (command === 'bootstrap-admin') {
-    demand(validPublicKey(positional[0]), 'Invalid member public key');
-  } else if (expected) {
-    parseRevokeAdminPayload({ pseudonym_id: positional[0] });
+  demand(['bootstrap-admin', 'bootstrap-invite', 'grant-admin', 'revoke-admin', 'list-admins'].includes(command), 'Unknown command');
+  if (command === 'bootstrap-invite') {
+    demand(positional.length <= 1, 'Invalid command arguments');
+  } else {
+    const acceptsLabel = command === 'grant-admin' || command === 'bootstrap-admin';
+    const expected = command === 'list-admins' ? 0 : 1;
+    demand(positional.length >= expected && positional.length <= expected + (acceptsLabel ? 1 : 0), 'Invalid command arguments');
+    if (command === 'bootstrap-admin') {
+      demand(validPublicKey(positional[0]), 'Invalid member public key');
+    } else if (expected) {
+      parseRevokeAdminPayload({ pseudonym_id: positional[0] });
+    }
   }
   const db = openDb(join(dataDir, 'directory.sqlite'), DIRECTORY_SCHEMA);
   try {
     if (command === 'list-admins') return listAdmins(db);
+    if (command === 'bootstrap-invite') {
+      const { label } = parseMintAdminGrantPayload({ label: positional[0] });
+      return transaction(db, () => {
+        decideBootstrapInvite({ activeAdminCount: countActiveAdmins(db) });
+        const now = nowSeconds();
+        const deploymentRow = db.prepare('SELECT value FROM settings WHERE name = ?').get('deployment');
+        const deploymentId = deploymentRow?.value ?? process.env.DEPLOYMENT_ID ?? DEPLOYMENT;
+        demand(validDeployment(deploymentId), 'Invalid deployment');
+        if (!deploymentRow) db.prepare('INSERT OR IGNORE INTO settings VALUES (?, ?)').run('deployment', deploymentId);
+        const storedOrigin = db.prepare('SELECT value FROM settings WHERE name = ?').get('client_origin')?.value;
+        const origin = (clientOriginOverride ?? storedOrigin ?? process.env.COORDINATOR_CLIENT_ORIGIN ?? CLIENT_ORIGIN).replace(/\/+$/u, '');
+        let batch_id;
+        do { batch_id = hex(randomBytes(16)); }
+        while (db.prepare('SELECT 1 FROM invites WHERE batch_id = ?').get(batch_id));
+        let code;
+        let codeHash;
+        do {
+          code = hex(randomBytes(16));
+          codeHash = inviteCodeHash(deploymentId, code);
+        } while (db.prepare('SELECT 1 FROM invites WHERE code_hash = ?').get(codeHash));
+        const expires_at = now + 24 * 3600;
+        db.prepare(`INSERT INTO invites
+          (code_hash, batch_id, status, pseudonym_id, escrow_blob_id, created_at, expires_at)
+          VALUES (?, ?, 'open', NULL, NULL, ?, ?)`).run(codeHash, batch_id, now, expires_at);
+        db.prepare('INSERT INTO bootstrap_invites (code_hash, label) VALUES (?, ?)').run(codeHash, label);
+        return { code, url: origin + '/#invite=' + code, batch_id, label, expires_at };
+      });
+    }
     if (command === 'bootstrap-admin') {
       const [auth_pubkey, rawLabel] = positional;
       const { label } = parseMintAdminGrantPayload({ label: rawLabel });

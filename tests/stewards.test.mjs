@@ -1779,7 +1779,8 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   const { directoryIdentity, communityAdminSigValue, claimAdminGrantSigValue, unhex } = await import('../sdk/crypto.mjs');
   const { adminClient, claimAdminGrant, extractAdminGrantCode, lookupMember } = await import('../sdk/member.mjs');
   const { DirectoryRole, AdminGrantStatus, parseCommunityAdminEnvelope, parseMintAdminGrantPayload,
-    parseClaimAdminRequest, parseRevokeAdminPayload, decideCommunityAdminAction, decideRevokeAdmin, decideClaimAdminGrant, decideRevokeMemberStanding } = await import('../stewards/core.mjs');
+    parseClaimAdminRequest, parseRevokeAdminPayload, decideCommunityAdminAction, decideRevokeAdmin,
+    decideClaimAdminGrant, decideRevokeMemberStanding, parseOnboardingModeRequest, decideBootstrapInvite } = await import('../stewards/core.mjs');
   assert(Object.isFrozen(DirectoryRole));
   assert(Object.isFrozen(AdminGrantStatus));
   assert.deepEqual(communityAdminSigValue('D', '/p', 123, 'n', {}), ['proxeny-community-admin-v1', 'D', '/p', '123', 'n', hashValue({})]);
@@ -1822,7 +1823,7 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   const ids = ['a1', 'b2', 'c3'].map(byte => byte.repeat(16));
   const routes = ['setup', 'members', 'quorum', 'content', 'onboard', 'escrow', 'revoke', 'seal', 'epochs/open',
     'invites/mint', 'invites/revoke', 'moderators/grant', 'moderators/revoke', 'hide', 'mute-persona',
-    'guide', 'grants/mint', 'admins/revoke'];
+    'onboarding-mode', 'guide', 'grants/mint', 'admins/revoke'];
   const forwarded = [];
   let service;
   let beforePersonas;
@@ -1984,6 +1985,12 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     assert.equal(Object.hasOwn(freshLookup, 'member_guide'), false);
     assert.equal(Object.hasOwn(freshLookup, 'motd'), false);
 
+    assert.deepEqual(await admin.adminUpdateOnboardingMode('invite-only'), { onboarding_mode: 'invite-only' });
+    assert.equal((await api(service.url, '/api/directory/status')).onboarding_mode, 'invite-only');
+    assert.equal((await admin.adminSetup()).onboarding_mode, 'invite-only');
+    assert.deepEqual(await admin.adminUpdateOnboardingMode('manual'), { onboarding_mode: 'manual' });
+    assert.equal((await api(service.url, '/api/directory/status')).onboarding_mode, 'manual');
+
     service.db.prepare("UPDATE members SET standing = 'revoked' WHERE pseudonym_id = ?").run(ids[0]);
     const revokedLookup = await lookupMember(config, materials[0], undefined, { knownCopyVersion: 0 });
     assert.equal(revokedLookup.standing, 'revoked');
@@ -2012,6 +2019,47 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
     identities.forEach(identity => identity.seed.fill(0));
     materials.forEach(material => material.fill(0));
     rmSync(dataDir, { recursive: true, force: true });
+  }
+
+  // Pure onboarding-mode/bootstrap-invite guards + Day-0 bootstrap-invite flow.
+  assert.deepEqual(parseOnboardingModeRequest({ onboarding_mode: 'invite-only' }), { onboarding_mode: 'invite-only' });
+  assert.deepEqual(parseOnboardingModeRequest({ onboarding_mode: 'manual' }), { onboarding_mode: 'manual' });
+  assert.throws(() => parseOnboardingModeRequest({ onboarding_mode: 'open' }), { status: 400 });
+  decideBootstrapInvite({ activeAdminCount: 0 });
+  assert.throws(() => decideBootstrapInvite({ activeAdminCount: 1 }), { status: 409 });
+
+  const bootDir = mkdtempSync(join(tmpdir(), 'proxeny-boot-'));
+  const bootProbe = await listen(0, async (req, res, path) => {
+    if (path === '/v1/manifest') return send(res, { D, active_epoch: null });
+    return send(res, {});
+  });
+  let bootService;
+  const founderEntropy = randomBytes(16);
+  try {
+    bootService = await startStewards({
+      port: 0, dataDir: bootDir, D, clientOrigin: 'https://society.example',
+      coordinatorUrl: bootProbe.url, autoSealIntervalSeconds: 0,
+    });
+    const bootCli = (...args) => JSON.parse(execFileSync(
+      process.execPath, ['stewards/server.mjs', args[0], '--data-dir', bootDir, ...args.slice(1)],
+      { encoding: 'utf8' },
+    ));
+    const minted = bootCli('bootstrap-invite', 'Founder');
+    assert.equal(minted.label, 'Founder');
+    assert.equal(minted.url, 'https://society.example/#invite=' + minted.code);
+    const bootConfig = { deploymentId: D, directoryUrl: bootService.url };
+    const claimed = await claimInvite(bootConfig, founderEntropy, minted.code);
+    assert.equal(claimed.standing, 'active');
+    assert.equal(claimed.role, 'admin');
+    const verified = await lookupMember(bootConfig, founderEntropy);
+    assert.equal(verified.role, 'admin');
+    assert.equal(verified.standing, 'active');
+    assert.throws(() => bootCli('bootstrap-invite', 'Second'));
+  } finally {
+    if (bootService) { await new Promise(resolve => bootService.server.close(resolve)); bootService.db.close(); }
+    await new Promise(resolve => bootProbe.server.close(resolve));
+    founderEntropy.fill(0);
+    rmSync(bootDir, { recursive: true, force: true });
   }
 }
 // Pure QR business-card onboarding & CSV print export helpers.

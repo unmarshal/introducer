@@ -35,7 +35,9 @@ function emptyRow(columns, text) {
 
 // DOM and network shell. All authority remains in signed server decisions.
 export function adminUi({
-  run, getAdmin, getCommunity, refreshMembership, onPolicyChange = () => {}, onCopyChange = () => {},
+  run, getAdmin, getCommunity, refreshMembership,
+  onPolicyChange = () => {}, onCopyChange = () => {},
+  defaultOnboardingMode = 'manual', onOnboardingModeChange = () => {},
 }) {
   let setup;
   let quorum;
@@ -206,6 +208,12 @@ export function adminUi({
       policySelect.value = setup.posting_policy ?? 'handle_required';
     }
     onPolicyChange(setup.posting_policy ?? 'handle_required');
+    const onboardingMode = setup.onboarding_mode ?? defaultOnboardingMode;
+    const onboardingSelect = byId('admin-onboarding-mode');
+    if (onboardingSelect && document.activeElement !== onboardingSelect) {
+      onboardingSelect.value = onboardingMode;
+    }
+    onOnboardingModeChange(onboardingMode);
   }
 
   function renderInvites(admin) {
@@ -418,6 +426,12 @@ export function adminUi({
     await load();
     refreshMembership();
   }, 'Updating posting policy…', 'Posting policy updated.');
+
+  submit('admin-onboarding-form', async data => {
+    const saved = await getAdmin().adminUpdateOnboardingMode(data.onboarding_mode);
+    onOnboardingModeChange(saved.onboarding_mode);
+    await load();
+  }, 'Updating admission mode…', 'Admission mode updated.');
 
   submit('admin-onboard', async (data, form) => {
     const person_ref = data.person_ref.trim();

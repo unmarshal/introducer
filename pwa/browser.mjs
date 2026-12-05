@@ -48,11 +48,15 @@ let storageKey;
 let passkeyStorageKey;
 let sessionKey;
 let frontDoorStorageKey;
+let onboardingModeStorageKey;
 let statusEtag;
 let frontDoor = emptyCommunityCopy().front_door;
+let directoryOnboardingMode = null;
 let knownCopyVersion = 0;
 let memberGuide = null;
 let currentMotd = '';
+
+const effectiveOnboardingMode = () => directoryOnboardingMode ?? config?.onboardingMode ?? OnboardingMode.Manual;
 let community;
 let communityEpoch;
 let manifestCache;
@@ -190,12 +194,29 @@ function persistFrontDoor(nextFrontDoor) {
   applyFrontDoor(next);
 }
 
+function persistOnboardingMode(mode) {
+  const valid = [OnboardingMode.InviteOnly, OnboardingMode.Manual].includes(mode) ? mode : null;
+  directoryOnboardingMode = valid;
+  if (onboardingModeStorageKey) {
+    try {
+      if (valid) localStorage.setItem(onboardingModeStorageKey, valid);
+      else localStorage.removeItem(onboardingModeStorageKey);
+    } catch { /* Ignore unavailable localStorage. */ }
+  }
+  syncOnboardingControls();
+}
+
 async function refreshFrontDoor() {
   if (!config) return;
   try {
     const result = await getDirectoryStatusConditional(config, fetch, statusEtag);
     statusEtag = result.etag;
     if (result.notModified) return;
+    if (result.data?.onboarding_mode !== undefined) {
+      persistOnboardingMode(result.data.onboarding_mode);
+    } else {
+      persistOnboardingMode(null);
+    }
     persistFrontDoor(result.data?.front_door ?? {});
   } catch {
     // Out-of-contact Directory must not block unlock; cached front-door copy remains visible.
@@ -563,7 +584,7 @@ function advanceAfterQuickUnlock() {
   }
 }
 
-function finishOnboardingWizard() {
+function finishOnboardingWizard(targetTab = 'board') {
   cancelActivePasskeyPrompt();
   clearActivatingRetry();
   const readyClient = wizardClient;
@@ -583,7 +604,7 @@ function finishOnboardingWizard() {
   byId('renew').disabled = false;
   landingState = LandingState.Settled;
   // Always call community.unlock() before community.update() so authPubkey is set.
-  community.unlock(authPubkey, 'board');
+  community.unlock(authPubkey, targetTab);
   if (readyClient) {
     communityEpoch = readyEpoch;
     community.update(readyClient, readyEpoch);
@@ -868,8 +889,14 @@ async function refresh(refreshMode) {
     community.setMemberRole(memberRole, memberRole === 'admin' ? adminClient(config, entropy) : undefined);
     byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
     byId('manual-onboarding').hidden = member.standing !== 'unregistered'
-      || config.onboardingMode === OnboardingMode.InviteOnly;
+      || effectiveOnboardingMode() === OnboardingMode.InviteOnly;
     if (!active) {
+      if (wizardActive() && wizardStep === OnboardingStep.Activating && memberRole === 'admin') {
+        finishOnboardingWizard('admin');
+        badge('Registered · no term open', StatusTone.Neutral);
+        membershipMessage('No term is open. As an administrator, you open the first term in Administration.');
+        return;
+      }
       badge('Registered · no term open', StatusTone.Neutral);
       membershipMessage(memberRole === 'admin'
         ? 'No term is open. As an administrator, you open the first term in Administration.'
@@ -939,7 +966,7 @@ async function refresh(refreshMode) {
       }
     } else if (member.standing === 'unregistered') {
       badge('Not yet registered', StatusTone.Neutral);
-      membershipMessage(inviteNotice ? '' : config.onboardingMode === OnboardingMode.InviteOnly
+      membershipMessage(inviteNotice ? '' : effectiveOnboardingMode() === OnboardingMode.InviteOnly
         ? 'Use an invitation below to join.'
         : 'Give your key to an administrator to be registered.');
       if (wizardActive() && !pendingInvite) {
@@ -1267,13 +1294,14 @@ byId('copy').addEventListener('click', async () => {
 });
 function syncOnboardingControls() {
   if (!config) return;
+  const mode = effectiveOnboardingMode();
   const allowGenerate = canGenerateNewPhrase({
-    onboardingMode: config.onboardingMode,
+    onboardingMode: mode,
     hasPendingInvite: Boolean(pendingInvite),
   });
   const generateBtn = byId('generate');
   if (generateBtn) generateBtn.hidden = !allowGenerate;
-  const inviteOnlyActive = config.onboardingMode === OnboardingMode.InviteOnly && !pendingInvite;
+  const inviteOnlyActive = mode === OnboardingMode.InviteOnly && !pendingInvite;
   const customInviteNote = frontDoor.invite_only_note;
   const authInviteNote = byId('auth-invite-only-note');
   if (authInviteNote) {
@@ -1606,6 +1634,13 @@ async function initialize() {
   passkeyStorageKey = 'proxeny-passkey-wrap:' + config.deploymentId;
   sessionKey = 'proxeny-session:' + config.deploymentId;
   frontDoorStorageKey = 'proxeny-front-door:' + config.deploymentId;
+  onboardingModeStorageKey = 'proxeny-onboarding-mode:' + config.deploymentId;
+  try {
+    const cachedOnboardingMode = localStorage.getItem(onboardingModeStorageKey);
+    if ([OnboardingMode.InviteOnly, OnboardingMode.Manual].includes(cachedOnboardingMode)) {
+      directoryOnboardingMode = cachedOnboardingMode;
+    }
+  } catch { /* Ignore unavailable localStorage cache. */ }
   try {
     const cachedFrontDoor = localStorage.getItem(frontDoorStorageKey);
     if (cachedFrontDoor) applyFrontDoor(JSON.parse(cachedFrontDoor));
@@ -1631,6 +1666,7 @@ async function initialize() {
         motd: saved?.motd,
       });
     },
+    onOnboardingModeChange: mode => persistOnboardingMode(mode),
   });
   void refreshFrontDoor();
   byId('generate').disabled = false;

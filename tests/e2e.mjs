@@ -425,6 +425,7 @@ try {
       admin_grants: ['code_hash', 'label', 'status', 'created_at', 'expires_at', 'claimed_at', 'claimed_auth_pubkey'],
       admin_nonces: ['nonce', 'expires'],
       invites: ['code_hash', 'batch_id', 'status', 'pseudonym_id', 'escrow_blob_id', 'claimed_auth_pubkey', 'created_at', 'expires_at', 'claimed_at'],
+      bootstrap_invites: ['code_hash', 'label'],
     }, directoryForbidden);
     const epochKeys = directory.db.prepare('SELECT epoch, board_key FROM epoch_keys').all();
     const boardKeys = epochKeys.map(row => row.board_key);

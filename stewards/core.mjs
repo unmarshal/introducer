@@ -1,4 +1,5 @@
 import { isHex, validEpoch, validPublicKey } from '../sdk/crypto.mjs';
+import { OnboardingMode } from '../sdk/config.mjs';
 import { MAX_LEAVES } from '../sdk/history.mjs';
 import { validateEscrow } from '../sdk/escrow.mjs';
 import { demand, fields, HttpError, validated } from '../sdk/http.mjs';
@@ -384,4 +385,18 @@ export function decideRevokeMemberStanding({ targetMember, targetIsAdmin, active
   if (targetMember.standing !== 'active') return;
   if (targetIsAdmin !== true) return;
   decideRevokeAdmin({ targetMember, targetIsAdmin, activeAdminCount });
+}
+
+export function parseOnboardingModeRequest(raw) {
+  const { onboarding_mode } = fields(raw, ['onboarding_mode']);
+  demand(
+    [OnboardingMode.InviteOnly, OnboardingMode.Manual].includes(onboarding_mode),
+    'Invalid onboarding mode',
+  );
+  return { onboarding_mode };
+}
+
+export function decideBootstrapInvite({ activeAdminCount }) {
+  demand(Number.isInteger(activeAdminCount) && activeAdminCount >= 0, 'Invalid admin count');
+  demand(activeAdminCount === 0, 'Active administrator already exists', 409);
 }

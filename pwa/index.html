@@ -545,6 +545,17 @@
               <button type="submit" class="secondary">Save posting policy</button>
             </div>
           </form>
+          <form id="admin-onboarding-form" class="stack divider">
+            <label for="admin-onboarding-mode">Admission mode
+              <select id="admin-onboarding-mode" name="onboarding_mode">
+                <option value="invite-only">Invitation only (hide phrase generation without an invite)</option>
+                <option value="manual">Manual registration (allow generating a key for an administrator)</option>
+              </select>
+            </label>
+            <div class="actions">
+              <button type="submit" class="secondary">Save admission mode</button>
+            </div>
+          </form>
         </div>
       </section>
 
