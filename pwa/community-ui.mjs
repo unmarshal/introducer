@@ -78,6 +78,12 @@ function formText(labelText, name, rows = 2) {
   return label;
 }
 
+// Why writing is held while a newer term is open and this member is not yet on its roll.
+export const TermHold = Object.freeze({
+  Renewing: 'renewing',
+  NotRenewed: 'not_renewed',
+});
+
 export function communityUi(config, changeBusy, refreshMembership) {
   let selected = 'board';
   let userNavigated = false;
@@ -158,10 +164,26 @@ export function communityUi(config, changeBusy, refreshMembership) {
   let reloadIntro = false;
   let unlocked = false;
   let visibleEpoch;
+  // Set while a newer term is open and this member's renewal is not yet on its roll. Reading continues
+  // with the previous term's client; writing waits, because anything written now would land in a closed term.
+  let writesHeldForTerm;
+  let termHold = TermHold.Renewing;
   let postingPolicy = PostingPolicy.HandleRequired;
   const allowsAnonymousPosts = () => postingPolicy === PostingPolicy.AllowAnonymous;
   const hasActivePersona = () => Boolean(persona?.status === 'active' && persona.active_in_epoch);
-  const canPostWithPolicy = () => Boolean(client) && (allowsAnonymousPosts() || hasActivePersona());
+  const canWrite = () => Boolean(client) && writesHeldForTerm === undefined;
+  const canPostWithPolicy = () => canWrite() && (allowsAnonymousPosts() || hasActivePersona());
+  const heldForTermText = () => {
+    switch (termHold) {
+      case TermHold.Renewing:
+        return 'Term ' + writesHeldForTerm + ' has opened. Your membership is being renewed; reading continues. '
+          + 'Writing resumes once your renewal is on the roll.';
+      case TermHold.NotRenewed:
+        return 'Term ' + writesHeldForTerm + ' has opened and your membership was not renewed into it. '
+          + 'What was loaded from the previous term stays readable here; nothing new can be written.';
+    }
+    throw new Error('Unknown term hold');
+  };
   function applyPostingPolicy(nextPolicy) {
     const normalized = nextPolicy === PostingPolicy.AllowAnonymous
       ? PostingPolicy.AllowAnonymous
@@ -189,6 +211,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
     notice.textContent = text;
     notice.hidden = !text;
     notice.classList.toggle('error', error);
+  }
+  // The term notice has its own line so that results of the member's own acts are never overwritten by it.
+  function termNotice(text) {
+    const notice = byId('term-notice');
+    notice.textContent = text;
+    notice.hidden = !text;
   }
   function select(section, focus = false) {
     if (!unlocked) {
@@ -353,6 +381,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const active = client;
     if (!canPostWithPolicy()) {
       const box = node('div', undefined, 'stack reply-form');
+      if (writesHeldForTerm !== undefined) {
+        box.append(node('p', heldForTermText(), 'hint'));
+        composer(host, box);
+        return;
+      }
       const notice = persona?.status === 'muted'
         ? 'Your handle @' + persona.handle + ' is muted. You cannot reply while muted.'
         : 'A handle is required to reply in this community. Claim or activate one in Membership.';
@@ -2576,8 +2609,21 @@ export function communityUi(config, changeBusy, refreshMembership) {
       byId('member-tabs').hidden = true;
       byId('lock').hidden = true;
     },
+    holdForTerm(epoch, reason) {
+      if (!client || visibleEpoch === epoch) return;
+      if (writesHeldForTerm === epoch && termHold === reason) return;
+      writesHeldForTerm = epoch;
+      termHold = reason;
+      enable('new-post', false);
+      enable('new-poll', false);
+      termNotice(heldForTermText());
+    },
     update(next, epoch) {
       if (client === next && visibleEpoch === epoch) return;
+      // A renewal into a later term replaces the client but keeps what the member was writing.
+      const renewedFrom = client && next && visibleEpoch !== undefined && epoch > visibleEpoch ? visibleEpoch : undefined;
+      const keepComposer = renewedFrom !== undefined && !byId('compose-panel').hidden;
+      writesHeldForTerm = undefined;
       client = next;
       persona = undefined;
       personasByHash = new Map();
@@ -2623,7 +2669,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       cursorKey = undefined;
       pendingCursorAction = undefined;
       clearPendingG();
-      toggleCompose(false);
+      if (!keepComposer) toggleCompose(false);
       toggleShortcuts(false);
       replies = [];
       boardVersion = '';
@@ -2631,7 +2677,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
       pollVersion = '';
       voted.clear();
       enable('new-post', canPostWithPolicy());
-      enable('new-poll', Boolean(client));
+      enable('new-poll', canWrite());
+      if (renewedFrom !== undefined) {
+        termNotice('Renewed for Term ' + epoch + '. Posts from Term ' + renewedFrom + ' remain readable but can no longer be '
+          + 'edited or deleted. Daily allowances restart with the term.' + (keepComposer ? ' Your draft post was kept.' : ''));
+      } else if (!client) termNotice('');
       if (!client) select(selected);
       else if (unlocked) {
         if (running) reloadSelected = true;

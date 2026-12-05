@@ -12,7 +12,7 @@ import { rollHandle } from '../sdk/persona.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
 import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../sdk/config.mjs';
-import { communityUi } from './community-ui.mjs';
+import { communityUi, TermHold } from './community-ui.mjs';
 import { classifyCheckFailure, describeCheckFailure, StatusTone } from './check-failure.mjs';
 import {
   classifyPasskeyFailure, detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel, nextStepAfterQuickUnlock,
@@ -673,10 +673,6 @@ async function refresh(refreshMode) {
       : await awaitCurrent(pinRoster(manifest));
     manifestCache = { etag: manifestResult.etag, manifest, rosterPinned };
     const active = manifest.active_epoch;
-    if (!wizardActive() && communityEpoch !== active) {
-      communityEpoch = undefined;
-      community.update(undefined, active);
-    }
     const [results, initialMember] = await awaitCurrent(Promise.all([
       Promise.all(manifest.epochs.filter(({ epoch }) => epoch <= active)
         .map(({ epoch }) => checkAndPin(manifest, epoch, material, { closed: epoch < active }))),
@@ -747,6 +743,10 @@ async function refresh(refreshMode) {
 
     const current = results.at(-1);
     const included = current.included;
+    if (!included && !wizardActive() && communityEpoch !== undefined && communityEpoch !== active) {
+      // Keep the previous term readable and its drafts intact; writing waits for this member's entry on the new roll.
+      community.holdForTerm(active, member.standing === 'active' ? TermHold.Renewing : TermHold.NotRenewed);
+    }
     const status = included
       ? (results.slice(0, -1).some(result => result.included) ? 'Renewed in Epoch ' : 'Enrolled in Epoch ') + active
       : null;
