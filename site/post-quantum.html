@@ -6,6 +6,14 @@
   <meta name="description" content="Post-quantum cryptographic readiness for Proxeny: hybrid X-Wing confidentiality, ML-DSA-65 + Ed25519 root trust anchors, steward custody, and phased migration roadmap.">
   <meta name="color-scheme" content="dark light">
   <title>Post-Quantum Readiness — Proxeny</title>
+  <link rel="canonical" href="https://proxeny.net/post-quantum.html">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Proxeny">
+  <meta property="og:title" content="Post-Quantum Readiness — Proxeny">
+  <meta property="og:description" content="Hybrid X-Wing confidentiality, ML-DSA-65 + Ed25519 root trust anchors, steward custody, and phased migration roadmap for Proxeny.">
+  <meta property="og:url" content="https://proxeny.net/post-quantum.html">
+  <meta name="twitter:card" content="summary">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -16,13 +24,10 @@
         <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3H3v22h7M18 3h7v22h-7M14 3v22"/><path d="M7 10h3v3H7zM18 15h3v3h-3z"/></svg>
         Proxeny
       </a>
-      <nav aria-label="Sections">
+      <nav aria-label="Primary">
         <a href="./">Overview</a>
-        <a href="#summary">Summary</a>
-        <a href="#inventory">Inventory</a>
-        <a href="#formats">Wire formats</a>
-        <a href="#roadmap">Roadmap</a>
-        <a href="#limits">Limits</a>
+        <a href="protocol.html">Protocol</a>
+        <a href="use-cases.html">Use cases</a>
         <a href="post-quantum.html" aria-current="page">Post-Quantum</a>
       </nav>
       <a class="btn cta" href="https://github.com/unmarshal/proxeny">GitHub</a>
@@ -54,6 +59,13 @@
         </aside>
       </div>
       <p class="meta">FIPS 203 (ML-KEM-768) <span>·</span> FIPS 204 (ML-DSA-65) <span>·</span> X-Wing hybrid KEM <span>·</span> Rust <code>fips204</code> + <code>@noble/post-quantum</code> <span>·</span> Backwards-compatible wire upgrades</p>
+      <nav class="page-toc" aria-label="On this page">
+        <a href="#summary">01 / Threat prioritization</a>
+        <a href="#inventory">02 / Cryptographic inventory</a>
+        <a href="#formats">03 / Wire formats</a>
+        <a href="#roadmap">04 / Migration roadmap</a>
+        <a href="#limits">05 / Residual risk</a>
+      </nav>
     </div>
 
     <section id="summary">
@@ -290,6 +302,6 @@ persona / Pq    <span class="s">256 B</span>  / <span class="s">2048 B</span> pa
       </div>
     </section>
   </main>
-  <footer><div class="wrap"><span>Proxeny <span class="footer-divider">/</span> <a href="./">Overview</a> <span class="footer-divider">/</span> Post-Quantum Readiness</span><span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span></div></footer>
+  <footer><div class="wrap"><span>Proxeny <span class="footer-divider">/</span> <a href="./">Overview</a> <span class="footer-divider">/</span> <a href="protocol.html">Protocol</a> <span class="footer-divider">/</span> <a href="use-cases.html">Use cases</a> <span class="footer-divider">/</span> Post-Quantum</span><span><a href="https://github.com/unmarshal/proxeny/blob/main/LICENSE">Apache-2.0</a> <span class="footer-divider">/</span> <a href="https://github.com/unmarshal/proxeny">Source &amp; specifications</a></span></div></footer>
 </body>
 </html>
