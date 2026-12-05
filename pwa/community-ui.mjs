@@ -365,10 +365,11 @@ export function communityUi(config, changeBusy, refreshMembership) {
     }
     const form = node('form', undefined, 'stack reply-form');
     const attribution = node('label', 'Attribution');
-    const select = byId('post-attribution').cloneNode(true);
-    select.removeAttribute('id');
-    select.name = 'attribution';
-    attribution.append(select);
+    // Named apart from the outer select() so the muted/handle-required branch above can still switch tabs.
+    const attributionSelect = byId('post-attribution').cloneNode(true);
+    attributionSelect.removeAttribute('id');
+    attributionSelect.name = 'attribution';
+    attribution.append(attributionSelect);
     const bodyField = formText('Reply', 'body', 3);
     const submit = node('button', 'Post reply');
     submit.type = 'submit';
@@ -1603,7 +1604,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
           void run(loadIntro);
           return;
         }
-        directMessageForm(live, host);
+        host.replaceChildren(buildDirectMessageForm(live, live, client));
       });
       messageBtn.disabled = !canMessage;
       actions.append(
