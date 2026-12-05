@@ -526,7 +526,7 @@ import { startStewards } from '../stewards/server.mjs';
     const {
       deploymentManifest, pqDeploymentManifest, pqKeyBindingPayload, pqRosterPayload,
       pqCheckpointPayload, signRoster, trustManifest, verifyRosterPinTransition, verifySnapshot,
-      newEpochState, checkpointPayload,
+      newEpochState, checkpointPayload, VerificationError, VerificationFailure,
     } = sdk;
     const interopSeed = new Uint8Array(32).fill(7);
     const interopPk = mldsa65PublicKey(interopSeed);
@@ -625,10 +625,12 @@ import { startStewards } from '../stewards/server.mjs';
     assert.equal(verifyRosterPinTransition(pqPinCfg, legacyEpochManifest, snapshotManifest).F_pq, F_pq);
     assert.equal(verifyRosterPinTransition(pqPinCfg, snapshotManifest, snapshotManifest).F_pq, F_pq);
     assert.throws(() => verifyRosterPinTransition(pqPinCfg, { ...legacyEpochManifest, roster_signature: '00'.repeat(64) }, snapshotManifest), /epoch roster signature/iu);
-    assert.throws(() => verifyRosterPinTransition(pqPinCfg, legacyEpochManifest, hybridManifest), /local pin/iu);
+    assert.throws(() => verifyRosterPinTransition(pqPinCfg, legacyEpochManifest, hybridManifest),
+      error => error instanceof VerificationError && error.failure === VerificationFailure.Older);
     const alteredEpoch = { ...epochObj, opens: 101 };
     alteredEpoch.fingerprint = hashValue(['epoch-manifest-v2', D, '1', 'epoch-derived-v1', K, 'RSABSSA-SHA384-PSS-Deterministic', epochObj.key_id, '101', '200']);
-    assert.throws(() => verifyRosterPinTransition(pqPinCfg, { ...legacyEpochManifest, epochs: [alteredEpoch], roster_signature: signRoster(edSeed, F, 1, [alteredEpoch]) }, snapshotManifest), /local pin/iu);
+    assert.throws(() => verifyRosterPinTransition(pqPinCfg, { ...legacyEpochManifest, epochs: [alteredEpoch], roster_signature: signRoster(edSeed, F, 1, [alteredEpoch]) }, snapshotManifest),
+      error => error instanceof VerificationError && error.failure === VerificationFailure.Conflicting);
     const otherMldsaSeed = new Uint8Array(32).fill(13);
     const otherKPq = mldsa65PublicKey(otherMldsaSeed);
     const otherFPq = hashValue(pqDeploymentManifest(D, K, otherKPq));
@@ -667,6 +669,31 @@ import { startStewards } from '../stewards/server.mjs';
   assert.deepEqual(parseRedemptionCode(sampleCode, { defaultKind: RedemptionCodeKind.AdminGrant }), { kind: RedemptionCodeKind.AdminGrant, code: sampleCode });
   for (const bad of ['', '   ', sampleCode, '#invite=short', '#admin=zzzz', 'https://community.example/#other=' + sampleCode]) {
     assert.equal(parseRedemptionCode(bad), null);
+  }
+
+  {
+    const { CheckFailure, classifyCheckFailure, describeCheckFailure, StatusTone } = await import('../pwa/check-failure.mjs');
+    const { VerificationError, VerificationFailure } = await import('../sdk/history.mjs');
+    const { ApiError } = await import('../sdk/member.mjs');
+    const cases = [
+      [new VerificationError('fork', VerificationFailure.Conflicting), CheckFailure.RecordConflict, StatusTone.Alarm],
+      [new VerificationError('older', VerificationFailure.Older), CheckFailure.RecordOlder, StatusTone.Neutral],
+      [new VerificationError('bad signature', VerificationFailure.Invalid), CheckFailure.RecordInvalid, StatusTone.Alarm],
+      [new TypeError('Failed to fetch'), CheckFailure.OutOfContact, StatusTone.Neutral],
+      [new ApiError('Bad gateway', 502), CheckFailure.OutOfContact, StatusTone.Neutral],
+      [new ApiError('Writes are paused', 402), CheckFailure.Refused, StatusTone.Neutral],
+      [new Error('Unexpected'), CheckFailure.Unexplained, StatusTone.Neutral],
+    ];
+    const lastVerified = new Date(2026, 11, 4, 9, 5);
+    for (const [error, kind, tone] of cases) {
+      assert.equal(classifyCheckFailure(error), kind, error.message);
+      const described = describeCheckFailure(kind, error, lastVerified);
+      assert.equal(described.tone, tone, error.message);
+      assert.ok(described.status && described.text, error.message);
+    }
+    // Only a record this device rejected may raise the alarm; a lost connection must say nothing failed.
+    assert.match(describeCheckFailure(CheckFailure.OutOfContact, new TypeError('x'), lastVerified).text, /nothing has failed.*09:05/u);
+    assert.doesNotMatch(describeCheckFailure(CheckFailure.OutOfContact, new TypeError('x'), undefined).text, /Last verified/u);
   }
 
   const { availablePersonActions, isSelfAuthor, PersonActionKind } = await import('../pwa/author-actions.mjs');

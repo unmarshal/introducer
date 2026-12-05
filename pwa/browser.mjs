@@ -7,12 +7,13 @@ import {
   getManifestConditional, issueMember, lookupMember,
 } from '../sdk/member.mjs';
 import { communityClient, decryptPadded, encryptPadded } from '../sdk/community.mjs';
-import { PostingPolicy, verifyRosterPinTransition } from '../sdk/history.mjs';
+import { PostingPolicy, verifying, verifyRosterPinTransition } from '../sdk/history.mjs';
 import { rollHandle } from '../sdk/persona.mjs';
 import { byId, message, node } from '../sdk/ui.mjs';
 import { openPins, readPin, savePin } from './pins.mjs';
 import { canGenerateNewPhrase, OnboardingMode, parseCommunityConfig } from '../sdk/config.mjs';
 import { communityUi } from './community-ui.mjs';
+import { classifyCheckFailure, describeCheckFailure, StatusTone } from './check-failure.mjs';
 import {
   classifyPasskeyFailure, detectInAppBrowser, InAppBrowserKind, inAppBrowserLabel, nextStepAfterQuickUnlock,
   onboardingProgress, OnboardingStep, recoveryKeyFilename,
@@ -46,6 +47,7 @@ let sessionKey;
 let community;
 let communityEpoch;
 let manifestCache;
+let lastVerifiedAt;
 const snapshotCache = new Map();
 let zkPrewarmed = false;
 const LandingState = Object.freeze({
@@ -77,11 +79,11 @@ function browserEnv() {
   };
 }
 const restoreButton = byId('restore').querySelector('button[type=submit]');
-function badge(text, warning = false) {
+function badge(text, tone = StatusTone.Standing) {
   const el = byId('badge');
   el.textContent = text;
-  el.classList.toggle('warn', warning);
-  el.classList.toggle('neutral', !warning && (text === 'Locked' || text === 'Checking membership…' || text === 'Awaiting onboarding' || text === 'Waiting for an epoch'));
+  el.classList.toggle('warn', tone === StatusTone.Alarm);
+  el.classList.toggle('neutral', tone === StatusTone.Neutral);
 }
 const THEME_COLORS = { dark: '#0b0c0e', light: '#f7f6f4' };
 function resolveEffectiveTheme(attribute, prefersLight) {
@@ -213,7 +215,7 @@ function activate(material, { persistence = 'ephemeral', tab = 'auto' } = {}) {
     initialTab = 'board';
   }
   community.unlock(auth_pubkey, initialTab);
-  badge('Checking membership…');
+  badge('Checking membership…', StatusTone.Neutral);
   void refresh('background');
 }
 function clearWizardSecrets() {
@@ -370,7 +372,7 @@ function startWizardActivation() {
   clearWizardError();
   wizardStep = OnboardingStep.QuickUnlock;
   renderOnboardingWizard();
-  badge('Accepting invitation…');
+  badge('Accepting invitation…', StatusTone.Neutral);
   void refresh('background');
 }
 
@@ -515,7 +517,7 @@ function lock() {
   byId('redeem-code-form')?.reset();
   showUnlock();
   syncOnboardingControls();
-  badge('Locked');
+  badge('Locked', StatusTone.Neutral);
   message('');
 }
 async function wrappingKey(passphrase, salt, usage) {
@@ -570,7 +572,7 @@ async function pinRoster(manifest) {
   const key = manifest.D + ':roster';
   for (;;) {
     const previous = await readPin(pins, key);
-    verifyRosterPinTransition(config, previous === null ? null : JSON.parse(previous), manifest);
+    verifying(() => verifyRosterPinTransition(config, previous === null ? null : JSON.parse(previous), manifest));
     const saved = await savePin(pins, key, previous, JSON.stringify(manifest));
     if (saved !== 'retry') return saved === 'saved';
   }
@@ -681,6 +683,7 @@ async function refresh(refreshMode) {
       lookupPromise,
     ]));
     renderHistory(results, active);
+    lastVerifiedAt = new Date();
     const persisted = rosterPinned && results.every(result => result.persisted);
     byId('pin-note').textContent = persisted ? 'Verified checkpoints are pinned on this device.' :
       'Local pin storage is unavailable. Verification applies to the history just fetched.';
@@ -733,7 +736,7 @@ async function refresh(refreshMode) {
     byId('manual-onboarding').hidden = member.standing !== 'unregistered'
       || config.onboardingMode === OnboardingMode.InviteOnly;
     if (!active) {
-      badge('Waiting for an epoch');
+      badge('Waiting for an epoch', StatusTone.Neutral);
       membershipMessage('Registration checked. Waiting for a steward to open an epoch.');
       if (landingState === LandingState.Pending) {
         landingState = LandingState.Settled;
@@ -794,7 +797,7 @@ async function refresh(refreshMode) {
         void import('../sdk/zk.mjs').then(zk => zk.prewarmZkArtifacts()).catch(() => { zkPrewarmed = false; });
       }
     } else if (member.standing === 'unregistered') {
-      badge('Awaiting onboarding');
+      badge('Awaiting onboarding', StatusTone.Neutral);
       membershipMessage(inviteNotice ? '' : config.onboardingMode === OnboardingMode.InviteOnly
         ? 'Redeem an invite code below to activate enrollment.'
         : 'Share your public key with the registrar to activate enrollment.');
@@ -806,7 +809,7 @@ async function refresh(refreshMode) {
         community.selectIfIdle('membership');
       }
     } else if (member.standing === 'revoked') {
-      badge('Revoked — excluded from Epoch ' + active, true);
+      badge('Revoked — excluded from Epoch ' + active);
       membershipMessage('');
       if (wizardActive()) {
         showWizardError('This membership standing is revoked.');
@@ -835,7 +838,7 @@ async function refresh(refreshMode) {
         }
         catch (error) {
           if (error instanceof ApiError && error.status === 403 && error.message === 'revoked') {
-            badge('Revoked — excluded from Epoch ' + active, true);
+            badge('Revoked — excluded from Epoch ' + active);
             if (wizardActive()) showWizardError('This membership standing is revoked.');
             return;
           }
@@ -850,9 +853,10 @@ async function refresh(refreshMode) {
     }
   } catch (error) {
     if (refreshTask !== task) return;
-    badge('Membership check interrupted', true);
-    if (wizardActive()) showWizardError(error.message);
-    else membershipMessage(error.message, true);
+    const failure = describeCheckFailure(classifyCheckFailure(error), error, lastVerifiedAt);
+    badge(failure.status, failure.tone);
+    if (wizardActive()) showWizardError(failure.text);
+    else membershipMessage(failure.text, failure.tone === StatusTone.Alarm);
   } finally {
     material.fill(0);
     if (refreshTask === task) {

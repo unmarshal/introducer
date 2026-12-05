@@ -17,7 +17,7 @@ import {
 } from '../sdk/crypto.mjs';
 import { listen, send } from '../sdk/http.mjs';
 import { decryptEscrow, encryptEscrow, makeDecryptionShare, newPseudonym, signRevocation } from '../sdk/escrow.mjs';
-import { trustManifest, verifySnapshot } from '../sdk/history.mjs';
+import { trustManifest, VerificationError, VerificationFailure, verifySnapshot } from '../sdk/history.mjs';
 import { api, adminCall, adminClient, claimAdminGrant, claimInvite, checkMembership, enrollMember, getManifest, issueMember, lookupMember } from '../sdk/member.mjs';
 import { communityClient, deriveReadToken, deriveReadTokenHash, encryptPadded } from '../sdk/community.mjs';
 import { commentPayloadDigest, paddedSizes } from '../sdk/community-format.mjs';
@@ -580,7 +580,8 @@ try {
   assert.deepEqual(rolling.members, [...first.members, carol1]);
   assert.equal(rolling.log.at(-1)[6], 'append');
   assert(verifySnapshot(epoch1, 1, rolling, carol1, first.checkpoint).included);
-  assert.throws(() => verifySnapshot(epoch1, 1, first, carol1, rolling.checkpoint), /rollback or fork/u);
+  assert.throws(() => verifySnapshot(epoch1, 1, first, carol1, rolling.checkpoint),
+    error => error instanceof VerificationError && error.failure === VerificationFailure.Older);
   const shifted = structuredClone(rolling);
   shifted.members.reverse();
   assert.throws(() => verifySnapshot(epoch1, 1, shifted, carol1), /Ordered members/u);

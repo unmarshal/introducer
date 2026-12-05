@@ -12,6 +12,35 @@ export const PostingPolicy = Object.freeze({
   HandleRequired: 'handle_required',
   AllowAnonymous: 'allow_anonymous',
 });
+// A record served by the Coordinator that this device could not accept. Kept apart from
+// transport and service errors so the client never presents tampering as a lost connection.
+export const VerificationFailure = Object.freeze({
+  // Shorter than the record already pinned here: a rollback, a stale replica or a restore.
+  Older: 'older',
+  // Diverges from the record already pinned here: two histories exist for one term.
+  Conflicting: 'conflicting',
+  // Signatures, bindings, replay or proofs do not hold.
+  Invalid: 'invalid',
+});
+
+export class VerificationError extends Error {
+  constructor(message, failure) {
+    super(message);
+    this.name = 'VerificationError';
+    this.failure = failure;
+  }
+}
+
+// Runs a pure verification step and types any assertion it fails as Invalid.
+export function verifying(check) {
+  try {
+    return check();
+  } catch (error) {
+    if (error instanceof VerificationError) throw error;
+    throw new VerificationError(error.message, VerificationFailure.Invalid);
+  }
+}
+
 export const ManifestPqMode = Object.freeze({
   PinnedRequired: 'pinned_required',
   OpportunisticVerify: 'opportunistic_verify',
@@ -132,14 +161,17 @@ export function verifyRosterPinTransition(config, previousManifest, nextManifest
       case ManifestPqMode.PinnedRequired:
         pin = trustManifest(config, previousManifest);
         if (verifiedNext.F_pq !== pin.F_pq) {
-          throw new Error('Deployment or epoch roster cannot change or downgrade post-quantum identity behind a local pin.');
+          throw new VerificationError('Deployment or epoch roster cannot change or downgrade post-quantum identity behind a local pin.',
+            VerificationFailure.Conflicting);
         }
         break;
     }
     const nextEpochs = verifiedNext.epochs;
-    if ((pin.active_epoch ?? 0) > (verifiedNext.active_epoch ?? 0)
-        || pin.epochs.some(({ fingerprint }, i) => fingerprint !== nextEpochs[i]?.fingerprint)) {
-      throw new Error('Deployment or epoch roster changed behind a local pin.');
+    if (pin.epochs.some(({ fingerprint }, i) => nextEpochs[i] !== undefined && fingerprint !== nextEpochs[i].fingerprint)) {
+      throw new VerificationError('Deployment or epoch roster changed behind a local pin.', VerificationFailure.Conflicting);
+    }
+    if ((pin.active_epoch ?? 0) > (verifiedNext.active_epoch ?? 0) || pin.epochs.length > nextEpochs.length) {
+      throw new VerificationError('Epoch roster is older than the one pinned on this device.', VerificationFailure.Older);
     }
   }
   return verifiedNext;
@@ -280,7 +312,12 @@ export function verifySnapshot(manifest, epoch, snapshot, commitment, pin = null
     length === state.length && sameArray(checkpointPayload(D, fingerprint, state), snapshot.checkpoint[0]),
     'Checkpoint does not match replayed history',
   );
-  requireValue(!pin || (prefix && sameArray(prefix, pin[0])), 'Checkpoint rollback or fork');
+  if (pin && !prefix) {
+    throw new VerificationError('Checkpoint is older than the one pinned on this device.', VerificationFailure.Older);
+  }
+  if (pin && !sameArray(prefix, pin[0])) {
+    throw new VerificationError('Checkpoint diverges from the one pinned on this device.', VerificationFailure.Conflicting);
+  }
   requireValue(sameArray(snapshot.members, state.members), 'Ordered members do not match the log');
 
   const index = state.members.indexOf(commitment);

@@ -2,7 +2,7 @@ import {
   blindRenewal, claimRequest, inviteCodeHash, directoryIdentity, importEpochKey, isHex, issueRequest, lookupRequest, membershipCommitment, requireValue, signValue,
   unblindRenewal, communityAdminSigValue, claimAdminGrantSigValue, digest, hex, randomBytes, unhex,
 } from './crypto.mjs';
-import { trustManifest, verifySnapshot } from './history.mjs';
+import { trustManifest, verifying, verifySnapshot } from './history.mjs';
 
 // Reject URL parser repairs that could move a request outside its tenant prefix.
 function requireEndpointPath(path) {
@@ -106,7 +106,7 @@ export async function getManifestConditional(config, cached, fetcher = fetch) {
   if (result.notModified && cached?.manifest) {
     return { manifest: cached.manifest, etag: result.etag, notModified: true };
   }
-  return { manifest: trustManifest(config, result.data), etag: result.etag, notModified: false };
+  return { manifest: verifying(() => trustManifest(config, result.data)), etag: result.etag, notModified: false };
 }
 
 export async function lookupMember(config, entropy, fetcher) {
@@ -180,7 +180,7 @@ export async function checkMembershipConditional(config, manifest, entropy, epoc
     return { ...cached.verified, etag: result.etag };
   }
   const verified = {
-    ...verifySnapshot(manifest, epoch, result.data, membershipCommitment(entropy, manifest.D, epoch), pin),
+    ...verifying(() => verifySnapshot(manifest, epoch, result.data, membershipCommitment(entropy, manifest.D, epoch), pin)),
     members: result.data.members,
   };
   return { ...verified, etag: result.etag };
