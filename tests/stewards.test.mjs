@@ -37,7 +37,7 @@ import {
   parseQuorumPolicy, signRevocation, verifyRevocationQuorum,
 } from '../sdk/escrow.mjs';
 import { listen, send } from '../sdk/http.mjs';
-import { inviteQrSvg } from '../sdk/qr.mjs';
+import { authPubkeyQrSvg, inviteQrSvg } from '../sdk/qr.mjs';
 import { startStewards } from '../stewards/server.mjs';
 
 // Persona boundaries and deterministic domains are browser-independent.
@@ -2462,5 +2462,12 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   const parsedManifest = JSON.parse(branded.manifestText);
   assert.equal(parsedManifest.name, 'Civic & Guild <Test>');
   assert.equal(parsedManifest.short_name, 'Civic & Guild <Test>');
+
+  const sampleAuthPubkey = publicKey(randomBytes(32));
+  const authQr = authPubkeyQrSvg(sampleAuthPubkey);
+  assert(authQr.startsWith('<svg ') && authQr.includes('aria-label="Onboarding public key QR code"'));
+  for (const invalidKey of ['', 'bad', '00'.repeat(32), sampleAuthPubkey.toUpperCase()]) {
+    assert.throws(() => authPubkeyQrSvg(invalidKey), /Invalid onboarding public key/u);
+  }
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

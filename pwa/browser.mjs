@@ -1,6 +1,7 @@
 import {
-  canonical, decodePhrase, derive, directoryIdentity, generatePhrase, hex, isHex, randomBytes, unhex, utf8ToBytes,
+  canonical, decodePhrase, derive, directoryIdentity, generatePhrase, hex, isHex, randomBytes, unhex, utf8ToBytes, validPublicKey,
 } from '../sdk/crypto.mjs';
+import { authPubkeyQrSvg } from '../sdk/qr.mjs';
 import {
   api, ApiError, adminClient, claimAdminGrant, extractAdminGrantCode, claimInvite, extractInviteCode,
   parseRedemptionCode, RedemptionCodeKind, checkMembershipConditional, enrollMember,
@@ -52,6 +53,7 @@ let onboardingModeStorageKey;
 let statusEtag;
 let frontDoor = emptyCommunityCopy().front_door;
 let directoryOnboardingMode = null;
+let inPersonRegistration = false;
 let knownCopyVersion = 0;
 let memberGuide = null;
 let currentMotd = '';
@@ -323,6 +325,18 @@ function clearTabSession() {
     sessionStorage.removeItem(sessionKey);
   } catch { /* Ignore unavailable sessionStorage. */ }
 }
+function renderAuthKeyQr(authPubkey) {
+  const host = byId('auth-key-qr');
+  if (!host) return;
+  if (!validPublicKey(authPubkey)) {
+    host.replaceChildren();
+    host.hidden = true;
+    return;
+  }
+  host.innerHTML = authPubkeyQrSvg(authPubkey);
+  host.hidden = false;
+}
+
 function setupMemberEntropy(material, persistence) {
   entropy = material;
   keepOnDevice = persistence === 'saved';
@@ -331,7 +345,11 @@ function setupMemberEntropy(material, persistence) {
   const { seed, auth_pubkey } = directoryIdentity(entropy, config.deploymentId);
   seed.fill(0);
   byId('auth-key').value = auth_pubkey;
-  byId('manual-onboarding').hidden = Boolean(pendingInvite);
+  renderAuthKeyQr(auth_pubkey);
+  const showManual = !pendingInvite && (effectiveOnboardingMode() !== OnboardingMode.InviteOnly || inPersonRegistration);
+  byId('manual-onboarding').hidden = !showManual;
+  const toggleBox = byId('in-person-key-toggle');
+  if (toggleBox) toggleBox.hidden = Boolean(pendingInvite) || showManual;
   renderPasskeyControls();
   return auth_pubkey;
 }
@@ -653,6 +671,12 @@ function lock() {
   redeemedEpoch = null;
   byId('identity').hidden = true;
   byId('auth-key').value = '';
+  renderAuthKeyQr('');
+  inPersonRegistration = false;
+  const inPersonDetails = byId('in-person-register');
+  if (inPersonDetails) inPersonDetails.open = false;
+  const inPersonToggle = byId('in-person-key-toggle');
+  if (inPersonToggle) inPersonToggle.hidden = true;
   byId('pseudonym').textContent = 'Awaiting registration';
   byId('auth-screen').hidden = false;
   byId('history').replaceChildren();
@@ -878,6 +902,7 @@ async function refresh(refreshMode) {
     }
     memberRole = member.standing === 'active' && member.role === 'admin' ? 'admin' : 'member';
     if (member.standing === 'active') {
+      inPersonRegistration = false;
       if (member.copy_version !== undefined) applyMemberCopy(member);
     } else {
       knownCopyVersion = 0;
@@ -888,8 +913,11 @@ async function refresh(refreshMode) {
     }
     community.setMemberRole(memberRole, memberRole === 'admin' ? adminClient(config, entropy) : undefined);
     byId('pseudonym').textContent = member.pseudonym_id ?? 'Awaiting registration';
+    const inviteOnly = effectiveOnboardingMode() === OnboardingMode.InviteOnly;
     byId('manual-onboarding').hidden = member.standing !== 'unregistered'
-      || effectiveOnboardingMode() === OnboardingMode.InviteOnly;
+      || (inviteOnly && !inPersonRegistration);
+    const keyToggle = byId('in-person-key-toggle');
+    if (keyToggle) keyToggle.hidden = member.standing !== 'unregistered' || !inviteOnly || inPersonRegistration;
     if (!active) {
       if (wizardActive() && wizardStep === OnboardingStep.Activating && memberRole === 'admin') {
         finishOnboardingWizard('admin');
@@ -966,9 +994,9 @@ async function refresh(refreshMode) {
       }
     } else if (member.standing === 'unregistered') {
       badge('Not yet registered', StatusTone.Neutral);
-      membershipMessage(inviteNotice ? '' : effectiveOnboardingMode() === OnboardingMode.InviteOnly
-        ? 'Use an invitation below to join.'
-        : 'Give your key to an administrator to be registered.');
+      membershipMessage(inviteNotice ? '' : (inPersonRegistration || effectiveOnboardingMode() !== OnboardingMode.InviteOnly)
+        ? 'Show your QR code or give your key to an administrator to be registered.'
+        : 'Use an invitation below to join.');
       if (wizardActive() && !pendingInvite) {
         showWizardError(inviteNotice || 'This invitation link is invalid or already used.');
       }
@@ -1044,7 +1072,7 @@ async function refresh(refreshMode) {
   }
 }
 
-byId('generate').addEventListener('click', () => {
+function beginPhraseGeneration() {
   confirmation?.fill(0);
   const phrase = generatePhrase();
   confirmation = decodePhrase(phrase);
@@ -1055,6 +1083,23 @@ byId('generate').addEventListener('click', () => {
   const passkeyBox = byId('unlock-passkey');
   if (passkeyBox) passkeyBox.hidden = true;
   message('');
+}
+
+byId('generate').addEventListener('click', () => {
+  beginPhraseGeneration();
+});
+byId('generate-in-person')?.addEventListener('click', () => {
+  inPersonRegistration = true;
+  const details = byId('in-person-register');
+  if (details) details.open = false;
+  beginPhraseGeneration();
+});
+byId('show-in-person-key')?.addEventListener('click', () => {
+  inPersonRegistration = true;
+  byId('manual-onboarding').hidden = false;
+  const toggleBox = byId('in-person-key-toggle');
+  if (toggleBox) toggleBox.hidden = true;
+  renderAuthKeyQr(byId('auth-key').value);
 });
 byId('copy-phrase').addEventListener('click', async () => {
   const words = [...byId('words').children].map(item => item.textContent).join(' ');
@@ -1311,6 +1356,11 @@ function syncOnboardingControls() {
   const inviteOnlyNote = byId('invite-only-note');
   if (inviteOnlyNote) {
     inviteOnlyNote.hidden = !inviteOnlyActive || Boolean(customInviteNote);
+  }
+  const inPersonRegister = byId('in-person-register');
+  if (inPersonRegister) {
+    inPersonRegister.hidden = !inviteOnlyActive;
+    if (!inviteOnlyActive) inPersonRegister.open = false;
   }
 }
 
@@ -1670,6 +1720,7 @@ async function initialize() {
   });
   void refreshFrontDoor();
   byId('generate').disabled = false;
+  if (byId('generate-in-person')) byId('generate-in-person').disabled = false;
   restoreButton.disabled = false;
   syncOnboardingControls();
   byId('save').hidden = !passwordUnlockEnabled();

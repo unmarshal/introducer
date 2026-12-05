@@ -258,6 +258,15 @@
               </div>
             </label>
           </form>
+          <details id="in-person-register" class="divider" hidden>
+            <summary>Registering in person with an administrator?</summary>
+            <div class="stack details-body">
+              <p class="hint">Generate your 12-word recovery phrase on this device, then show your onboarding public key QR code to an administrator to be registered.</p>
+              <div class="actions">
+                <button type="button" id="generate-in-person" class="secondary" disabled>Generate a phrase for in-person registration</button>
+              </div>
+            </div>
+          </details>
         </div>
       </section>
     </section>
@@ -455,7 +464,11 @@
                   <input id="auth-key" class="mono" readonly>
                   <button id="copy" type="button" class="secondary">Copy</button>
                 </div>
-                <p class="hint">To be registered by an administrator, give them this key.</p>
+                <div id="auth-key-qr" class="auth-key-qr" hidden></div>
+                <p class="hint">Show this QR code or copy the key for an administrator to register you.</p>
+              </div>
+              <div id="in-person-key-toggle" class="actions" hidden>
+                <button type="button" id="show-in-person-key" class="ghost compact">Show key &amp; QR for in-person registration</button>
               </div>
               <div class="field-row">
                 <span class="eyebrow">Directory ID</span>
