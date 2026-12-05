@@ -137,7 +137,7 @@ export function jobsUi({
     if (isTalent) {
       form.append(node(
         'p',
-        'Encrypted end-to-end to vetted members. Do not include your name, current employer, or identifying dates — share your full resume only after a mutual introduction.',
+        'Readable by every member of this community, past and future, and by whoever runs its Directory. Do not include your name, current employer, or identifying dates; share your full resume only after a contact exchange.',
         'hint',
       ));
     }

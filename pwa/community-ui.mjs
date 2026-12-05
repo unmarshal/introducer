@@ -549,9 +549,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const textField = formText('Response', 'text');
     const textInput = textField.querySelector('textarea');
     textInput.maxLength = 400;
-    const submit = node('button', 'Send encrypted response');
+    const submit = node('button', 'Send private reply');
     submit.type = 'submit';
-    form.append(attributionLabel, textField, submit);
+    form.append(attributionLabel, textField, audienceLine(replyAudienceText), submit);
     const linkGuard = attachLinkGuard({
       form,
       fields: [textInput],
@@ -570,6 +570,12 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return form;
   }
 
+  // Who can read what is sent from a composer, stated where it is written.
+  const replyAudienceText = 'Readable by the author of this post alone.';
+  const directAudienceText = handle => 'Readable by @' + handle + ' and you. The community’s service can tell '
+    + 'that your two handles exchange messages.';
+  const audienceLine = text => node('p', text, 'hint audience');
+
   function buildDirectMessageForm(author, peerPersona, active) {
     if (!hasActivePersona()) {
       const box = node('div', undefined, 'stack direct-message-form');
@@ -583,9 +589,9 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const textField = formText('Direct message to @' + author.handle, 'text', 2);
     const textInput = textField.querySelector('textarea');
     textInput.maxLength = 1200;
-    const submit = node('button', 'Send encrypted DM');
+    const submit = node('button', 'Send direct message');
     submit.type = 'submit';
-    form.append(textField, submit);
+    form.append(textField, audienceLine(directAudienceText(author.handle)), submit);
     const linkGuard = attachLinkGuard({
       form,
       fields: [textInput],
@@ -600,7 +606,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       await rememberDmPeer(peerPersona.persona_pk_hash);
       selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
       select('introductions', true);
-    }, 'Sending encrypted direct message…', 'Direct message sent.');
+    }, 'Sending direct message…', 'Direct message sent.');
     return form;
   }
 
@@ -623,15 +629,17 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const textField = formText('Message', 'text', 2);
     const textarea = textField.querySelector('textarea');
     textarea.maxLength = 1200;
-    const submit = node('button', 'Send encrypted DM');
+    const submit = node('button', 'Send direct message');
     submit.type = 'submit';
+    const audience = audienceLine(directAudienceText(post.author.handle));
     modeSelect.addEventListener('change', () => {
       const isResponse = modeSelect.value === 'response';
       attributionLabel.hidden = !isResponse;
       textarea.maxLength = isResponse ? 400 : 1200;
-      submit.textContent = isResponse ? 'Send encrypted response' : 'Send encrypted DM';
+      submit.textContent = isResponse ? 'Send private reply' : 'Send direct message';
+      audience.textContent = isResponse ? replyAudienceText : directAudienceText(post.author.handle);
     });
-    form.append(modeLabel, attributionLabel, textField, submit);
+    form.append(modeLabel, attributionLabel, textField, audience, submit);
     const linkGuard = attachLinkGuard({
       form,
       fields: [textarea],
@@ -655,7 +663,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       form.closest('.inline-composer')?.replaceChildren();
       selectedIntroId = directConversationId(peerPersona.persona_pk_hash);
       select('introductions', true);
-    }, 'Sending encrypted message…', 'Message sent.');
+    }, 'Sending message…', 'Message sent.');
     return form;
   }
 
@@ -1725,10 +1733,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     const textField = formText('Direct message to @' + peer.handle, 'text', 2);
     const area = textField.querySelector('textarea');
     area.maxLength = 1200;
-    area.placeholder = 'Write an encrypted direct message…';
-    const submit = node('button', 'Send encrypted DM');
+    area.placeholder = 'Write a direct message…';
+    const submit = node('button', 'Send direct message');
     submit.type = 'submit';
-    form.append(textField, submit);
+    form.append(textField, audienceLine(directAudienceText(peer.handle)), submit);
     const linkGuard = attachLinkGuard({
       form,
       fields: [area],
@@ -1744,7 +1752,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       selectedIntroId = directConversationId(peer.persona_pk_hash);
       toggleNewDm(false);
       await loadIntroductions();
-    }, 'Sending encrypted direct message…', 'Direct message sent.');
+    }, 'Sending direct message…', 'Direct message sent.');
     host.replaceChildren(form);
     area.focus();
   }
@@ -2165,10 +2173,10 @@ export function communityUi(config, changeBusy, refreshMembership) {
     if (epoch === visibleEpoch && client && canSendInThread) {
       const chatForm = node('form', undefined, 'stack chat-form');
       chatForm.id = 'chat-form';
-      const field = formText('Encrypted message', 'text', 2);
+      const field = formText('Message', 'text', 2);
       const area = field.querySelector('textarea');
       area.maxLength = 1200;
-      area.placeholder = 'Write an encrypted message (up to 8 per day)…';
+      area.placeholder = 'Write a message (up to 8 per day)…';
       const sendBtn = node('button', 'Send message');
       sendBtn.type = 'submit';
       chatForm.append(field, sendBtn);
@@ -2190,7 +2198,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
           await service.sendIntroMessage(data, text.trim());
           await loadIntro();
         }
-      }, 'Sending encrypted message…', 'Message sent.');
+      }, 'Sending message…', 'Message sent.');
     } else if (isDirect) {
       detailNodes.push(node('p', 'Claim or activate a handle in Membership to reply in direct messages.', 'hint'));
     } else if (introArchived) {

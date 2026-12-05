@@ -1055,7 +1055,7 @@ byId('save').addEventListener('submit', async event => {
   input.value = '';
   try {
     if (await savePassphraseOnDevice(passphrase)) {
-      message('Encrypted membership saved on this device.');
+      message('A locked copy of your membership is saved on this device.');
     }
   } catch (error) {
     message(error.message, true);

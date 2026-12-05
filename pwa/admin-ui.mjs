@@ -365,7 +365,7 @@ export function adminUi({ run, getAdmin, getCommunity, refreshMembership, onPoli
     }
     form.reset();
     await load();
-  }, 'Encrypting and registering member…', 'Member registered. Their person reference is in encrypted escrow.');
+  }, 'Encrypting and registering member…', 'Member registered. Their name is held in a sealed record.');
 
   submit('admin-mint-invites', async data => {
     mintedBatch = await getAdmin().adminMintInvites({

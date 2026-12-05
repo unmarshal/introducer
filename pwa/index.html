@@ -257,7 +257,7 @@
     <div id="board-panel" role="tabpanel" aria-labelledby="tab-board" hidden>
       <div class="view-head">
         <div>
-          <span class="eyebrow">01 / Encrypted Discussions</span>
+          <span class="eyebrow">01 / Among members</span>
           <h2>Boards</h2>
         </div>
         <div class="view-actions">
@@ -276,7 +276,7 @@
 
         <section id="compose-panel" class="compose-panel" hidden>
           <div class="panel-head">
-            <h3>New encrypted post</h3>
+            <h3>New post</h3>
             <button id="close-compose" type="button" class="ghost compact">Close</button>
           </div>
           <div class="panel-body">
@@ -291,9 +291,10 @@
                 </select>
               </label>
               <p id="post-policy-note" class="hint" hidden></p>
-              <label>Post <textarea name="body" rows="4" required placeholder="Encrypted with the epoch board key before leaving this device…"></textarea></label>
+              <label>Post <textarea name="body" rows="4" required placeholder="Write your post"></textarea></label>
               <div class="actions">
-                <button type="submit" disabled>Publish encrypted post</button>
+                <button type="submit" disabled>Publish post</button>
+                <p class="hint audience">Readable by every member of this community, past and future, and by whoever runs its Directory.</p>
               </div>
             </form>
           </div>
@@ -324,7 +325,7 @@
     <div id="introductions-panel" role="tabpanel" aria-labelledby="tab-introductions" hidden>
       <div class="view-head">
         <div>
-          <span class="eyebrow">02 / End-to-End Encrypted</span>
+          <span class="eyebrow">02 / Between two members</span>
           <h2>Messages</h2>
         </div>
         <div class="view-actions">
@@ -391,7 +392,8 @@
             <form id="new-poll" class="stack">
               <label>Question <input name="question" required></label>
               <label>Options <textarea name="options" rows="5" placeholder="One option per line" required></textarea></label>
-              <button type="submit" disabled>Publish encrypted poll</button>
+              <button type="submit" disabled>Publish poll</button>
+              <p class="hint audience">Readable by every member of this community, past and future, and by whoever runs its Directory. Votes are counted with proofs of membership that do not identify the voter.</p>
             </form>
           </div>
         </section>
@@ -686,7 +688,7 @@
         <section class="card responses-card">
           <div class="panel-head">
             <h3>Private pitches &amp; applications</h3>
-            <span class="eyebrow">Decrypted locally</span>
+            <span class="eyebrow">Readable by you alone</span>
           </div>
           <div class="panel-body">
             <div id="jobs-responses" class="feed"></div>

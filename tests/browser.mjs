@@ -175,7 +175,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     assert.equal(await card.getByRole('button', { name: 'Private response', exact: true }).count(), 0);
     await card.locator('.handle-trigger').click();
     await card.locator('textarea').fill('A private outgoing response');
-    await card.getByRole('button', { name: 'Send encrypted response' }).click();
+    await card.getByRole('button', { name: 'Send private reply' }).click();
     await page.getByText(/Response sent/u).waitFor({ timeout: 60_000 });
     assert.equal(await card.locator(':scope > .outline-footer').getByRole('button', { name: 'Open introduction' }).count(), 0);
     assert.match(await page.locator('#community-status').textContent(), /Response sent/u);
@@ -527,7 +527,7 @@ export async function browserChecks({ pwaUrl, config, branding, alice, carol, ha
     await newcomer.locator('#tab-membership').click();
     await newcomer.locator('#save-passphrase').fill('persona-test-device-passphrase');
     await newcomer.locator('#save button').click();
-    await newcomer.getByText('Encrypted membership saved on this device.', { exact: true }).waitFor();
+    await newcomer.getByText('A locked copy of your membership is saved on this device.', { exact: true }).waitFor();
     const cache = await newcomer.evaluate(() => Object.entries(localStorage).filter(([key]) => key.includes(':handle-salt:')));
     assert.equal(cache.length, 1);
     assert(!cache[0][1].includes(handleSalt));
