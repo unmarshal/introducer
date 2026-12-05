@@ -37,7 +37,10 @@ import {
   parseQuorumPolicy, signRevocation, verifyRevocationQuorum,
 } from '../sdk/escrow.mjs';
 import { listen, send } from '../sdk/http.mjs';
-import { authPubkeyQrSvg, inviteQrSvg } from '../sdk/qr.mjs';
+import qrcode from 'qrcode-generator';
+import {
+  authPubkeyQrSvg, decodeQrText, inviteQrSvg, parseScannedAuthPubkey, ScannedPubkeyStatus,
+} from '../sdk/qr.mjs';
 import { startStewards } from '../stewards/server.mjs';
 
 // Persona boundaries and deterministic domains are browser-independent.
@@ -2469,5 +2472,64 @@ console.log('Moderator decisions, signed requests, persistence, revocation, repl
   for (const invalidKey of ['', 'bad', '00'.repeat(32), sampleAuthPubkey.toUpperCase()]) {
     assert.throws(() => authPubkeyQrSvg(invalidKey), /Invalid onboarding public key/u);
   }
+
+  assert.deepEqual(parseScannedAuthPubkey(sampleAuthPubkey), {
+    status: ScannedPubkeyStatus.Valid,
+    pubkey: sampleAuthPubkey,
+  });
+  assert.deepEqual(parseScannedAuthPubkey('  ' + sampleAuthPubkey.toUpperCase() + '\n'), {
+    status: ScannedPubkeyStatus.Valid,
+    pubkey: sampleAuthPubkey,
+  });
+  assert.deepEqual(parseScannedAuthPubkey('https://example.org/#register=' + sampleAuthPubkey), {
+    status: ScannedPubkeyStatus.Valid,
+    pubkey: sampleAuthPubkey,
+  });
+  for (const badScan of [
+    null,
+    '',
+    '   ',
+    'bad',
+    '00'.repeat(32),
+    'https://example.org/#invite=' + 'ab'.repeat(16),
+    'https://example.org/#register=bad',
+  ]) {
+    assert.equal(parseScannedAuthPubkey(badScan).status, ScannedPubkeyStatus.Invalid);
+  }
+
+  const qr = qrcode(0, 'M');
+  qr.addData(sampleAuthPubkey, 'Byte');
+  qr.make();
+  const modules = qr.getModuleCount();
+  const quiet = 4;
+  const pxPerModule = 4;
+  const imgSize = (modules + quiet * 2) * pxPerModule;
+  const rgba = new Uint8ClampedArray(imgSize * imgSize * 4);
+  rgba.fill(255);
+  for (let my = 0; my < modules; my++) {
+    for (let mx = 0; mx < modules; mx++) {
+      if (!qr.isDark(my, mx)) continue;
+      for (let dy = 0; dy < pxPerModule; dy++) {
+        for (let dx = 0; dx < pxPerModule; dx++) {
+          const px = (mx + quiet) * pxPerModule + dx;
+          const py = (my + quiet) * pxPerModule + dy;
+          const offset = (py * imgSize + px) * 4;
+          rgba[offset] = 0;
+          rgba[offset + 1] = 0;
+          rgba[offset + 2] = 0;
+          rgba[offset + 3] = 255;
+        }
+      }
+    }
+  }
+  const decodedPayload = decodeQrText(rgba, imgSize, imgSize);
+  assert.equal(decodedPayload, sampleAuthPubkey);
+  assert.deepEqual(parseScannedAuthPubkey(decodedPayload), {
+    status: ScannedPubkeyStatus.Valid,
+    pubkey: sampleAuthPubkey,
+  });
+  const blankRgba = new Uint8ClampedArray(64 * 64 * 4).fill(255);
+  assert.equal(decodeQrText(blankRgba, 64, 64), null);
+  assert.throws(() => decodeQrText(blankRgba, 32, 32), /Invalid RGBA buffer length/u);
 }
 console.log('Community admin decisions, CLI, signature binding, CORS, single-use grants and durable role/nonce guards passed');

@@ -8,6 +8,7 @@ import {
 } from '../sdk/guide.mjs';
 import { reviewAct } from './guard.mjs';
 import { formatInviteCsv } from './onboarding.mjs';
+import { createQrScanner } from './qr-scanner.mjs';
 
 // The Directory's standing values, in the words members read.
 function standingLabel(standing) {
@@ -45,6 +46,23 @@ export function adminUi({
   let selectedShares = new Set();
   let openedEscrow = [];
   let copyDirty = false;
+  const qrScanner = byId('qr-scanner-dialog') ? createQrScanner({
+    dialog: byId('qr-scanner-dialog'),
+    video: byId('qr-scanner-video'),
+    statusEl: byId('qr-scanner-status'),
+    closeBtn: byId('qr-scanner-close'),
+    photoBtn: byId('qr-scanner-photo'),
+    fileInput: byId('qr-scanner-file'),
+    onScanned(pubkey) {
+      const keyInput = byId('admin-onboard-key');
+      if (keyInput) keyInput.value = pubkey;
+      const form = byId('admin-onboard');
+      const nameInput = form?.querySelector('input[name="person_ref"]');
+      if (nameInput && !nameInput.value.trim()) nameInput.focus();
+      else form?.querySelector('button[type="submit"]')?.focus();
+      void run(async () => {}, '', 'Member key scanned. Enter their name to register.');
+    },
+  }) : undefined;
 
   function confirm(host, text, action, successMessage) {
     host.replaceChildren(
@@ -433,6 +451,8 @@ export function adminUi({
     await load();
   }, 'Updating admission mode…', 'Admission mode updated.');
 
+  byId('admin-scan-key')?.addEventListener('click', () => qrScanner?.open());
+
   submit('admin-onboard', async (data, form) => {
     const person_ref = data.person_ref.trim();
     const auth_pubkey = data.auth_pubkey.trim().toLowerCase();
@@ -532,6 +552,7 @@ export function adminUi({
   return {
     load,
     clear() {
+      qrScanner?.stop();
       setup = undefined;
       quorum = undefined;
       mintedBatch = undefined;

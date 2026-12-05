@@ -577,7 +577,12 @@
         <div class="panel-body">
           <form id="admin-onboard" class="stack">
             <label>Name <input name="person_ref" maxlength="256" required placeholder="e.g. Alice" autocomplete="off"></label>
-            <label>Member’s key <input name="auth_pubkey" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste the member’s 64-character key"></label>
+            <label for="admin-onboard-key">Member’s key
+              <div class="input-action">
+                <input id="admin-onboard-key" name="auth_pubkey" class="mono" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="Paste or scan the member’s 64-character key">
+                <button type="button" id="admin-scan-key" class="secondary">Scan QR</button>
+              </div>
+            </label>
             <button type="submit">Register</button>
           </form>
         </div>
@@ -836,6 +841,27 @@
       <button type="button" id="member-guide-close" class="ghost compact">Close</button>
     </div>
     <div id="member-guide-dialog-body" class="info-dialog-body community-prose"></div>
+  </dialog>
+
+  <dialog id="qr-scanner-dialog" class="info-dialog qr-scanner-dialog" aria-labelledby="qr-scanner-title">
+    <div class="info-dialog-head">
+      <div>
+        <span class="eyebrow">In-person registration</span>
+        <h3 id="qr-scanner-title">Scan member’s key</h3>
+      </div>
+      <button type="button" id="qr-scanner-close" class="ghost compact">Close</button>
+    </div>
+    <div class="info-dialog-body stack">
+      <div class="qr-scanner-stage">
+        <video id="qr-scanner-video" class="qr-scanner-video" playsinline muted autoplay></video>
+        <div class="qr-scanner-reticle" aria-hidden="true"></div>
+      </div>
+      <p id="qr-scanner-status" class="hint" role="status" aria-live="polite">Point the camera at the member’s onboarding QR code.</p>
+      <div class="actions">
+        <button type="button" id="qr-scanner-photo" class="secondary compact">Scan from photo</button>
+        <input type="file" id="qr-scanner-file" accept="image/*" hidden>
+      </div>
+    </div>
   </dialog>
 </body>
 </html>
