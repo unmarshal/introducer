@@ -1,9 +1,10 @@
 import { adminUi } from './admin-ui.mjs';
 import { availablePersonActions, PersonActionKind } from './author-actions.mjs';
 import { LinkPolicy } from '../sdk/config.mjs';
-import { PostingPolicy } from '../sdk/history.mjs';
+import { PostingPolicy, VerificationError } from '../sdk/history.mjs';
 import { formatRevealPacket, JobCardKind, parseRevealPacket } from '../sdk/jobs.mjs';
 import { jobsUi } from './jobs-ui.mjs';
+import { classifyCheckFailure, describeCheckFailure } from './check-failure.mjs';
 import { reviewAct } from './guard.mjs';
 import { attachLinkGuard } from './link-guard.mjs';
 import { LinkSurface } from '../sdk/links.mjs';
@@ -315,6 +316,13 @@ export function communityUi(config, changeBusy, refreshMembership) {
     return task;
   }
 
+  // Every act that proves membership re-verifies the record first, so a rejected record stops the act
+  // before anything is sent. Say so in the same words as the status line, not as a raw assertion.
+  function actFailureText(error) {
+    if (!(error instanceof VerificationError)) return error.message;
+    return describeCheckFailure(classifyCheckFailure(error), error, undefined).text + ' Nothing was sent.';
+  }
+
   async function run(action, progress = '', success = '') {
     if (running || !unlocked) return;
     running = true;
@@ -327,7 +335,7 @@ export function communityUi(config, changeBusy, refreshMembership) {
       await action();
       if (progress || success) status(success);
     } catch (error) {
-      status(error.message, true);
+      status(actFailureText(error), true);
     } finally {
       running = false;
       changeBusy(Boolean(activeRefresh));
